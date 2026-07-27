@@ -39,7 +39,7 @@ the external build still uses Valve's exact headers and compiler.
 
 ## Maintained differences
 
-The maintained Stage 5 delta is deliberately bounded:
+The maintained Stage 6 delta is deliberately bounded:
 
 * all `dummy`/`DUMMY` identifiers are namespaced as `ds5bridge`/`DS5BRIDGE`;
 * platform driver, platform device, UDC and host-controller names are unique,
@@ -66,10 +66,18 @@ The maintained Stage 5 delta is deliberately bounded:
 * Stage 5 enables one generic ISO IN endpoint and implements bounded short,
   empty, overflow, missed-slot and cancellation behavior in the reverse
   direction.
+* Stage 6 replaces upstream's collision-prone mixture of dynamic and fixed
+  endpoint names with unique fixed addresses while preserving all earlier
+  fixture descriptors.
+* Stage 6 implements usbcore's transactional HCD bandwidth callbacks, reports
+  committed bus allocation and enforces the USB 2.0 periodic limit before a
+  configuration or alternate setting is accepted.
+* Stage 6 corrects the runtime high-speed payload budget to one microframe and
+  qualifies ISO OUT, ISO IN and bidirectional HID on one composite parent.
 
-Only the fixed non-Sony Stage 2 through Stage 5 fixtures are permitted during
-current tests. Native Sony identity, native UAC1 composition and simultaneous
-full-duplex qualification are still absent.
+Only the fixed non-Sony Stage 2 through Stage 6 fixtures are permitted during
+current tests. Native Sony identity and native UAC1 composition are still
+absent.
 
 ## Updating the baseline
 

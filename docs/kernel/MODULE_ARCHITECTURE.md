@@ -57,10 +57,12 @@ added behind isolated transfer and scheduler functions. This makes upstream
 security fixes reviewable as a diff instead of producing a new USB lifecycle
 from memory.
 
-Stage 5 is implemented. The renamed HCD and UDC retain the lifecycle and
+Stage 6 is implemented. The renamed HCD and UDC retain the lifecycle and
 failure injection contracts, while an absolute monotonic scheduler carries
 interrupt IN/OUT and high-speed ISO OUT/IN at each endpoint's requested
-interval. The Stage 2 descriptor/EP0 and Stage 3 HID contracts are fixed in
+interval. Unique fixed-number endpoint names prevent a composite function from
+receiving an address already used by another physical endpoint. The Stage 2
+descriptor/EP0 and Stage 3 HID contracts are fixed in
 `docs/kernel/STAGE2_ENUMERATION.md` and `docs/kernel/STAGE3_HID.md`.
 
 The ISO OUT and IN controller contracts are fixed in
@@ -68,15 +70,17 @@ The ISO OUT and IN controller contracts are fixed in
 v6.16 UAC1 gadget function has a fixed 200-byte endpoint limit and cannot carry
 the native 392-byte four-channel endpoint. Stages 4 and 5 therefore use
 direction-specific UAC2 fixtures to prove the class-independent audio
-transport. This does not change the final UAC1 topology: a later project-owned
+transport, followed by the combined UAC2 plus HID fixture fixed in
+`docs/kernel/STAGE6_FULL_DUPLEX.md`. This does not change the final UAC1
+topology: a later project-owned
 gadget function must reproduce the recorded native descriptors before Sony
 identity is enabled.
 
 ## Target host-visible topology
 
-The following is the final topology, not either UAC2 transport fixture. Sony
-identity, the native UAC1 composition and simultaneous full-duplex operation
-remain gated behind later stages.
+The following is the final topology, not the Stage 4 through Stage 6 UAC2
+transport fixtures. Sony identity and the native UAC1 composition remain gated
+behind later stages.
 
 ```text
 Linux USB host core
@@ -290,10 +294,11 @@ the current acceptance tests pass.
 | 8 | ds5bridge integration | native identity diff, ALSA/UCM, Proton and game compatibility matrix |
 | 9 | updater and stable release | signed exact-target install, quarantine, fallback and simulated bad-update recovery |
 
-Stage 5 is the latest implemented module stage. It proves generic HID plus
-four-channel high-speed ISO OUT and two-channel high-speed ISO IN independently
-with fixed non-Sony fixtures. Native Sony identity, the project-owned UAC1
-function and simultaneous full-duplex bandwidth remain gated by later stages.
+Stage 6 is the latest implemented module stage. It proves generic HID plus
+four-channel high-speed ISO OUT and two-channel high-speed ISO IN concurrently
+on one fixed non-Sony composite parent, with transactional bandwidth admission,
+timing histograms and bounded cancellation. Native Sony identity and the
+project-owned UAC1 function remain gated by later stages.
 
 ## Test environments
 

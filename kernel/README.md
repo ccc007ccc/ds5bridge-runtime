@@ -10,15 +10,17 @@ virtual USB host/device controller and supports high-speed isochronous OUT and
 IN. The Bluetooth protocol, Opus codec and DualSense policy remain in
 userspace.
 
-The current source is Stage 5. It registers one high-speed HCD and UDC under
+The current source is Stage 6. It registers one high-speed HCD and UDC under
 project-specific names, carries EP0 plus scheduled interrupt IN/OUT and ISO OUT
 and IN traffic, and exposes a connection-readiness gate so userspace can prime
 synchronous HID feature reports before host enumeration. The fixed non-Sony
 contracts are documented in `docs/kernel/STAGE2_ENUMERATION.md`,
 `docs/kernel/STAGE3_HID.md`, `docs/kernel/STAGE4_ISO_OUT.md` and
-`docs/kernel/STAGE5_ISO_IN.md`. Stage 5 proves generic HID plus four-channel
-playback and two-channel capture transport; it does not yet claim native Sony
-identity, native UAC1 descriptors or full-duplex bandwidth. The controller
+`docs/kernel/STAGE5_ISO_IN.md`, with the combined contract in
+`docs/kernel/STAGE6_FULL_DUPLEX.md`. Stage 6 proves generic HID, four-channel
+playback and two-channel capture transport simultaneously under transactional
+USB bandwidth admission; it does not yet claim native Sony identity or native
+UAC1 descriptors. The controller
 derives from the exact Linux v6.16.12 `dummy_hcd` source recorded in
 `UPSTREAM.md`. Every transport feature is added only after the preceding
 lifecycle and race tests pass.
@@ -56,5 +58,8 @@ the integration gates described in `docs/kernel/MODULE_ARCHITECTURE.md`.
   round-trip and missed-packet acceptance contracts.
 * `docs/kernel/STAGE5_ISO_IN.md` fixes two-channel ISO IN scheduling, ALSA
   round-trip, short-packet and overflow acceptance contracts.
+* `docs/kernel/STAGE6_FULL_DUPLEX.md` fixes the one-parent UAC2 plus HID
+  topology, bandwidth transaction, timing histogram and concurrent teardown
+  contract.
 * `kernel/UPSTREAM.md` fixes the inherited Linux source identity, licensing,
   SteamOS cross-check and maintained project delta.

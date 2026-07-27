@@ -12,6 +12,11 @@ const OUTPUT_ID: u8 = 0x02;
 const FEATURE_ID: u8 = 0x09;
 const FEATURE_LENGTH: usize = 20;
 
+struct TimingStats {
+    elapsed: Duration,
+    gaps: Vec<Duration>,
+}
+
 fn usage() {
     eprintln!(
         "usage:\n  \
@@ -91,6 +96,62 @@ fn join<T>(handle: thread::JoinHandle<Result<T>>, name: &str) -> Result<T> {
         .with_context(|| format!("{name} thread failed"))
 }
 
+fn percentile(sorted: &[Duration], percent: usize) -> Duration {
+    let index = (sorted.len() * percent).div_ceil(100).saturating_sub(1);
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn validate_and_print_timing(direction: &str, timing: &TimingStats, reports: usize) -> Result<()> {
+    if timing.gaps.len() != reports - 1 {
+        bail!(
+            "interrupt {direction} recorded {} gaps for {reports} reports",
+            timing.gaps.len()
+        );
+    }
+
+    let mut sorted = timing.gaps.clone();
+    sorted.sort_unstable();
+    let p50 = percentile(&sorted, 50);
+    let p95 = percentile(&sorted, 95);
+    let p99 = percentile(&sorted, 99);
+    let maximum = *sorted.last().expect("reports >= 64 has timing gaps");
+    if p99 > Duration::from_millis(20) {
+        bail!("interrupt {direction} p99 gap {p99:?} exceeds 20ms");
+    }
+    if maximum > Duration::from_millis(250) {
+        bail!("interrupt {direction} maximum gap {maximum:?} exceeds 250ms");
+    }
+
+    let boundaries = [
+        Duration::from_micros(500),
+        Duration::from_micros(750),
+        Duration::from_micros(1_250),
+        Duration::from_millis(2),
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+    ];
+    let mut buckets = [0usize; 7];
+    for gap in &timing.gaps {
+        let bucket = boundaries
+            .iter()
+            .position(|boundary| gap <= boundary)
+            .unwrap_or(boundaries.len());
+        buckets[bucket] += 1;
+    }
+
+    println!(
+        "interrupt {direction} timing: elapsed={:?}, p50={p50:?}, p95={p95:?}, \
+         p99={p99:?}, max={maximum:?}",
+        timing.elapsed
+    );
+    println!(
+        "interrupt {direction} gap histogram: <=0.5ms={}, <=0.75ms={}, \
+         <=1.25ms={}, <=2ms={}, <=5ms={}, <=10ms={}, >10ms={}",
+        buckets[0], buckets[1], buckets[2], buckets[3], buckets[4], buckets[5], buckets[6]
+    );
+    Ok(())
+}
+
 fn exercise(gadget_path: &Path, host_path: &Path, reports: usize) -> Result<()> {
     if reports < 64 {
         bail!("--reports must be at least 64 so interval timing is meaningful");
@@ -121,8 +182,10 @@ fn exercise(gadget_path: &Path, host_path: &Path, reports: usize) -> Result<()> 
     });
 
     let in_reader_barrier = barrier.clone();
-    let input_reader = thread::spawn(move || -> Result<Duration> {
+    let input_reader = thread::spawn(move || -> Result<TimingStats> {
         let mut buffer = [0u8; MAX_REPORT_LENGTH];
+        let mut gaps = Vec::with_capacity(reports - 1);
+        let mut previous = None;
         in_reader_barrier.wait();
         let started = Instant::now();
         for sequence in 0..reports as u64 {
@@ -134,11 +197,19 @@ fn exercise(gadget_path: &Path, host_path: &Path, reports: usize) -> Result<()> 
                         bail!("input report was {length} bytes, expected {MAX_REPORT_LENGTH}");
                     }
                     validate_report(&buffer[..length], INPUT_ID, sequence)?;
+                    let received = Instant::now();
+                    if let Some(previous) = previous {
+                        gaps.push(received.duration_since(previous));
+                    }
+                    previous = Some(received);
                     break;
                 }
             }
         }
-        Ok(started.elapsed())
+        Ok(TimingStats {
+            elapsed: started.elapsed(),
+            gaps,
+        })
     });
 
     let out_writer_barrier = barrier.clone();
@@ -150,8 +221,10 @@ fn exercise(gadget_path: &Path, host_path: &Path, reports: usize) -> Result<()> 
         Ok(())
     });
 
-    let output_reader = thread::spawn(move || -> Result<Duration> {
+    let output_reader = thread::spawn(move || -> Result<TimingStats> {
         let mut buffer = [0u8; MAX_REPORT_LENGTH];
+        let mut gaps = Vec::with_capacity(reports - 1);
+        let mut previous = None;
         barrier.wait();
         let started = Instant::now();
         for sequence in 0..reports as u64 {
@@ -163,35 +236,49 @@ fn exercise(gadget_path: &Path, host_path: &Path, reports: usize) -> Result<()> 
                         bail!("output report was {length} bytes, expected {MAX_REPORT_LENGTH}");
                     }
                     validate_report(&buffer[..length], OUTPUT_ID, sequence)?;
+                    let received = Instant::now();
+                    if let Some(previous) = previous {
+                        gaps.push(received.duration_since(previous));
+                    }
+                    previous = Some(received);
                     break;
                 }
             }
         }
-        Ok(started.elapsed())
+        Ok(TimingStats {
+            elapsed: started.elapsed(),
+            gaps,
+        })
     });
 
     join(input_writer, "interrupt IN writer")?;
     join(output_writer, "interrupt OUT writer")?;
-    let input_elapsed = join(input_reader, "interrupt IN reader")?;
-    let output_elapsed = join(output_reader, "interrupt OUT reader")?;
+    let input_timing = join(input_reader, "interrupt IN reader")?;
+    let output_timing = join(output_reader, "interrupt OUT reader")?;
 
     let minimum = Duration::from_micros((reports as u64 - 1) * 600);
     let maximum = Duration::from_secs(2) + Duration::from_millis(reports as u64 * 5);
-    for (direction, elapsed) in [("IN", input_elapsed), ("OUT", output_elapsed)] {
-        if elapsed < minimum {
+    for (direction, timing) in [("IN", &input_timing), ("OUT", &output_timing)] {
+        if timing.elapsed < minimum {
             bail!(
-                "interrupt {direction} completed {reports} reports in {elapsed:?}; \
-                 bInterval=4 must not run like a 125 us polling loop"
+                "interrupt {direction} completed {reports} reports in {:?}; \
+                 bInterval=4 must not run like a 125 us polling loop",
+                timing.elapsed
             );
         }
-        if elapsed > maximum {
-            bail!("interrupt {direction} took {elapsed:?}, above {maximum:?}");
+        if timing.elapsed > maximum {
+            bail!(
+                "interrupt {direction} took {:?}, above {maximum:?}",
+                timing.elapsed
+            );
         }
+        validate_and_print_timing(direction, timing, reports)?;
     }
 
     println!(
         "feature 0x09 and {reports} full-duplex 64-byte reports passed; \
-         IN={input_elapsed:?}, OUT={output_elapsed:?}"
+         IN={:?}, OUT={:?}",
+        input_timing.elapsed, output_timing.elapsed
     );
     Ok(())
 }

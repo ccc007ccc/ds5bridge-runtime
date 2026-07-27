@@ -34,10 +34,11 @@ optional kernel backend is therefore being developed as a separate, gated
 subproject. It is intended to supply only a virtual high-speed HCD/UDC
 transport, including isochronous support; Bluetooth, Opus and DualSense policy
 stay in userspace. The design and release safety model are in `docs/kernel/`.
-The current Stage 5 module proves generic EP0, bidirectional interrupt HID,
-four-channel high-speed ISO OUT and two-channel high-speed ISO IN transport
-with non-Sony fixtures. It has no native Sony/UAC1 composition or simultaneous
-full-duplex qualification yet and is not an automatic runtime dependency.
+The current Stage 6 module proves generic EP0, bidirectional interrupt HID,
+four-channel high-speed ISO OUT and two-channel high-speed ISO IN concurrently
+on one non-Sony composite fixture, including USB bandwidth admission and timing
+histograms. It has no native Sony/UAC1 composition yet and is not an automatic
+runtime dependency.
 
 ## The firmware is a specification, not a template
 

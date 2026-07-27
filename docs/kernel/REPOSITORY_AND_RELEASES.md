@@ -31,6 +31,7 @@ scripts/kernel/
   test-hid.sh                  Stage 3 HID transport qualification
   test-iso-out.sh              Stage 4 ISO OUT transport qualification
   test-iso-in.sh               Stage 5 ISO IN transport qualification
+  test-full-duplex.sh          Stage 6 composite transport qualification
 docs/kernel/
   REPOSITORY_AND_RELEASES.md   this document
   MODULE_ARCHITECTURE.md       driver design and implementation gates
@@ -39,6 +40,7 @@ docs/kernel/
   STAGE3_HID.md                fixed interrupt HID contract
   STAGE4_ISO_OUT.md            fixed four-channel ISO OUT contract
   STAGE5_ISO_IN.md             fixed two-channel ISO IN contract
+  STAGE6_FULL_DUPLEX.md        fixed audio plus HID bandwidth contract
 .github/workflows/
   kernel-ci.yml                unprivileged compile/reproducibility CI
 ```
@@ -135,6 +137,7 @@ The discovery job needs only `contents: read` and either `issues: write` or
 or the workflow. It has `contents: read` only and performs:
 
 * JSON and shell validation;
+* formatting and compilation of the Stage 6 HID timing helper;
 * one clean build per reviewed target;
 * an immediate second build in the same image;
 * byte-for-byte comparison of `.ko` and `.ko.zst`;

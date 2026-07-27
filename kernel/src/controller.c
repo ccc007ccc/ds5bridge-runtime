@@ -24,7 +24,8 @@
  * Having this all in one kernel can help some stages of development,
  * bypassing some hardware (and driver) issues.  UML could help too.
  *
- * Stage 5 includes high-speed isochronous OUT and IN transfers.
+ * Stage 6 includes simultaneous high-speed periodic transfers and bandwidth
+ * admission through usbcore's transactional HCD callbacks.
  */
 
 #include <linux/module.h>
@@ -61,6 +62,8 @@
 
 #define DS5BRIDGE_UFRAME_NSECS		125000
 #define DS5BRIDGE_PERIODIC_EP_COUNT	32
+#define DS5BRIDGE_HS_PERIODIC_BUDGET_NS	100000
+#define DS5BRIDGE_FS_PERIODIC_BUDGET_NS	900000
 
 static const char	driver_name[] = "ds5bridge-vhci-hcd";
 static const char	driver_desc[] = DRIVER_DESC;
@@ -165,17 +168,10 @@ static inline struct ds5bridge_request *usb_request_to_ds5bridge_request
 /*-------------------------------------------------------------------------*/
 
 /*
- * Every device has ep0 for control requests, plus up to 30 more endpoints,
- * in one of two types:
- *
- *   - Configurable:  direction (in/out), type (bulk, iso, etc), and endpoint
- *     number can be changed.  Names like "ep-a" are used for this type.
- *
- *   - Fixed Function:  in other cases.  some characteristics may be mutable;
- *     that'd be hardware-specific.  Names like "ep12out-bulk" are used.
- *
- * Gadget drivers are responsible for not setting up conflicting endpoint
- * configurations, illegal or unsupported packet lengths, and so on.
+ * Every device has ep0 plus a fixed, unique address for each remaining
+ * endpoint.  Dynamic endpoint names from upstream dummy_hcd can assign the
+ * same address as a later fixed endpoint in a composite gadget.  Keeping the
+ * number in every name makes autoconfiguration collision-free.
  */
 
 static const char ep0name[] = "ep0";
@@ -196,77 +192,68 @@ static const struct {
 	/* everyone has ep0 */
 	EP_INFO(ep0name,
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_CONTROL, USB_EP_CAPS_DIR_ALL)),
-	/* act like a pxa250: fifteen fixed function endpoints */
-	EP_INFO("ep1in-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep2out-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-/*
-	EP_INFO("ep3in-iso",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep4out-iso",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
-*/
-	EP_INFO("ep5in-int",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep6in-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep7out-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-/*
-	EP_INFO("ep8in-iso",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep9out-iso",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
-*/
-	EP_INFO("ep10in-int",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep11in-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep12out-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-/*
-	EP_INFO("ep13in-iso",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep14out-iso",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
-*/
-	EP_INFO("ep15in-int",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
-
-	/* or like sa1100: two fixed function endpoints */
-	EP_INFO("ep1out-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep2in-bulk",
-		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
-
-	/* and now some generic EPs so we have enough in multi config */
-	EP_INFO("ep-aout",
-		USB_EP_CAPS(TYPE_BULK_INT_OR_ISO, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-bin",
+	/* Preserve the standalone HID fixture's historical 0x81/0x02 pair. */
+	EP_INFO("ep1in",
 		USB_EP_CAPS(TYPE_BULK_INT_OR_ISO, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep-cout",
+	EP_INFO("ep2out",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-dout",
-		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-ein",
+	/* UAC uses 0x01 OUT; interrupt traffic deliberately skips this EP. */
+	EP_INFO("ep1out",
+		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep2in",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep-fout",
+	EP_INFO("ep3out",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-gin",
+	EP_INFO("ep3in",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep-hout",
+	EP_INFO("ep4out",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-iout",
-		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-jin",
+	EP_INFO("ep4in",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep-kout",
+	EP_INFO("ep5out",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
-	EP_INFO("ep-lin",
+	EP_INFO("ep5in",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
-	EP_INFO("ep-mout",
+	EP_INFO("ep6out",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep6in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep7out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep7in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep8out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep8in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep9out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep9in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep10out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep10in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep11out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep11in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep12out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep12in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep13out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep13in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep14out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep14in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+	EP_INFO("ep15out",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+	EP_INFO("ep15in",
+		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
 
 #undef EP_INFO
 };
@@ -291,6 +278,12 @@ struct ds5bridge_periodic_ep {
 	u32			interval_uframes;
 };
 
+struct ds5bridge_bandwidth_ep {
+	u32			service_ns;
+	u32			average_ns;
+	u8			type;
+};
+
 
 enum ds5bridge_rh_state {
 	DS5BRIDGE_RH_RESET,
@@ -310,6 +303,9 @@ struct ds5bridge_hcd {
 	struct list_head		urbp_list;
 	struct urbp			*next_frame_urbp;
 	struct ds5bridge_periodic_ep periodic_ep[DS5BRIDGE_PERIODIC_EP_COUNT];
+	struct ds5bridge_bandwidth_ep bandwidth[DS5BRIDGE_PERIODIC_EP_COUNT];
+	struct ds5bridge_bandwidth_ep new_bandwidth[DS5BRIDGE_PERIODIC_EP_COUNT];
+	u64				bandwidth_rejections;
 	u64				timer_deadline_ns;
 
 	u32				stream_en_ep;
@@ -1355,6 +1351,170 @@ static unsigned int ds5bridge_get_ep_idx(const struct usb_endpoint_descriptor *d
 	return index;
 }
 
+static int ds5bridge_periodic_bandwidth(struct usb_device *udev,
+		struct usb_host_endpoint *ep,
+		struct ds5bridge_bandwidth_ep *bandwidth)
+{
+	const struct usb_endpoint_descriptor *desc = &ep->desc;
+	u32 interval, max_packet;
+	long bus_time;
+
+	memset(bandwidth, 0, sizeof(*bandwidth));
+	if (!usb_endpoint_xfer_int(desc) && !usb_endpoint_xfer_isoc(desc))
+		return 0;
+	if (!desc->bInterval)
+		return -EINVAL;
+
+	switch (udev->speed) {
+	case USB_SPEED_HIGH:
+		if (desc->bInterval > 16)
+			return -EINVAL;
+		interval = 1U << (desc->bInterval - 1);
+		break;
+	case USB_SPEED_FULL:
+		if (usb_endpoint_xfer_isoc(desc)) {
+			if (desc->bInterval > 16)
+				return -EINVAL;
+			interval = 1U << (desc->bInterval - 1);
+		} else {
+			interval = desc->bInterval;
+		}
+		break;
+	case USB_SPEED_LOW:
+		if (!usb_endpoint_xfer_int(desc))
+			return -EINVAL;
+		interval = desc->bInterval;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	max_packet = usb_endpoint_maxp(desc);
+	max_packet *= usb_endpoint_maxp_mult(desc);
+	if (!max_packet)
+		return -EINVAL;
+	bus_time = usb_calc_bus_time(udev->speed,
+			usb_endpoint_dir_in(desc), usb_endpoint_xfer_isoc(desc),
+			max_packet);
+	if (bus_time < 0)
+		return -EINVAL;
+
+	bandwidth->service_ns = bus_time;
+	bandwidth->average_ns = DIV_ROUND_UP_ULL((u64)bus_time, interval);
+	bandwidth->type = usb_endpoint_type(desc);
+	return 0;
+}
+
+static u32 ds5bridge_periodic_budget_ns(enum usb_device_speed speed)
+{
+	if (speed == USB_SPEED_HIGH)
+		return DS5BRIDGE_HS_PERIODIC_BUDGET_NS;
+	if (speed == USB_SPEED_FULL || speed == USB_SPEED_LOW)
+		return DS5BRIDGE_FS_PERIODIC_BUDGET_NS;
+	return 0;
+}
+
+static int ds5bridge_add_endpoint(struct usb_hcd *hcd,
+		struct usb_device *udev, struct usb_host_endpoint *ep)
+{
+	struct ds5bridge_hcd *dum_hcd = hcd_to_ds5bridge_hcd(hcd);
+	struct ds5bridge_bandwidth_ep bandwidth;
+	unsigned long flags;
+	unsigned int index;
+	int rc;
+
+	index = ds5bridge_get_ep_idx(&ep->desc);
+	if (index >= DS5BRIDGE_PERIODIC_EP_COUNT)
+		return -EINVAL;
+	rc = ds5bridge_periodic_bandwidth(udev, ep, &bandwidth);
+	if (rc)
+		return rc;
+
+	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
+	dum_hcd->new_bandwidth[index] = bandwidth;
+	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
+	return 0;
+}
+
+static int ds5bridge_drop_endpoint(struct usb_hcd *hcd,
+		struct usb_device *udev, struct usb_host_endpoint *ep)
+{
+	struct ds5bridge_hcd *dum_hcd = hcd_to_ds5bridge_hcd(hcd);
+	unsigned long flags;
+	unsigned int index;
+
+	index = ds5bridge_get_ep_idx(&ep->desc);
+	if (index >= DS5BRIDGE_PERIODIC_EP_COUNT)
+		return -EINVAL;
+
+	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
+	memset(&dum_hcd->new_bandwidth[index], 0,
+	       sizeof(dum_hcd->new_bandwidth[index]));
+	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
+	return 0;
+}
+
+static int ds5bridge_check_bandwidth(struct usb_hcd *hcd,
+		struct usb_device *udev)
+{
+	struct ds5bridge_hcd *dum_hcd = hcd_to_ds5bridge_hcd(hcd);
+	unsigned int interrupt_count = 0;
+	unsigned int isoc_count = 0;
+	unsigned long flags;
+	u64 average_ns = 0;
+	u64 peak_ns = 0;
+	u32 budget_ns;
+	int i;
+
+	budget_ns = ds5bridge_periodic_budget_ns(udev->speed);
+	if (!budget_ns)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
+	for (i = 0; i < DS5BRIDGE_PERIODIC_EP_COUNT; i++) {
+		average_ns += dum_hcd->new_bandwidth[i].average_ns;
+		peak_ns += dum_hcd->new_bandwidth[i].service_ns;
+		if (dum_hcd->new_bandwidth[i].type == USB_ENDPOINT_XFER_INT)
+			interrupt_count++;
+		else if (dum_hcd->new_bandwidth[i].type == USB_ENDPOINT_XFER_ISOC)
+			isoc_count++;
+	}
+	/* No phase allocator exists yet, so every endpoint may be aligned. */
+	if (peak_ns > budget_ns) {
+		dum_hcd->bandwidth_rejections++;
+		spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
+		dev_info(ds5bridge_dev(dum_hcd),
+			 "periodic schedule peak is %llu ns, budget is %u ns\n",
+			 peak_ns, budget_ns);
+		return -ENOSPC;
+	}
+
+	memcpy(dum_hcd->bandwidth, dum_hcd->new_bandwidth,
+	       sizeof(dum_hcd->bandwidth));
+	if (udev->speed == USB_SPEED_HIGH)
+		hcd->self.bandwidth_allocated =
+			DIV_ROUND_UP_ULL(average_ns * 8, NSEC_PER_USEC);
+	else
+		hcd->self.bandwidth_allocated =
+			DIV_ROUND_UP_ULL(average_ns, NSEC_PER_USEC);
+	hcd->self.bandwidth_int_reqs = interrupt_count;
+	hcd->self.bandwidth_isoc_reqs = isoc_count;
+	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
+	return 0;
+}
+
+static void ds5bridge_reset_bandwidth(struct usb_hcd *hcd,
+		struct usb_device *udev)
+{
+	struct ds5bridge_hcd *dum_hcd = hcd_to_ds5bridge_hcd(hcd);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
+	memcpy(dum_hcd->new_bandwidth, dum_hcd->bandwidth,
+	       sizeof(dum_hcd->new_bandwidth));
+	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
+}
+
 /* HOST SIDE DRIVER
  *
  * this uses the hcd framework to hook up to host side drivers.
@@ -2083,16 +2243,9 @@ static int ds5bridge_transfer_iso_in(struct ds5bridge_hcd *dum_hcd,
 
 static int periodic_bytes(struct ds5bridge *dum, struct ds5bridge_ep *ep)
 {
-	int	limit = ep->ep.maxpacket;
+	int	limit;
 
-	if (dum->gadget.speed == USB_SPEED_HIGH) {
-		int	tmp;
-
-		/* high bandwidth mode */
-		tmp = usb_endpoint_maxp_mult(ep->desc);
-		tmp *= 8 /* applies to entire frame */;
-		limit += limit * tmp;
-	}
+	limit = ep->ep.maxpacket * usb_endpoint_maxp_mult(ep->desc);
 	if (dum->gadget.speed == USB_SPEED_SUPER) {
 		switch (usb_endpoint_type(ep->desc)) {
 		case USB_ENDPOINT_XFER_ISOC:
@@ -2349,7 +2502,7 @@ static enum hrtimer_restart ds5bridge_timer(struct hrtimer *t)
 		total = 64/*bytes*/ * 19/*packets*/;
 		break;
 	case USB_SPEED_HIGH:
-		total = 512/*bytes*/ * 13/*packets*/ * 8/*uframes*/;
+		total = 512/*bytes*/ * 13/*packets per uframe*/;
 		break;
 	case USB_SPEED_SUPER:
 		/* Bus speed is 500000 bytes/ms, so use a little less */
@@ -3042,6 +3195,21 @@ static ssize_t urbs_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(urbs);
 
+static ssize_t bandwidth_rejections_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct usb_hcd *hcd = dev_get_drvdata(dev);
+	struct ds5bridge_hcd *dum_hcd = hcd_to_ds5bridge_hcd(hcd);
+	unsigned long flags;
+	u64 rejections;
+
+	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
+	rejections = dum_hcd->bandwidth_rejections;
+	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
+	return sysfs_emit(buf, "%llu\n", rejections);
+}
+static DEVICE_ATTR_RO(bandwidth_rejections);
+
 static int ds5bridge_start_ss(struct ds5bridge_hcd *dum_hcd)
 {
 	hrtimer_setup(&dum_hcd->timer, ds5bridge_timer, CLOCK_MONOTONIC,
@@ -3064,6 +3232,7 @@ static int ds5bridge_start_ss(struct ds5bridge_hcd *dum_hcd)
 static int ds5bridge_start(struct usb_hcd *hcd)
 {
 	struct ds5bridge_hcd	*dum_hcd = hcd_to_ds5bridge_hcd(hcd);
+	int			rc;
 
 	/*
 	 * HOST side init ... we emulate a root hub that'll only ever
@@ -3088,8 +3257,15 @@ static int ds5bridge_start(struct usb_hcd *hcd)
 	hcd->self.otg_port = 1;
 #endif
 
-	/* FIXME 'urbs' should be a per-device thing, maybe in usbcore */
-	return device_create_file(ds5bridge_dev(dum_hcd), &dev_attr_urbs);
+	/* FIXME these diagnostics should be per-device rather than per-HCD. */
+	rc = device_create_file(ds5bridge_dev(dum_hcd), &dev_attr_urbs);
+	if (rc)
+		return rc;
+	rc = device_create_file(ds5bridge_dev(dum_hcd),
+			&dev_attr_bandwidth_rejections);
+	if (rc)
+		device_remove_file(ds5bridge_dev(dum_hcd), &dev_attr_urbs);
+	return rc;
 }
 
 static void ds5bridge_stop(struct usb_hcd *hcd)
@@ -3099,6 +3275,8 @@ static void ds5bridge_stop(struct usb_hcd *hcd)
 	hrtimer_cancel(&dum_hcd->timer);
 	dum_hcd->timer_pending = 0;
 	dum_hcd->timer_deadline_ns = 0;
+	device_remove_file(ds5bridge_dev(dum_hcd),
+			   &dev_attr_bandwidth_rejections);
 	device_remove_file(ds5bridge_dev(dum_hcd), &dev_attr_urbs);
 	dev_info(ds5bridge_dev(dum_hcd), "stopped\n");
 }
@@ -3235,6 +3413,10 @@ static struct hc_driver ds5bridge_hcd = {
 
 	.alloc_streams =	ds5bridge_alloc_streams,
 	.free_streams =		ds5bridge_free_streams,
+	.add_endpoint =	ds5bridge_add_endpoint,
+	.drop_endpoint =	ds5bridge_drop_endpoint,
+	.check_bandwidth =	ds5bridge_check_bandwidth,
+	.reset_bandwidth =	ds5bridge_reset_bandwidth,
 };
 
 static int ds5bridge_hcd_probe(struct platform_device *pdev)

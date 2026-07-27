@@ -243,6 +243,49 @@ active and restores exactly those units during cleanup. It does not change
 PipeWire configuration, the immutable SteamOS image, `ds5bridge_probe` or a
 pre-existing `dummy_hcd`.
 
+## Testing Stage 6 full duplex
+
+Build the HID helper in the `dev` distrobox as described for Stage 3, then run
+the short composite test:
+
+```sh
+./scripts/kernel/test-full-duplex.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 3 \
+  --cycles 1
+```
+
+The mandatory acceptance run uses 60 seconds of exact PCM, at least 60,000 HID
+reports in each direction and ten bind/stream/unbind cycles:
+
+```sh
+./scripts/kernel/test-full-duplex.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 60 \
+  --cycles 10
+```
+
+Before the normal fixture, the test binds a separate three-endpoint HID fixture.
+Each endpoint requests two 1024-byte transactions per microframe, so their
+aligned periodic peak exceeds the high-speed budget. Enumeration must stop
+before `configured`, and the controller's read-only rejection counter must
+increment exactly once. The fixture has an independent cleanup path so a
+deliberate `-ENOSPC` result cannot contaminate the normal test.
+
+The normal fixture links UAC2 before HID and verifies one USB parent with ISO
+endpoints `0x01/0x81` and HID endpoints `0x02/0x82`. Four-channel host
+playback, two-channel host capture and bidirectional HID then run together.
+Both PCM directions are compared byte-for-byte against distinct deterministic
+streams; the HID log records p50, p95, p99, maximum and fixed inter-report
+histogram buckets. A sampler also rejects more than 128 queued host URBs; the
+observed native fixture should remain far below that limit.
+
+The test separately cancels each host audio direction, closes and reopens the
+connection gate with the functions still bound, and checks that repeated
+unbind removes every project-owned sound and HID node. As in Stages 4 and 5,
+raw ALSA access requires temporarily stopping the initially active user audio
+units. Cleanup restores exactly those units and never edits their configuration.
+
 ## Staged development loop
 
 Every test begins and ends from a known disconnected state:

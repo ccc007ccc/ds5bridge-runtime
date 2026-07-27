@@ -5,6 +5,10 @@ on:
     paths:
       - '.github/workflows/kernel-ci.yml'
       - 'kernel/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/ds5-gadget-hid/**'
+      - 'crates/ds5-hidraw/**'
       - 'scripts/kernel/**'
       - 'tools/kernel-builder/**'
       - 'docs/kernel/**'
@@ -13,6 +17,10 @@ on:
     paths:
       - '.github/workflows/kernel-ci.yml'
       - 'kernel/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/ds5-gadget-hid/**'
+      - 'crates/ds5-hidraw/**'
       - 'scripts/kernel/**'
       - 'tools/kernel-builder/**'
       - 'docs/kernel/**'
@@ -56,6 +64,13 @@ jobs:
           bash -n scripts/kernel/*.sh tools/kernel-builder/build-module.sh
           ./scripts/kernel/validate-targets.sh
           test -z "$(git status --porcelain)"
+
+      - name: Validate Stage 6 HID helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo check --locked -p ds5-gadget-hid --bin stage3-hid-test
 
       - name: Build target once
         shell: bash
