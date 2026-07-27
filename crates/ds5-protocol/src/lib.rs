@@ -42,6 +42,38 @@ const MIC_AUDIO_FLAG: u8 = 0x02;
 /// crate does.
 pub const MIC_OPUS_FRAME_LEN: usize = 71;
 
+/// Runtime-only path used to carry microphone Opus frames around UHID.
+///
+/// A hooked controller exposes the native USB descriptor, which intentionally
+/// has no Bluetooth `0x31` microphone input report. Passing that report into
+/// UHID therefore cannot reach hidraw; the hook and bridge use this private
+/// datagram socket instead, without publishing another device.
+pub const MIC_SOCKET_DIR: &str = "/run/ds5bridge";
+
+/// Give each controller its own microphone side channel.
+///
+/// The UHID `uniq` field is the controller MAC. Requiring exactly that format
+/// keeps the resulting path inside [`MIC_SOCKET_DIR`] and prevents two
+/// Bluetooth DualSense controllers from mixing microphone frames.
+pub fn microphone_socket_path(uniq: &str) -> Option<String> {
+    let mut octets = [0u8; 6];
+    let mut parts = uniq.trim().split(':');
+    for octet in &mut octets {
+        let part = parts.next()?;
+        if part.len() != 2 {
+            return None;
+        }
+        *octet = u8::from_str_radix(part, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!(
+        "{MIC_SOCKET_DIR}/mic-{:02x}_{:02x}_{:02x}_{:02x}_{:02x}_{:02x}.sock",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ParseError {
     #[error("report is {len} bytes, need at least {need}")]
@@ -840,6 +872,16 @@ mod tests {
             mic_frame(&payload[..MIC_OPUS_FRAME_LEN]).is_none(),
             "too short"
         );
+    }
+
+    #[test]
+    fn microphone_socket_paths_are_scoped_and_sanitised() {
+        assert_eq!(
+            microphone_socket_path("7C:66:EF:4C:62:97").as_deref(),
+            Some("/run/ds5bridge/mic-7c_66_ef_4c_62_97.sock")
+        );
+        assert!(microphone_socket_path("../../tmp/escape").is_none());
+        assert!(microphone_socket_path("7c:66:ef:4c:62").is_none());
     }
 
     #[test]

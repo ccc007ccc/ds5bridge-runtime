@@ -32,6 +32,7 @@
 //! The fast path is a length check and one integer comparison.
 
 use std::collections::HashMap;
+use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -39,8 +40,8 @@ use ds5_protocol::output::{
     self, AUDIO_RT_ID, AUDIO_STATUS_ID, SET_STATE_BLOCK_LEN, SET_STATE_ID, SET_STATE_LEN,
 };
 use ds5_protocol::{
-    crc, write_wired, BT_HIDP_INPUT_PREFIX, BT_INPUT_REPORT_ID, INPUT_PAYLOAD_LEN,
-    WIRED_INPUT_REPORT_LEN,
+    crc, mic_frame, microphone_socket_path, write_wired, BT_HIDP_INPUT_PREFIX, BT_INPUT_REPORT_ID,
+    INPUT_PAYLOAD_LEN, MIC_OPUS_FRAME_LEN, WIRED_INPUT_REPORT_LEN,
 };
 use ds5_virtual::descriptor::WIRED_REPORT_DESCRIPTOR;
 
@@ -105,6 +106,8 @@ const MIC_AUDIO_FLAG: u8 = 0x02;
 /// ```
 const OFF_NAME: usize = 4;
 const NAME_LEN: usize = 128;
+const OFF_UNIQ: usize = 196;
+const UNIQ_LEN: usize = 64;
 const OFF_RD_SIZE: usize = 260;
 const OFF_BUS: usize = 262;
 const OFF_VENDOR: usize = 264;
@@ -141,6 +144,14 @@ fn debug_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("DS5_HOOK_DEBUG").is_some())
 }
 
+fn nul_terminated(buffer: &[u8]) -> Option<&str> {
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    std::str::from_utf8(&buffer[..end]).ok()
+}
+
 macro_rules! note {
     ($($arg:tt)*) => {
         if debug_enabled() {
@@ -162,39 +173,62 @@ fn is_our_create2(buffer: &[u8]) -> bool {
     vendor == SONY && product == DUALSENSE
 }
 
+/// What should happen to one Bluetooth input report.
+#[derive(Debug, PartialEq, Eq)]
+enum InputAction {
+    Wired(usize),
+    Microphone([u8; MIC_OPUS_FRAME_LEN]),
+    Drop,
+    Pass,
+}
+
 /// Turn a Bluetooth input report into the wired one the driver now expects.
 ///
-/// Returns the new event length, or `None` to pass the original through.
+/// State reports are rewritten in place. Microphone reports cannot be
+/// described by the native USB descriptor, so their Opus frame is returned to
+/// the caller for the runtime side channel and the UHID event is suppressed.
 ///
 /// Three cases, and the third is the interesting one:
 ///
 /// * a state report — `0x31`, sequence, then the 63-byte payload — becomes
 ///   `0x01` and the same payload, because the payload is identical between
 ///   transports and only the header differs;
-/// * a **microphone** frame passes through untouched. The driver, now told it
-///   is a USB device, only recognises report `0x01` and ignores it — while
-///   `hidraw` still delivers it verbatim, which is where this project's audio
-///   engine reads it from. Dropping it here would silence the microphone;
-///   translating it would feed the driver noise as stick and button state.
+/// * a **microphone** frame is copied to the private runtime side channel;
+///   feeding Bluetooth report `0x31` into a native USB descriptor makes the
+///   HID layer discard it before hidraw can see it;
 /// * anything else passes through, because guessing is how this project has
 ///   broken things before.
-fn translate_input(event: &mut [u8]) -> Option<usize> {
-    let size =
-        u16::from_ne_bytes(event[OFF_INPUT_SIZE..OFF_INPUT_SIZE + 2].try_into().ok()?) as usize;
-    let data = event.get(OFF_INPUT_DATA..OFF_INPUT_DATA + size)?;
+fn translate_input(event: &mut [u8]) -> InputAction {
+    let Some(size_bytes) = event.get(OFF_INPUT_SIZE..OFF_INPUT_SIZE + 2) else {
+        return InputAction::Pass;
+    };
+    let size = u16::from_ne_bytes(size_bytes.try_into().unwrap()) as usize;
+    let Some(data) = event.get(OFF_INPUT_DATA..OFF_INPUT_DATA + size) else {
+        return InputAction::Pass;
+    };
 
     // Some stacks prefix the HIDP transaction byte; accept both framings for
     // the same reason the parser does.
-    let body = match *data.first()? {
-        BT_HIDP_INPUT_PREFIX if data.get(1) == Some(&BT_INPUT_REPORT_ID) => &data[1..],
-        BT_INPUT_REPORT_ID => data,
-        _ => return None,
+    let body = match data.first().copied() {
+        Some(BT_HIDP_INPUT_PREFIX) if data.get(1) == Some(&BT_INPUT_REPORT_ID) => &data[1..],
+        Some(BT_INPUT_REPORT_ID) => data,
+        _ => return InputAction::Pass,
     };
-    let sequence = *body.get(1)?;
+    let Some(sequence) = body.get(1).copied() else {
+        return InputAction::Pass;
+    };
     if sequence & MIC_AUDIO_FLAG != 0 {
-        return None;
+        return mic_frame(body.get(2..).unwrap_or_default())
+            .copied()
+            .map(InputAction::Microphone)
+            .unwrap_or(InputAction::Drop);
     }
-    let payload: &[u8; INPUT_PAYLOAD_LEN] = body.get(2..2 + INPUT_PAYLOAD_LEN)?.try_into().ok()?;
+    let Some(payload) = body
+        .get(2..2 + INPUT_PAYLOAD_LEN)
+        .and_then(|payload| payload.try_into().ok())
+    else {
+        return InputAction::Pass;
+    };
 
     let mut wired = [0u8; WIRED_INPUT_REPORT_LEN];
     write_wired(payload, &mut wired);
@@ -202,7 +236,41 @@ fn translate_input(event: &mut [u8]) -> Option<usize> {
     event[OFF_INPUT_SIZE..OFF_INPUT_SIZE + 2]
         .copy_from_slice(&(WIRED_INPUT_REPORT_LEN as u16).to_ne_bytes());
     event[OFF_INPUT_DATA..OFF_INPUT_DATA + WIRED_INPUT_REPORT_LEN].copy_from_slice(&wired);
-    Some(OFF_INPUT_DATA + WIRED_INPUT_REPORT_LEN)
+    InputAction::Wired(OFF_INPUT_DATA + WIRED_INPUT_REPORT_LEN)
+}
+
+fn microphone_socket() -> Option<&'static UnixDatagram> {
+    static SOCKET: OnceLock<Option<UnixDatagram>> = OnceLock::new();
+    SOCKET
+        .get_or_init(|| {
+            let socket = UnixDatagram::unbound().ok()?;
+            socket.set_nonblocking(true).ok()?;
+            Some(socket)
+        })
+        .as_ref()
+}
+
+fn forward_microphone(fd: libc::c_int, frame: &[u8; MIC_OPUS_FRAME_LEN]) {
+    static FORWARDED: AtomicU64 = AtomicU64::new(0);
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+
+    let sent = devices()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .by_fd
+        .get(&fd)
+        .and_then(|outgoing| outgoing.microphone_path.as_deref())
+        .and_then(|path| microphone_socket()?.send_to(frame, path).ok())
+        == Some(frame.len());
+    let counter = if sent { &FORWARDED } else { &MISSED };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 5_000 == 0 {
+        if sent {
+            note!("forwarded {n} microphone frames");
+        } else {
+            note!("microphone side channel unavailable for {n} frames");
+        }
+    }
 }
 
 fn feature_crc(body: &[u8]) -> u32 {
@@ -292,13 +360,15 @@ struct Outgoing {
     /// The persistent set-state block, which is a level rather than a message.
     state: [u8; SET_STATE_BLOCK_LEN],
     sequence: u8,
+    microphone_path: Option<String>,
 }
 
 impl Outgoing {
-    fn new() -> Self {
+    fn new(microphone_path: Option<String>) -> Self {
         Self {
             state: output::DEFAULT_SET_STATE,
             sequence: 0,
+            microphone_path,
         }
     }
 
@@ -315,8 +385,8 @@ struct Devices {
 }
 
 impl Devices {
-    fn register(&mut self, fd: libc::c_int) {
-        self.by_fd.insert(fd, Outgoing::new());
+    fn register(&mut self, fd: libc::c_int, microphone_path: Option<String>) {
+        self.by_fd.insert(fd, Outgoing::new(microphone_path));
     }
 
     fn unregister(&mut self, fd: libc::c_int) {
@@ -337,11 +407,11 @@ fn devices() -> &'static Mutex<Devices> {
     DEVICES.get_or_init(|| Mutex::new(Devices::default()))
 }
 
-fn register(fd: libc::c_int) {
+fn register(fd: libc::c_int, microphone_path: Option<String>) {
     devices()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .register(fd);
+        .register(fd, microphone_path);
 }
 
 fn unregister(fd: libc::c_int) {
@@ -532,6 +602,10 @@ pub unsafe extern "C" fn writev(
 
     match kind {
         UHID_CREATE2 if is_our_create2(buffer) => {
+            let microphone_path = buffer
+                .get(OFF_UNIQ..OFF_UNIQ + UNIQ_LEN)
+                .and_then(nul_terminated)
+                .and_then(microphone_socket_path);
             // Copy before touching: the caller owns that memory and may reuse it.
             let mut patched = buffer.to_vec();
             if !rewrite(&mut patched) {
@@ -543,7 +617,7 @@ pub unsafe extern "C" fn writev(
             };
             let sent = real(fd, &replacement, 1);
             if sent == replacement.iov_len as libc::ssize_t {
-                register(fd);
+                register(fd, microphone_path);
                 note!("tracking DualSense uhid fd {fd}");
             }
             sent
@@ -551,7 +625,7 @@ pub unsafe extern "C" fn writev(
         UHID_INPUT2 if translating(fd) => {
             let mut patched = buffer.to_vec();
             match translate_input(&mut patched) {
-                Some(len) => {
+                InputAction::Wired(len) => {
                     count_translated();
                     let replacement = libc::iovec {
                         iov_base: patched.as_mut_ptr() as *mut libc::c_void,
@@ -566,7 +640,12 @@ pub unsafe extern "C" fn writev(
                         sent
                     }
                 }
-                None => real(fd, iov, iovcnt),
+                InputAction::Microphone(frame) => {
+                    forward_microphone(fd, &frame);
+                    entry.iov_len as libc::ssize_t
+                }
+                InputAction::Drop => entry.iov_len as libc::ssize_t,
+                InputAction::Pass => real(fd, iov, iovcnt),
             }
         }
         UHID_GET_REPORT_REPLY if translating(fd) => {
@@ -656,6 +735,37 @@ mod tests {
             .copy_from_slice(&(report.len() as u16).to_ne_bytes());
         event[OFF_GET_REPORT_DATA..].copy_from_slice(report);
         event
+    }
+
+    fn input_event(report: &[u8]) -> Vec<u8> {
+        let mut event = vec![0u8; OFF_INPUT_DATA + report.len()];
+        event[0..4].copy_from_slice(&UHID_INPUT2.to_ne_bytes());
+        event[OFF_INPUT_SIZE..OFF_INPUT_SIZE + 2]
+            .copy_from_slice(&(report.len() as u16).to_ne_bytes());
+        event[OFF_INPUT_DATA..].copy_from_slice(report);
+        event
+    }
+
+    #[test]
+    fn microphone_input_is_extracted_instead_of_entering_usb_hid() {
+        let mut report = vec![0u8; 2 + 1 + MIC_OPUS_FRAME_LEN];
+        report[0] = BT_INPUT_REPORT_ID;
+        report[1] = MIC_AUDIO_FLAG;
+        report[2] = 0xA5;
+        for (index, byte) in report[3..].iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let mut event = input_event(&report);
+        match translate_input(&mut event) {
+            InputAction::Microphone(frame) => {
+                assert_eq!(frame[0], 0);
+                assert_eq!(
+                    frame[MIC_OPUS_FRAME_LEN - 1],
+                    (MIC_OPUS_FRAME_LEN - 1) as u8
+                );
+            }
+            action => panic!("unexpected input action: {action:?}"),
+        }
     }
 
     #[test]
@@ -848,8 +958,8 @@ mod tests {
     #[test]
     fn output_sequence_and_state_are_scoped_per_uhid_fd() {
         let mut devices = Devices::default();
-        devices.register(10);
-        devices.register(11);
+        devices.register(10, None);
+        devices.register(11, None);
 
         let mut first_a = [0u8; SET_STATE_LEN];
         first_a[0] = SET_STATE_ID;

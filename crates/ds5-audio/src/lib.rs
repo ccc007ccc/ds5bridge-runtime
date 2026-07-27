@@ -45,6 +45,18 @@ pub use ring::{ByteRing, MicRing, Waker};
 use engine::{Command, Engine};
 use ring::ByteRing as Ring;
 
+/// Whole report pairs needed to cover the requested wall-clock duration.
+///
+/// Each encoded frame consumes a 512-sample host epoch, and one Bluetooth
+/// audio report carries two frames. Rounding by reports keeps the final half
+/// pair from being left pending in the engine.
+fn tone_frames(millis: u32) -> u32 {
+    let sample_frames = u64::from(millis) * codec::SAMPLE_RATE as u64;
+    let sample_frames_per_report = 1_000 * engine::EPOCH_FRAMES as u64 * 2;
+    let reports = sample_frames.div_ceil(sample_frames_per_report);
+    (reports * 2) as u32
+}
+
 /// What the daemon needs to know about how audio came up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
@@ -180,8 +192,9 @@ impl Audio {
 
     /// Play a self-test tone for `millis`, generated inside the daemon.
     pub fn play_test_tone(&self, millis: u32) {
-        let frames = millis.min(30_000) / 10;
-        self.command(Command::Tone { frames });
+        self.command(Command::Tone {
+            frames: tone_frames(millis),
+        });
     }
 
     /// Drive the motors for `millis`, so the player can feel the path.
@@ -263,7 +276,7 @@ impl AudioHandle {
 
     pub fn play_test_tone(&self, millis: u32) {
         let _ = self.speaker.send(Command::Tone {
-            frames: millis.min(30_000) / 10,
+            frames: tone_frames(millis),
         });
     }
 
@@ -281,5 +294,17 @@ impl AudioHandle {
 
     pub fn set_keepalive(&self, on: bool) {
         let _ = self.outbox.send(Message::SetKeepalive(on));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tone_frames;
+
+    #[test]
+    fn a_sixty_second_tone_is_not_capped_or_left_as_a_half_pair() {
+        assert_eq!(tone_frames(0), 0);
+        assert_eq!(tone_frames(60_000), 5_626);
+        assert_eq!(tone_frames(60_000) % 2, 0);
     }
 }

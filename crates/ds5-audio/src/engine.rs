@@ -547,6 +547,7 @@ impl Engine {
             }
 
             let mut opus = Box::new([0u8; SPEAKER_OPUS_LEN]);
+            let started = self.debug.is_some().then(std::time::Instant::now);
             let encoded = match self.encoder.as_mut() {
                 Some(encoder) => {
                     let _ = encoder.set_stereo(headset);
@@ -554,6 +555,9 @@ impl Engine {
                 }
                 None => return false,
             };
+            if let (Some(debug), Some(started)) = (self.debug.as_mut(), started) {
+                debug.encode_ns.push(started.elapsed().as_nanos() as u64);
+            }
             if encoded.is_err() {
                 self.metrics.record_audio_error();
                 continue;

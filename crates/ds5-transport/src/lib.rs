@@ -43,7 +43,7 @@ use ds5_telemetry::Metrics;
 /// the only cadence known to work alongside a full audio stream.
 const STATE_INTERVAL: Duration = Duration::from_millis(20);
 
-/// How often to re-send a handshake that has not been answered.
+/// How often to refresh a handshake when explicitly requested.
 ///
 /// The firmware re-sends unconditionally every 500 ms
 /// (`MIC_STATUS_REFRESH_MS`), and copying that verbatim was a mistake: every
@@ -52,11 +52,10 @@ const STATE_INTERVAL: Duration = Duration::from_millis(20);
 /// light. The firmware got away with it because its microphone defaults to
 /// off, so that path almost never ran.
 ///
-/// The retry is still needed — a handshake lost to a marginal link would
-/// otherwise mean a microphone that silently never starts — but it only needs
-/// to run until the controller answers. And the controller does answer, in the
-/// clearest possible way: it starts sending audio-flagged reports. So the
-/// retry stops the moment frames arrive, and resumes if they stop.
+/// The normal path sends once. Retrying an unanswered request forever resets
+/// speaker and haptic playback twice a second when the microphone input path
+/// is unavailable. A stream that previously worked gets one recovery request
+/// after silence; continuous refresh remains an explicit diagnostic option.
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(500);
 
 /// How long the microphone may go quiet before the handshake is presumed lost.
@@ -109,6 +108,14 @@ const PACE_TRIM: Duration = Duration::from_micros(400);
 /// player notices a dropout far more than 60 ms of delay on a speaker whose
 /// transport already costs more than that.
 const TARGET_QUEUE: usize = 3;
+
+/// Queue occupancy that leaves `TARGET_QUEUE` pairs after the first send.
+///
+/// Starting from an empty queue made the rate matcher spend several seconds
+/// slowly building its safety margin. Prebuffering one report beyond the
+/// target starts at the steady-state depth instead. A timeout below still
+/// lets very short sounds through when they cannot fill the queue.
+const START_QUEUE: usize = TARGET_QUEUE + 1;
 
 /// Beyond this the oldest pairs have missed their moment.
 ///
@@ -264,6 +271,8 @@ pub struct Transmitter<S: ReportSink> {
 
     queue: VecDeque<Box<AudioPair>>,
     audio_due: Option<Instant>,
+    audio_started: bool,
+    prebuffer_due: Option<Instant>,
     audio_burst: u32,
 
     state_dirty: bool,
@@ -279,6 +288,9 @@ pub struct Transmitter<S: ReportSink> {
     /// without the controller having to say anything but audio.
     mic_frames_seen: u64,
     mic_last_frame: Option<Instant>,
+    /// Limit recovery to one `0x32` until a new microphone frame proves that
+    /// the stream came back. Failure must remain local to the microphone.
+    mic_recovery_sent: bool,
 
     /// How much the controller is told to buffer, in its own units.
     ///
@@ -344,6 +356,8 @@ impl<S: ReportSink> Transmitter<S> {
             state: output::DEFAULT_SET_STATE,
             queue: VecDeque::with_capacity(MAX_QUEUE + 1),
             audio_due: None,
+            audio_started: false,
+            prebuffer_due: None,
             audio_burst: 0,
             state_dirty: false,
             state_due: None,
@@ -352,6 +366,7 @@ impl<S: ReportSink> Transmitter<S> {
             handshake_due: None,
             mic_frames_seen: 0,
             mic_last_frame: None,
+            mic_recovery_sent: false,
             audio_interval: AUDIO_INTERVAL,
             keepalive: false,
             rumble_until: None,
@@ -472,6 +487,16 @@ impl<S: ReportSink> Transmitter<S> {
                     self.metrics.record_audio_error();
                 }
                 self.queue.push_back(pair);
+                if !self.audio_started {
+                    let now = Instant::now();
+                    self.prebuffer_due
+                        .get_or_insert(now + self.audio_interval * START_QUEUE as u32);
+                    if self.queue.len() >= START_QUEUE {
+                        self.audio_started = true;
+                        self.audio_due = Some(now);
+                        self.prebuffer_due = None;
+                    }
+                }
             }
             Message::Output(report) => {
                 // Only the wired set-state report means anything here.
@@ -490,6 +515,8 @@ impl<S: ReportSink> Transmitter<S> {
                 self.keepalive = on;
                 if on && self.mic_active {
                     self.handshake_due = Some(Instant::now() + HANDSHAKE_RETRY);
+                } else if !on {
+                    self.handshake_due = None;
                 }
             }
             Message::SetBufferLen(len) => self.audio_buffer_len = len,
@@ -511,6 +538,8 @@ impl<S: ReportSink> Transmitter<S> {
             Message::SetMic(active) => {
                 if !self.mic_known || self.mic_active != active {
                     self.mic_active = active;
+                    self.mic_last_frame = None;
+                    self.mic_recovery_sent = false;
                     self.handshake_due = Some(Instant::now());
                 }
             }
@@ -521,7 +550,13 @@ impl<S: ReportSink> Transmitter<S> {
     /// The earliest moment anything could need to be sent.
     fn next_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        let audio = (!self.queue.is_empty()).then(|| self.audio_due.unwrap_or(now));
+        let audio = (!self.queue.is_empty()).then(|| {
+            if self.audio_started {
+                self.audio_due.unwrap_or(now)
+            } else {
+                self.prebuffer_due.unwrap_or(now)
+            }
+        });
         let state = self.state_dirty.then(|| self.state_due.unwrap_or(now));
         let handshake = self.handshake_due;
         let rumble = self.rumble_until;
@@ -534,8 +569,18 @@ impl<S: ReportSink> Transmitter<S> {
     /// Send at most one report, choosing which by the fairness rule.
     pub fn dispatch(&mut self) -> Option<Sent> {
         let now = Instant::now();
+        if !self.audio_started
+            && !self.queue.is_empty()
+            && (self.queue.len() >= START_QUEUE || self.prebuffer_due.is_some_and(|due| now >= due))
+        {
+            self.audio_started = true;
+            self.audio_due = Some(now);
+            self.prebuffer_due = None;
+        }
         let state_ready = self.state_dirty && self.state_due.is_none_or(|due| now >= due);
-        let audio_ready = !self.queue.is_empty() && self.audio_due.is_none_or(|due| now >= due);
+        let audio_ready = self.audio_started
+            && !self.queue.is_empty()
+            && self.audio_due.is_none_or(|due| now >= due);
 
         // An answered handshake needs no repeating: audio arriving *is* the
         // answer. Checking here rather than on a timer of its own means the
@@ -596,6 +641,7 @@ impl<S: ReportSink> Transmitter<S> {
         if frames != self.mic_frames_seen {
             self.mic_frames_seen = frames;
             self.mic_last_frame = Some(now);
+            self.mic_recovery_sent = false;
             // Answered. Stop asking — unless we are deliberately refreshing on
             // the firmware's cadence, in which case answering changes nothing.
             if !self.keepalive {
@@ -604,9 +650,16 @@ impl<S: ReportSink> Transmitter<S> {
             return;
         }
         // Silent for long enough that the stream is not merely hiccuping.
-        let silent_since = self.mic_last_frame.unwrap_or(now);
-        if now.duration_since(silent_since) >= MIC_SILENCE && self.handshake_due.is_none() {
+        let Some(silent_since) = self.mic_last_frame else {
+            return;
+        };
+        if now.duration_since(silent_since) >= MIC_SILENCE
+            && self.handshake_due.is_none()
+            && !self.mic_recovery_sent
+        {
             self.handshake_due = Some(now);
+            self.mic_recovery_sent = true;
+            self.mic_last_frame = None;
         }
     }
 
@@ -666,6 +719,13 @@ impl<S: ReportSink> Transmitter<S> {
             self.metrics.record_audio_error();
         }
 
+        if self.queue.is_empty() {
+            self.audio_started = false;
+            self.audio_due = None;
+            self.prebuffer_due = None;
+            return;
+        }
+
         // Rate-match rather than free-run: the interval bends toward whatever
         // holds the queue at its target, so our clock and the producer's
         // cannot drift apart indefinitely.
@@ -713,11 +773,8 @@ impl<S: ReportSink> Transmitter<S> {
             self.packet_counter = self.packet_counter.wrapping_add(1);
             self.sequence = self.sequence.wrapping_add(1);
             self.mic_known = true;
-            // Retry until the controller answers with audio; `observe_microphone`
-            // clears this the moment frames appear.
             let now = Instant::now();
-            self.mic_last_frame = Some(now);
-            self.handshake_due = self.mic_active.then(|| now + HANDSHAKE_RETRY);
+            self.handshake_due = (self.mic_active && self.keepalive).then(|| now + HANDSHAKE_RETRY);
         } else {
             self.metrics.record_audio_error();
             // Retry on the next pass rather than losing the handshake.
@@ -881,6 +938,34 @@ mod tests {
     }
 
     #[test]
+    fn audio_starts_at_the_target_depth() {
+        let (mut t, _tx, reports) = transmitter();
+        for _ in 0..TARGET_QUEUE {
+            t.accept(Message::Audio(pair()));
+            assert_eq!(t.dispatch(), None, "still filling the startup buffer");
+        }
+        assert!(reports.try_recv().is_err());
+
+        t.accept(Message::Audio(pair()));
+        assert_eq!(t.dispatch(), Some(Sent::Audio));
+        assert_eq!(t.queue.len(), TARGET_QUEUE);
+        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
+    }
+
+    #[test]
+    fn a_short_sound_starts_after_the_prebuffer_timeout() {
+        let (mut t, _tx, reports) = transmitter();
+        t.accept(Message::Audio(pair()));
+        t.prebuffer_due = Some(Instant::now() - Duration::from_millis(1));
+
+        assert_eq!(t.dispatch(), Some(Sent::Audio));
+        assert!(t.queue.is_empty());
+        assert!(!t.audio_started);
+        assert!(t.audio_due.is_none());
+        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
+    }
+
+    #[test]
     fn a_failed_write_does_not_burn_a_sequence_number() {
         // The firmware allocates its transmit buffer before building, so a
         // failure never advances the counters. A gap in the sequence makes
@@ -895,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn enabling_the_microphone_is_a_handshake_with_a_keepalive() {
+    fn enabling_the_microphone_sends_one_handshake() {
         let (mut t, _tx, reports) = transmitter();
         t.accept(Message::SetMic(true));
         t.dispatch();
@@ -904,8 +989,10 @@ mod tests {
         assert_eq!(first[4], 0xFF, "microphone active");
         assert!(crc::verify(&first));
 
-        // The keepalive is armed, and only while the stream should run.
-        assert!(t.handshake_due.is_some());
+        assert!(
+            t.handshake_due.is_none(),
+            "an unanswered request must not reset all audio forever"
+        );
         t.accept(Message::SetMic(false));
         t.dispatch();
         let off = reports.try_recv().expect("0x32 off");
@@ -931,7 +1018,10 @@ mod tests {
         t.accept(Message::SetMic(true));
         t.dispatch();
         assert_eq!(reports.try_recv().map(|r| r[0]), Ok(0x32));
-        assert!(t.handshake_due.is_some(), "unanswered, so retry is armed");
+        assert!(
+            t.handshake_due.is_none(),
+            "the initial request is deliberately one-shot"
+        );
 
         // The controller answers the only way it can: by sending audio.
         metrics.record_mic_frame();
@@ -965,6 +1055,20 @@ mod tests {
             Ok(0x32),
             "a stream that stopped is asked for again"
         );
+        assert!(
+            t.handshake_due.is_none(),
+            "recovery is one-shot until another frame arrives"
+        );
+    }
+
+    #[test]
+    fn explicit_keepalive_still_refreshes_the_microphone() {
+        let (mut t, _tx, reports) = transmitter();
+        t.accept(Message::SetMic(true));
+        t.accept(Message::SetKeepalive(true));
+        t.dispatch();
+        let _ = reports.try_recv();
+        assert!(t.handshake_due.is_some());
     }
 
     #[test]
@@ -987,6 +1091,9 @@ mod tests {
         let mut headset = pair();
         headset.headset = true;
         t.accept(Message::Audio(headset));
+        for _ in 1..START_QUEUE {
+            t.accept(Message::Audio(pair()));
+        }
         t.audio_due = None;
         t.handshake_due = None;
         t.dispatch();

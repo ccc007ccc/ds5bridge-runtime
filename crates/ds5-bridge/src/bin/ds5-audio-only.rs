@@ -47,7 +47,8 @@ fn main() {
     let options = AudioOptions {
         runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
         speaker: true,
-        mic: true,
+        // Keep microphone traffic out of transport A/B tests when requested.
+        mic: std::env::var_os("DS5_TEST_NO_MIC").is_none(),
         buffer_len: 0,
         interval_us: 0,
     };
