@@ -1,0 +1,18 @@
+[package]
+name = "ds5-control"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ds5-bridge = { path = "../ds5-bridge" }
+ds5-telemetry = { path = "../ds5-telemetry" }
+signal-hook.workspace = true
+
+[[bin]]
+name = "ds5bridged"
+path = "src/bin/ds5bridged.rs"

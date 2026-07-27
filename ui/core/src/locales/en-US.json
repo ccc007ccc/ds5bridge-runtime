@@ -1,0 +1,112 @@
+{
+  "app": {
+    "title": "DS5 Bridge"
+  },
+  "state": {
+    "label": {
+      "no_controller": "No controller",
+      "available": "Ready",
+      "bridged": "Bridged",
+      "blocked": "Blocked"
+    },
+    "advice": {
+      "no_controller": "Turn the controller on, or pair it over Bluetooth.",
+      "available": "Ready. Turning this on hides the controller from other programs and publishes a wired one.",
+      "bridged": "Working. Games see a wired DualSense.",
+      "blocked": "This system grants controller access in a way the bridge will not override."
+    }
+  },
+  "link": {
+    "good": "Good",
+    "fair": "Fair",
+    "poor": "Poor",
+    "unknown": "—"
+  },
+  "section": {
+    "bridge": "Bridge",
+    "link": "Link",
+    "intervals": "Arrival intervals",
+    "diagnostics": "Diagnostics",
+    "audio": "Audio"
+  },
+  "reading": {
+    "rate": "Report rate",
+    "stalls": "Stalls",
+    "stallsHint": "gaps over 10 ms",
+    "gapP99": "Gap p99",
+    "bridgeAdded": "Added by bridge",
+    "p99": "p99"
+  },
+  "switch": {
+    "label": "Bridge the controller"
+  },
+  "empty": {
+    "noMeasurement": "Nothing to measure until the bridge is running."
+  },
+  "burst": {
+    "even": "Reports arrive evenly spaced.",
+    "paired": "{percent} of reports arrive back to back in pairs; the rest follow a gap of a few milliseconds. This is how Bluetooth delivers them, not a fault."
+  },
+  "connection": {
+    "connecting": "Connecting to the bridge daemon…",
+    "unreachable": "The bridge daemon is not running. Start ds5bridged, then this panel will connect on its own.",
+    "incompatible": "The daemon speaks protocol {theirs}; this interface speaks {ours}. Update whichever is older."
+  },
+  "value": {
+    "over": "over",
+    "atMost": "≤ {value}",
+    "hz": "{value} Hz",
+    "perSecond": "{value}/s",
+    "nanoseconds": "{value} ns",
+    "microseconds": "{value} µs",
+    "milliseconds": "{value} ms",
+    "seconds": "{value}s",
+    "minutesSeconds": "{minutes}m {seconds}s",
+    "hoursMinutes": "{hours}h {minutes}m"
+  },
+  "chart": {
+    "barRange": "{from} to {to}",
+    "barOver": "over {from}"
+  },
+  "diagnostics": {
+    "state": "state",
+    "connection": "connection",
+    "protocol": "protocol",
+    "hidraw": "hidraw",
+    "controller": "controller",
+    "virtualDevice": "virtual device",
+    "rate": "rate",
+    "gapP50": "gap p50",
+    "gapP99": "gap p99",
+    "gapMax": "gap max",
+    "bridgeP50": "bridge p50",
+    "bridgeP99": "bridge p99",
+    "bridgeMax": "bridge max",
+    "stalls": "stalls",
+    "reports": "reports",
+    "micFrames": "mic frames",
+    "outputReports": "output reports",
+    "errors": "errors",
+    "speakerFrames": "speaker frames",
+    "micDecoded": "mic decoded",
+    "audioErrors": "audio errors"
+  },
+  "audio": {
+    "speaker": "Controller audio",
+    "speakerHint": "Speaker, headset jack and haptics",
+    "mic": "Microphone",
+    "micHint": "Enabling makes the controller stream audio",
+    "level": "Mic level",
+    "unavailable": "Audio is off because PipeWire could not be reached. Input and rumble still work.",
+    "idle": "Audio devices appear once the bridge is running.",
+    "buffer": "Audio buffer",
+    "bufferHint": "How much the controller holds back. More is steadier, and later.",
+    "bufferUnit": "{value} frames",
+    "test": "Self test",
+    "testHint": "Generated in the bridge, so it does not go through PipeWire",
+    "testTone": "Play tone",
+    "testRumble": "Rumble",
+    "testBoth": "Tone + rumble",
+    "testRunning": "Running…"
+  }
+}

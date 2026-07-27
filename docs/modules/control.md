@@ -1,0 +1,145 @@
+# Module: control
+
+The one API both front ends speak. A Unix domain socket carrying
+newline-delimited JSON.
+
+Status: implemented as `crates/ds5-control`, verified on hardware with two
+concurrent clients.
+
+## Why one socket and not two APIs
+
+The Decky plugin and the desktop application need identical functionality. If
+each had its own path into the daemon, the two would drift and every feature
+would be implemented twice. Instead there is a single socket protocol; the
+desktop application connects to it directly, and Decky's Python backend forwards
+bytes without interpreting them.
+
+That forwarding is the entire Decky backend. It adds no logic, so there is
+nothing in it that can disagree with the desktop side.
+
+## Transport
+
+`/run/ds5bridge/control.sock`, `SOCK_STREAM`, owner root, mode `0660`, group
+chosen at install time so the desktop user can connect without being root.
+
+`/run` because the daemon already writes its udev rule there and neither should
+survive a reboot. A socket in `/run` also disappears if the daemon dies, so a
+client can tell the difference between "not running" and "running but wedged".
+
+## Message shape
+
+One JSON object per line, in both directions. Newline-delimited rather than
+length-prefixed because it stays debuggable with `socat` and the messages are
+small; the hot path never touches this socket, so the parsing cost is irrelevant.
+
+### Requests
+
+```json
+{"id": 1, "method": "status"}
+{"id": 2, "method": "subscribe", "params": {"hz": 10}}
+{"id": 3, "method": "bridge.start"}
+{"id": 4, "method": "bridge.stop"}
+{"id": 5, "method": "audio.set", "params": {"speaker": true, "mic": false}}
+```
+
+### Responses and events
+
+```json
+{"id": 1, "result": { ...status... }}
+{"event": "telemetry", "data": { ...snapshot... }}
+{"id": 3, "error": {"code": "no_controller", "message": "..."}}
+```
+
+A response always carries the `id` it answers. Events never do, so a client can
+tell them apart without tracking state.
+
+## Subscription rather than polling
+
+A client subscribes once and the daemon pushes telemetry at the requested rate,
+capped server-side. Polling would mean a request per sample per client and a
+round trip of latency in a number that is already a snapshot.
+
+The cap matters: a client asking for 1000 Hz gets the cap, not 1000 Hz, and is
+told so. Nothing a front end does may turn into load on the daemon.
+
+## Status is not telemetry
+
+`status` answers "what is the bridge doing and what should the user do about
+it" and changes rarely. Telemetry answers "what are the numbers right now" and
+changes constantly. Keeping them separate means the UI can render its structure
+from `status` and only re-render numbers from the stream.
+
+Status distinguishes states that need different actions from the user:
+
+| State | Meaning |
+|---|---|
+| `no_controller` | nothing paired or connected |
+| `available` | controller present, bridge not running |
+| `bridged` | virtual device published, translation running |
+| `blocked` | cannot claim on this system, with the reason |
+
+`blocked` exists because the access module refuses to act on systems that grant
+access through group membership. The UI must be able to explain that rather than
+showing a switch that silently does nothing.
+
+## Concurrency
+
+Multiple clients are allowed and expected: the Decky panel and the desktop
+application may both be open. Each has its own subscription rate. Commands are
+serialised by the daemon; the last writer wins and every client sees the result
+through the next status message, so the two front ends cannot disagree about
+what state the bridge is in.
+
+## Authentication
+
+None beyond filesystem permissions. Anything that can open the socket is already
+running as a user the system trusts with the controller. Adding a token would
+protect nothing and would have to be shared with both front ends.
+
+## Versioning
+
+Every response carries a protocol version. A front end that sees a version it
+does not understand says so plainly rather than rendering a broken panel; this
+matters because the Decky plugin and the daemon are packaged separately and can
+be updated independently.
+
+## Decisions the implementation closed
+
+**Who owns the socket.** Neither `wheel` nor a new group: the socket is mode
+`0600` owned by the *uid* of the desktop session, found from `SUDO_UID` or from
+`/run/user/<uid>`. A dedicated group would have to be created at install time,
+which is exactly the kind of persistent change the access design avoids, and
+`wheel` is broader than the one account that actually sits at the machine. If no
+session is found the socket stays root-only, which is the right failure: a
+socket open to more people than expected is worse than one that needs `sudo`.
+
+**Raw buckets or only percentiles.** Both. The interval histogram is fourteen
+integers — thirteen edges plus the unbounded top bucket — which is nothing at
+10 Hz, and it turned out to be the only way to see
+that this link delivers in bursts — percentiles alone make a bimodal
+distribution look like a broken one.
+
+**What window the telemetry describes.** A fixed one-second sliding window, not
+"since the last event I sent". The first implementation differenced against the
+previous event, which tied the averaging window to the subscription rate: a
+30 Hz client averaged over 33 ms, its rate swung between 300 and 700 Hz, and its
+link quality could never be decided because the window was shorter than the
+minimum needed to judge one. Asking more often made the numbers worse, which is
+backwards. Now every client sees the same second of history however often it
+asks, and asking more often only makes the picture smoother.
+
+## Shutdown
+
+`SIGINT`, `SIGTERM` and `SIGHUP` are handled, and the handler is installed
+*before* anything is claimed. This is not tidiness. `systemctl stop` sends
+`SIGTERM`, whose default action terminates a process without running a single
+destructor, and an early build did exactly that: it left the udev rule in place
+and the user's controller invisible to every unprivileged program on the
+machine, with nothing on screen to explain why. Measured shutdown from signal to
+released controller is under 300 ms.
+
+The same flag the signal handler sets is the flag both pumps read, so nothing
+has to notice the signal and relay it — one fewer place for a shutdown to get
+stuck. Each pump waits on its descriptor in bounded slices rather than blocking
+indefinitely, which is what makes joining them safe even from a controller that
+has gone completely silent.

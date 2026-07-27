@@ -1,0 +1,10 @@
+{
+  "name": "DS5 Bridge",
+  "author": "ds5bridge",
+  "flags": ["root"],
+  "publish": {
+    "tags": ["controller", "bluetooth"],
+    "description": "Presents a Bluetooth DualSense to the system as a wired one, so games that treat the two differently see the wired path.",
+    "image": ""
+  }
+}

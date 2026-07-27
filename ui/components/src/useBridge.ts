@@ -1,0 +1,182 @@
+/**
+ * The wiring both shells share: connect, subscribe, smooth, expose.
+ *
+ * This exists so that neither shell contains logic. A shell decides where
+ * components sit and supplies a transport; everything about *what* is shown is
+ * decided here or in the components, which is what keeps the Decky panel and
+ * the desktop app from drifting apart.
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import {
+  BridgeClient,
+  Smoothed,
+  type Connection,
+  type Status,
+  type Telemetry,
+  type TransportFactory,
+} from "@ds5bridge/core";
+
+export interface Bridge {
+  status: Status;
+  telemetry: Telemetry | null;
+  connection: Connection;
+  /** Smoothed for display; `telemetry.rate_hz` stays raw for diagnostics. */
+  rateHz: number;
+  /** True while a start or stop is in flight, so the switch can be held. */
+  busy: boolean;
+  /** The last command that failed, cleared by the next one. */
+  lastError: string | null;
+  toggle: (on: boolean) => void;
+  setSpeaker: (on: boolean) => void;
+  setMic: (on: boolean) => void;
+  /** Controller-side buffer depth, applied without interrupting playback. */
+  setBuffer: (len: number) => void;
+  /** A tone and/or rumble generated inside the daemon. */
+  selfTest: (what: { tone: boolean; rumble: boolean }) => void;
+  /** True until a self-test would have finished, so the buttons can rest. */
+  testing: boolean;
+}
+
+const UNKNOWN: Status = { state: "no_controller" };
+
+export function useBridge(
+  connect: TransportFactory,
+  options: { hz?: number } = {},
+): Bridge {
+  const [status, setStatus] = useState<Status>(UNKNOWN);
+  const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
+  const [connection, setConnection] = useState<Connection>({ kind: "connecting" });
+  const [rateHz, setRateHz] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [lastError, setLastError] = useState<string | null>(null);
+
+  const smoothed = useMemo(() => new Smoothed(), []);
+  const clientRef = useRef<BridgeClient | null>(null);
+
+  useEffect(() => {
+    const client = new BridgeClient(
+      connect,
+      {
+        onStatus: setStatus,
+        onTelemetry: (value) => {
+          setTelemetry(value);
+          setRateHz(smoothed.push(value.rate_hz));
+        },
+        onConnection: (value) => {
+          setConnection(value);
+          // Numbers from a connection that has ended are stale, and leaving
+          // them on screen makes a dead daemon look like a working one.
+          if (value.kind !== "connected") {
+            setTelemetry(null);
+            smoothed.reset();
+            setRateHz(0);
+          }
+        },
+      },
+      options.hz === undefined ? {} : { hz: options.hz },
+    );
+    clientRef.current = client;
+    void client.start();
+    return () => {
+      client.stop();
+      clientRef.current = null;
+    };
+    // The transport factory and rate are fixed for a shell's lifetime;
+    // rebuilding the client on every render would reconnect continuously.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const setAudio = useCallback((options: { speaker?: boolean; mic?: boolean }) => {
+    const client = clientRef.current;
+    if (!client) return;
+    client.setAudio(options).then(setStatus, (error: unknown) => {
+      setLastError(error instanceof Error ? error.message : String(error));
+    });
+  }, []);
+  const setSpeaker = useCallback(
+    (on: boolean) => setAudio({ speaker: on }),
+    [setAudio],
+  );
+  const setMic = useCallback((on: boolean) => setAudio({ mic: on }), [setAudio]);
+
+  // Applied optimistically so the slider tracks the finger. The daemon clamps
+  // and echoes the value back; if it disagrees, the pushed status corrects it.
+  const setBuffer = useCallback((len: number) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setStatus((current) =>
+      current?.audio
+        ? { ...current, audio: { ...current.audio, buffer_len: len } }
+        : current,
+    );
+    client.setAudioBuffer(len).catch((error: unknown) => {
+      setLastError(error instanceof Error ? error.message : String(error));
+    });
+  }, []);
+
+  const [testing, setTesting] = useState(false);
+  const selfTest = useCallback((what: { tone: boolean; rumble: boolean }) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const toneMs = what.tone ? 4000 : 0;
+    const rumbleMs = what.rumble ? 1500 : 0;
+    setTesting(true);
+    client
+      .selfTest({
+        tone: what.tone,
+        rumble: what.rumble,
+        tone_ms: toneMs,
+        rumble_ms: rumbleMs,
+      })
+      .catch((error: unknown) => {
+        setLastError(error instanceof Error ? error.message : String(error));
+      })
+      // Re-enabled when the test would have finished rather than when the
+      // request returns: the request returns immediately, the sound does not.
+      .finally(() => {
+        window.setTimeout(
+          () => setTesting(false),
+          Math.max(toneMs, rumbleMs) + 200,
+        );
+      });
+  }, []);
+
+  const toggle = useCallback((on: boolean) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusy(true);
+    setLastError(null);
+    const done = (next: Status) => {
+      // Applied straight away rather than waiting for the pushed status, so the
+      // switch does not sit visibly behind the thing it just did.
+      setStatus(next);
+      setBusy(false);
+    };
+    const failed = (error: unknown) => {
+      setLastError(error instanceof Error ? error.message : String(error));
+      setBusy(false);
+    };
+    if (on) {
+      client.startBridge().then(done, failed);
+    } else {
+      client.stopBridge().then(done, failed);
+    }
+  }, []);
+
+  return {
+    setBuffer,
+    selfTest,
+    testing,
+    status,
+    telemetry,
+    connection,
+    rateHz,
+    busy,
+    lastError,
+    toggle,
+    setSpeaker,
+    setMic,
+  };
+}

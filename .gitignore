@@ -1,0 +1,14 @@
+/target/
+**/target/
+
+ui/**/node_modules/
+ui/**/dist/
+ui/**/build/
+ui/decky/*.zip
+
+# Hardware captures are collected separately from source commits.
+/captures/
+/artifacts/
+
+*.log
+.DS_Store

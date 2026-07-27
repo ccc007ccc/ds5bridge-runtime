@@ -1,0 +1,15 @@
+{
+  "name": "ds5bridge-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @ds5bridge/desktop dev",
+    "verify": "pnpm -r build && pnpm -r typecheck && pnpm -r test",
+    "test": "pnpm -r test",
+    "package": "pnpm --filter @ds5bridge/decky package"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

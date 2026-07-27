@@ -1,0 +1,1018 @@
+//! Turning samples into frames, and frames back into samples.
+//!
+//! This is the middle of the audio pipeline: PipeWire on one side, the
+//! transmitter on the other, and nothing here knows about either. PCM arrives
+//! in a lock-free ring and encoded pairs leave through a channel; whether the
+//! far side is a controller or a test is not this module's business, which is
+//! also what makes it testable without hardware.
+//!
+//! It does *not* write to the controller. An earlier version did, and also
+//! owned the sequence counter, the set-state block and the microphone
+//! handshake — four jobs, of which only two are audio. Those moved to
+//! `ds5-transport`; see `docs/modules/transport.md` for why they belong
+//! together, and apart from this.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ds5_protocol::output::{HAPTICS_BLOCK_LEN, SPEAKER_OPUS_LEN};
+use ds5_telemetry::Metrics;
+use ds5_transport::{AudioPair, Message};
+
+use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
+use crate::ring::{ByteRing, MicRing, Waker};
+
+/// The sink's frame layout: four channels of S16 at 48 kHz.
+///
+/// Speaker left and right on 0 and 1, haptics left and right on 2 and 3 — the
+/// same layout a real DualSense presents over USB, where the haptic pair is
+/// the *rear* channel pair. See `docs/modules/device-model.md`.
+pub const SINK_CHANNELS: usize = 4;
+
+/// Host frames consumed per Opus frame.
+///
+/// Not 480, and this cost the project a great deal. An Opus frame holds 480
+/// samples and is *encoded* at 48 kHz — so a 480-frame block looks like the
+/// obvious unit, and an earlier version of this file removed the firmware's
+/// 512-frame epoch and its resampler on exactly that reasoning, calling them
+/// artefacts of a microcontroller that preferred a power of two.
+///
+/// They are not artefacts. Two independent working implementations consume
+/// **512** host frames per Opus frame:
+///
+/// * the Pico DS5Dongle: `resampler_audio.SetRates(51200, 48000)` and
+///   `Prealloc(2, 512, 480)`, feeding `ResamplePrepare(512, ...)` into
+///   `ResampleOut(..., 480, ...)`, with the commit note "将 512 frames 重采样成
+///   480 frames 以解决噪音问题";
+/// * the Ai-M61 firmware: `resample_epoch_speaker_mono`, an exact 16/15
+///   recurrence over a 512-frame epoch.
+///
+/// So one Opus frame is 10.667 ms of *host* time, not 10 ms, and 48 kHz of
+/// input yields 93.75 frames a second rather than 100. Sending 100 overfeeds
+/// the controller by 6.67%: its buffer fills at that rate and is periodically
+/// flushed, which is heard as continuous chopping while every measurement on
+/// the host side — PCM continuity, frame size, send jitter, queue depth, the
+/// packets on the air — reads perfectly correct, because the surplus lands in
+/// the one buffer nobody here can see. It also explains why raising the
+/// controller's buffer helped monotonically and never sufficed: a bigger
+/// reservoir takes longer to overflow at a constant fill rate.
+pub const EPOCH_FRAMES: usize = 512;
+pub const SINK_FRAME_BYTES: usize = EPOCH_FRAMES * SINK_CHANNELS * 2;
+
+/// Haptics ride at 3 kHz: every sixteenth frame of the 512-frame epoch, two
+/// channels of `i8`, filling the 64-byte block exactly as 32 L/R pairs.
+///
+/// 3 kHz rather than 3.2, for the same reason the epoch is 512 rather than
+/// 480. Both references say so directly: the Pico resamples the haptic pair
+/// with `SetRates(48000, 3000)`, and SAxense paces a 64-byte block at
+/// `64 / (3000 * 2)` = 10.667 ms. An earlier version here derived the factor
+/// from the 480-sample Opus frame instead and produced 3.2 kHz — the same
+/// 16/15 error as the speaker path, and audible in the actuators on its own.
+const HAPTICS_DECIMATION: usize = EPOCH_FRAMES / (HAPTICS_BLOCK_LEN / 2);
+
+/// Beyond this the oldest PCM has missed its moment.
+///
+/// This is a *latency* bound, and it has to exceed one PipeWire callback, not
+/// one frame. `clock.max-quantum` here is 8192 frames, which for the
+/// four-channel sink arrives as a single 64 KiB chunk — 17 of our frames,
+/// 170 ms of audio, delivered at once and then nothing for 170 ms. Averaged
+/// out that is exactly the rate the controller consumes, so there is no real
+/// backlog; the ring merely oscillates between empty and one chunk.
+///
+/// A first version set this to 4 and treated everything above it as stale,
+/// which discarded thirteen frames out of every seventeen the moment the graph
+/// moved to a large quantum — a 76% drop rate, and audible.
+const MAX_BACKLOG_FRAMES: usize = 24;
+
+/// One pair of self-test tone frames per this long.
+///
+/// 20 ms is the arithmetic answer — two 480-sample frames at 48 kHz. Whether
+/// it is the *controller's* answer is the open question: SAxense paces the
+/// haptic block at 64 samples / (3000 Hz x 2ch) = 10.667 ms, and the firmware
+/// builds each frame from a 512-sample epoch, which is the same 10.667 ms.
+/// Two of those is 21.333 ms, not 20. `DS5_TONE_INTERVAL_US` overrides this so
+/// the difference can be heard rather than argued about.
+fn tone_interval() -> Duration {
+    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        std::env::var("DS5_TONE_INTERVAL_US")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_micros)
+            // Two 512-frame epochs of host time, which is what one report
+            // carries and what the controller spends playing it.
+            .unwrap_or(Duration::from_micros(21_333))
+    })
+}
+
+/// State the input hot path shares with the audio pipeline, all lock-free.
+pub struct Shared {
+    /// Microphone Opus frames, pushed by the input pump.
+    pub mic: MicRing,
+    /// The input payload's status byte 53. Written by the hot path with one
+    /// relaxed store per report; bit 0 is the headset jack.
+    pub jack: AtomicU8,
+    /// The engine's doorbell, rung after a push to `mic`.
+    ///
+    /// Without it the engine learns about microphone frames only when
+    /// something else wakes it, which with nothing playing is its 200 ms
+    /// shutdown bound: five wakes a second against a ring holding eight
+    /// frames is forty frames a second through a hundred-frame stream. That
+    /// was measured, at exactly 40/s, before this existed.
+    ///
+    /// Shared with the PipeWire callback rather than duplicated, because both
+    /// producers are waking the same thread for the same reason.
+    pub waker: Arc<Waker>,
+}
+
+impl Shared {
+    pub fn new() -> Self {
+        Shared {
+            // The controller sends one microphone frame per 10 ms; eight slots
+            // is 80 ms of tolerance for a scheduler hiccup on our side. It is
+            // only that small because `waker` empties it promptly.
+            mic: MicRing::new(8),
+            jack: AtomicU8::new(0),
+            waker: Arc::new(Waker::default()),
+        }
+    }
+
+    pub fn headphones_connected(&self) -> bool {
+        self.jack.load(Ordering::Relaxed) & 0x01 != 0
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What the control plane can ask the engine to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Turn the speaker path on or off.
+    Speaker(bool),
+    /// Synthesise this many 10 ms frames of test tone and send them as if an
+    /// application had played them.
+    ///
+    /// Generated *here*, downstream of PipeWire, on purpose. Everything from
+    /// the encoder to the radio is exercised and the graph is not, so a tone
+    /// that stutters and a played file that stutters mean different things.
+    /// That makes this a diagnostic as much as a convenience.
+    Tone { frames: u32 },
+}
+
+/// Encodes application audio into frame pairs and decodes the microphone.
+pub struct Engine {
+    outbox: Sender<Message>,
+    /// The speaker switch. Its own channel rather than a shared enum, because
+    /// it is the only control this side owns and mixing it into the
+    /// transmitter's inbox would mean the transmitter forwarding messages it
+    /// has no use for.
+    speaker_switch: Receiver<Command>,
+    shared: Arc<Shared>,
+    metrics: Arc<Metrics>,
+    /// Application audio for the controller, four-channel interleaved S16.
+    speaker_pcm: Arc<ByteRing>,
+    /// Decoded microphone audio for the host, mono S16.
+    mic_pcm: Arc<ByteRing>,
+
+    encoder: Option<SpeakerEncoder>,
+    decoder: Option<MicDecoder>,
+
+    speaker_enabled: bool,
+    /// Frames of self-test tone still to synthesise, and the phase to
+    /// continue from.
+    ///
+    /// A tone has no producer to pace it. Application audio arrives from
+    /// PipeWire at the rate it is played, but a synthesised tone would be
+    /// generated as fast as the loop can run — three seconds of it in a few
+    /// milliseconds, which overruns the transmitter's queue and is discarded
+    /// down to the last quarter second. Measured on the first attempt: 14
+    /// reports a second instead of 50. So the tone paces itself.
+    tone_frames: u32,
+    tone_phase: f32,
+    tone_due: Option<std::time::Instant>,
+    /// The first frame of a pair, waiting for its partner.
+    pending: Option<(Box<[u8; SPEAKER_OPUS_LEN]>, [u8; HAPTICS_BLOCK_LEN])>,
+
+    /// DS5_CODEC_DEBUG=1: what the controller actually sends, and what the
+    /// codecs actually cost. Both were documented from the firmware's source
+    /// rather than from this link.
+    debug: Option<CodecDebug>,
+}
+
+#[derive(Default)]
+struct CodecDebug {
+    since: Option<std::time::Instant>,
+    /// Distinct microphone TOC bytes seen. The TOC encodes mode, bandwidth,
+    /// channel count and frame size, so one byte answers what the stream is.
+    mic_toc: std::collections::BTreeSet<u8>,
+    mic_samples: std::collections::BTreeSet<usize>,
+    encode_ns: Vec<u64>,
+    decode_ns: Vec<u64>,
+    /// One frame is dumped verbatim, to be shipped as a test fixture.
+    dumped: bool,
+    /// Distinct values of the byte the jack state is read from. A stable
+    /// value with bit 0 clear is a jack byte with nothing plugged in; a value
+    /// wandering over a low nibble would mean we were reading battery
+    /// capacity one byte away.
+    jack: std::collections::BTreeSet<u8>,
+
+    // What the PCM itself looks like, before the encoder sees it. Report
+    // rates being correct says nothing about the content, and a stutter with
+    // a correct rate has to be a content fault.
+    /// Frames popped from the ring this second. Should be 100.
+    frames: u32,
+    /// Frames whose speaker channels are entirely zero — a gap arriving as
+    /// silence rather than as a missing frame.
+    silent: u32,
+    /// Joins between consecutive frames where the waveform jumps. A
+    /// continuous signal steps by a little; a dropped or repeated chunk steps
+    /// by a lot, and that step is what a click is.
+    joins: u32,
+    breaks: u32,
+    worst_join: i32,
+    /// Samples at or near full scale — what clipping sounds like.
+    clipped: u32,
+    /// Last speaker sample of the previous frame, to measure the join.
+    tail: Option<i16>,
+
+    // The same inspection again, but on the far side of the codec.
+    //
+    // Everything measured so far looked at the PCM going *in*. That says
+    // nothing about what comes out: a stream that encodes without error can
+    // still decode to something chopped, and the controller only ever sees
+    // the decoded side. This closes that gap by decoding our own frames back
+    // and looking at the result exactly as if it were the input.
+    loopback: Option<Box<crate::codec::MicDecoder>>,
+    lb_tail: Option<i16>,
+    lb_joins: u32,
+    lb_breaks: u32,
+    lb_worst: i32,
+    lb_silent: u32,
+    lb_fail: u32,
+}
+
+impl CodecDebug {
+    /// Look at one frame of speaker PCM the way an ear would: is it there, is
+    /// it continuous with the frame before it, and is it in range?
+    fn inspect(&mut self, stereo: &[i16; FRAME_SAMPLES * 2]) {
+        self.frames += 1;
+        let left = || stereo.iter().step_by(2);
+        if left().all(|sample| *sample == 0) {
+            self.silent += 1;
+        }
+        self.clipped += left().filter(|s| s.unsigned_abs() > 32_000).count() as u32;
+
+        let head = stereo[0];
+        if let Some(tail) = self.tail {
+            // Compare the join between frames against the largest step *inside*
+            // this frame. A signal that steps by more at its seam than it ever
+            // does internally has a discontinuity there, whatever its content.
+            let inside = left()
+                .zip(left().skip(1))
+                .map(|(a, b)| (*b as i32 - *a as i32).abs())
+                .max()
+                .unwrap_or(0);
+            let join = (head as i32 - tail as i32).abs();
+            self.joins += 1;
+            if join > inside.max(1500) * 2 {
+                self.breaks += 1;
+            }
+            self.worst_join = self.worst_join.max(join);
+        }
+        self.tail = Some(stereo[stereo.len() - 2]);
+    }
+
+    /// Decode a frame we just encoded and inspect the result the same way.
+    fn inspect_encoded(&mut self, packet: &[u8]) {
+        let decoder = self
+            .loopback
+            .get_or_insert_with(|| Box::new(crate::codec::MicDecoder::new().expect("decoder")));
+        let mut pcm = [0i16; FRAME_SAMPLES];
+        let samples = match decoder.decode_slice(packet, &mut pcm) {
+            Ok(samples) => samples,
+            Err(_) => {
+                self.lb_fail += 1;
+                return;
+            }
+        };
+        let heard = &pcm[..samples];
+        if heard.iter().all(|sample| *sample == 0) {
+            self.lb_silent += 1;
+        }
+        let head = *heard.first().unwrap_or(&0);
+        if let Some(tail) = self.lb_tail {
+            let inside = heard
+                .windows(2)
+                .map(|pair| (pair[1] as i32 - pair[0] as i32).abs())
+                .max()
+                .unwrap_or(0);
+            let join = (head as i32 - tail as i32).abs();
+            self.lb_joins += 1;
+            if join > inside.max(1500) * 2 {
+                self.lb_breaks += 1;
+            }
+            self.lb_worst = self.lb_worst.max(join);
+        }
+        self.lb_tail = heard.last().copied();
+    }
+
+    fn flush(&mut self, now: std::time::Instant) {
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_secs(1) {
+            return;
+        }
+        let stat = |samples: &mut Vec<u64>| {
+            if samples.is_empty() {
+                return "-".to_string();
+            }
+            samples.sort_unstable();
+            let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize] / 1000;
+            format!("p50 {}us p99 {}us max {}us", at(0.5), at(0.99), at(1.0))
+        };
+        eprintln!(
+            "[codec] mic_toc {:02X?} | encode {} | decode {} | jack {:02X?}",
+            self.mic_toc,
+            stat(&mut self.encode_ns),
+            stat(&mut self.decode_ns),
+            self.jack
+        );
+        eprintln!(
+            "[pcm]   frames {:3}/s  silent {:3}  breaks {:3}/{:<4} worst {:6}  clipped {}",
+            self.frames, self.silent, self.breaks, self.joins, self.worst_join, self.clipped
+        );
+        eprintln!(
+            "[opus]  解回来: breaks {:3}/{:<4} worst {:6}  silent {:3}  decode_fail {}",
+            self.lb_breaks, self.lb_joins, self.lb_worst, self.lb_silent, self.lb_fail
+        );
+        *self = CodecDebug {
+            since: Some(now),
+            dumped: self.dumped,
+            tail: self.tail,
+            loopback: self.loopback.take(),
+            lb_tail: self.lb_tail,
+            ..Default::default()
+        };
+    }
+}
+
+impl Engine {
+    pub fn new(
+        outbox: Sender<Message>,
+        speaker_switch: Receiver<Command>,
+        shared: Arc<Shared>,
+        metrics: Arc<Metrics>,
+        speaker_pcm: Arc<ByteRing>,
+        mic_pcm: Arc<ByteRing>,
+    ) -> Self {
+        Engine {
+            outbox,
+            speaker_switch,
+            shared,
+            metrics,
+            speaker_pcm,
+            mic_pcm,
+            // A codec that will not start leaves the field empty and that half
+            // of the pipeline silent, rather than taking the bridge with it.
+            encoder: SpeakerEncoder::new().ok(),
+            decoder: MicDecoder::new().ok(),
+            speaker_enabled: true,
+            tone_frames: 0,
+            tone_phase: 0.0,
+            tone_due: None,
+            pending: None,
+            debug: std::env::var_os("DS5_CODEC_DEBUG").map(|_| CodecDebug::default()),
+        }
+    }
+
+    pub fn set_speaker(&mut self, enabled: bool) {
+        self.speaker_enabled = enabled;
+        if !enabled {
+            self.drain_stale_pcm();
+        }
+    }
+
+    /// Run until `stop` is set.
+    ///
+    /// Waits on the PCM ring rather than polling a clock. The transmitter owns
+    /// the cadence at which frames reach the controller; this side only has to
+    /// keep up, and it does so about fifty times faster than real time.
+    pub fn run(&mut self, stop: &AtomicBool) {
+        while !stop.load(Ordering::Relaxed) {
+            while let Ok(command) = self.speaker_switch.try_recv() {
+                match command {
+                    Command::Speaker(enabled) => self.set_speaker(enabled),
+                    Command::Tone { frames } => {
+                        self.tone_frames = frames;
+                        self.tone_phase = 0.0;
+                        self.tone_due = Some(std::time::Instant::now());
+                    }
+                }
+            }
+            let worked = self.pump_speaker() | self.pump_mic();
+            let jack = self.shared.jack.load(Ordering::Relaxed);
+            if let Some(debug) = self.debug.as_mut() {
+                debug.jack.insert(jack);
+                debug.flush(std::time::Instant::now());
+            }
+            if !worked {
+                // Nothing to do. The wait is bounded so a stop is noticed; it
+                // is not a poll interval, and an idle engine wakes five times
+                // a second rather than five hundred. A running self-test tone
+                // is the one thing this side paces itself, so it gets a wait
+                // short enough to keep its cadence.
+                let bound = match self.tone_due {
+                    Some(due) => due.saturating_duration_since(std::time::Instant::now()),
+                    None => Duration::from_millis(200),
+                };
+                std::thread::park_timeout(bound);
+            }
+        }
+    }
+
+    /// Encode whatever PCM is waiting. Returns whether anything was done.
+    pub fn pump_speaker(&mut self) -> bool {
+        // A self-test tone displaces application audio rather than mixing with
+        // it: the point is to hear the path, not the mixture.
+        if self.tone_frames > 0 {
+            return self.pump_tone();
+        }
+        if self.encoder.is_none() {
+            return false;
+        }
+        if !self.speaker_enabled {
+            self.drain_stale_pcm();
+            return false;
+        }
+
+        // Past the latency bound the oldest frames are genuinely stale: their
+        // moment has gone, and playing them late is worse than not playing
+        // them. A deliberate drop is not an error, so it is not counted as
+        // one; the ring keeps its own tally.
+        let mut stale = [0u8; SINK_FRAME_BYTES];
+        while self.speaker_pcm.len() > MAX_BACKLOG_FRAMES * SINK_FRAME_BYTES {
+            if !self.speaker_pcm.pop(&mut stale) {
+                break;
+            }
+        }
+
+        let headphones = self.shared.headphones_connected();
+        let mut frame = [0u8; SINK_FRAME_BYTES];
+        let mut worked = false;
+
+        // Bounded per pass so a burst cannot hold this thread away from the
+        // microphone, but generous enough that one large-quantum callback
+        // drains over a handful of passes.
+        for _ in 0..8 {
+            if !self.speaker_pcm.pop(&mut frame) {
+                break;
+            }
+            worked = true;
+
+            let mut epoch = [0i16; EPOCH_FRAMES * 2];
+            let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
+            split_channels(&frame, &mut epoch, &mut haptics);
+
+            // 512 host frames become the 480 an Opus frame holds. Without
+            // this the controller is fed 6.67% more audio than it plays.
+            let mut stereo = [0i16; FRAME_SAMPLES * 2];
+            resample_epoch(&epoch, &mut stereo);
+
+            if let Some(debug) = self.debug.as_mut() {
+                debug.inspect(&stereo);
+            }
+
+            let mut opus = Box::new([0u8; SPEAKER_OPUS_LEN]);
+            let started = self.debug.is_some().then(std::time::Instant::now);
+            // The borrow is scoped to the encode so the pairing below can take
+            // `&mut self` again. The jack decides the channel count, and the
+            // hot path keeps it current, so this follows a headset being
+            // plugged in without anything having to notice the event.
+            let encoded = match self.encoder.as_mut() {
+                Some(encoder) => {
+                    let _ = encoder.set_stereo(headphones);
+                    encoder.encode(&stereo, &mut opus)
+                }
+                None => return worked,
+            };
+            if let (Some(debug), Some(started)) = (self.debug.as_mut(), started) {
+                debug.encode_ns.push(started.elapsed().as_nanos() as u64);
+            }
+            if encoded.is_err() {
+                self.metrics.record_audio_error();
+                continue;
+            }
+            if let Some(debug) = self.debug.as_mut() {
+                debug.inspect_encoded(opus.as_slice());
+            }
+
+            self.emit(opus, haptics, headphones);
+        }
+        worked
+    }
+
+    /// Synthesise and send test-tone frames, two per pass so the cadence
+    /// matches the pairing the transmitter expects.
+    fn pump_tone(&mut self) -> bool {
+        // One pair per 20 ms, the rate the controller consumes them, so the
+        // tone reaches the transmitter as an application's audio would.
+        let now = std::time::Instant::now();
+        let due = *self.tone_due.get_or_insert(now);
+        if now < due {
+            return false;
+        }
+        self.tone_due = Some(due + tone_interval());
+
+        let headset = self.shared.headphones_connected();
+        let mut worked = false;
+        for _ in 0..2 {
+            if self.tone_frames == 0 {
+                break;
+            }
+            self.tone_frames -= 1;
+            worked = true;
+
+            let mut epoch = [0i16; EPOCH_FRAMES * 2];
+            let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
+            self.synthesise(&mut epoch, &mut haptics);
+            let mut stereo = [0i16; FRAME_SAMPLES * 2];
+            resample_epoch(&epoch, &mut stereo);
+            if let Some(debug) = self.debug.as_mut() {
+                debug.inspect(&stereo);
+            }
+
+            let mut opus = Box::new([0u8; SPEAKER_OPUS_LEN]);
+            let encoded = match self.encoder.as_mut() {
+                Some(encoder) => {
+                    let _ = encoder.set_stereo(headset);
+                    encoder.encode(&stereo, &mut opus)
+                }
+                None => return false,
+            };
+            if encoded.is_err() {
+                self.metrics.record_audio_error();
+                continue;
+            }
+            if let Some(debug) = self.debug.as_mut() {
+                debug.inspect_encoded(opus.as_slice());
+            }
+            self.emit(opus, haptics, headset);
+        }
+        if self.tone_frames == 0 {
+            self.tone_due = None;
+        }
+        worked
+    }
+
+    /// Frames leave in pairs: one `0x39` carries two of them, for the same
+    /// three Bluetooth baseband slots a single-frame report would cost.
+    fn emit(
+        &mut self,
+        opus: Box<[u8; SPEAKER_OPUS_LEN]>,
+        haptics: [u8; HAPTICS_BLOCK_LEN],
+        headset: bool,
+    ) {
+        match self.pending.take() {
+            None => self.pending = Some((opus, haptics)),
+            Some((first_opus, first_haptics)) => {
+                let pair = AudioPair {
+                    opus: [first_opus, opus],
+                    haptics: [first_haptics, haptics],
+                    headset,
+                };
+                let _ = self.outbox.send(Message::Audio(Box::new(pair)));
+            }
+        }
+    }
+
+    /// One 10 ms frame of test tone: 440 Hz on the speaker pair at -12 dBFS,
+    /// 60 Hz on the haptic pair so the motors can be felt at the same time.
+    /// The phase carries across frames, so the tone has no seams of its own to
+    /// be mistaken for the fault being looked for.
+    fn synthesise(
+        &mut self,
+        stereo: &mut [i16; EPOCH_FRAMES * 2],
+        haptics: &mut [u8; HAPTICS_BLOCK_LEN],
+    ) {
+        use std::f32::consts::TAU;
+        let step = TAU * 440.0 / codec::SAMPLE_RATE as f32;
+        // The speaker pair can be silenced to leave only haptics in the same
+        // report. SAxense proves that haptics alone, in a `0x32`, are smooth
+        // on this link; sending them alone in a `0x39` asks whether the fault
+        // is the report or the Opus content it carries.
+        let amplitude = if std::env::var_os("DS5_TONE_SILENT_SPEAKER").is_some() {
+            0.0
+        } else {
+            8_000.0
+        };
+        for index in 0..EPOCH_FRAMES {
+            let value = (self.tone_phase.sin() * amplitude) as i16;
+            stereo[index * 2] = value;
+            stereo[index * 2 + 1] = value;
+            self.tone_phase = (self.tone_phase + step) % TAU;
+        }
+        // The haptic pair is silenced when asked, because "the audio stutters"
+        // may be the voice coils rather than the speaker: they are driven from
+        // the same report, and this project's decimation assumes 3.2 kHz where
+        // SAxense paces the same 64-byte block at 3000 Hz. Two different
+        // faults would sound alike through a hand.
+        if std::env::var_os("DS5_TONE_NO_HAPTICS").is_some() {
+            return;
+        }
+        // A continuous 60 Hz, phase-carried across frames, so the actuators get
+        // the same kind of signal SAxense feeds them and any chopping is the
+        // transport's rather than the waveform's.
+        for pair in 0..HAPTICS_BLOCK_LEN / 2 {
+            let t = self.tone_phase / TAU + pair as f32 / (HAPTICS_BLOCK_LEN / 2) as f32;
+            let value = ((t * TAU * 0.6).sin() * 70.0) as i8;
+            haptics[pair * 2] = value as u8;
+            haptics[pair * 2 + 1] = value as u8;
+        }
+    }
+
+    /// Decode whatever microphone frames are waiting.
+    pub fn pump_mic(&mut self) -> bool {
+        let Some(decoder) = self.decoder.as_mut() else {
+            return false;
+        };
+        let mut frame = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let mut pcm = [0i16; FRAME_SAMPLES];
+        let mut bytes = [0u8; FRAME_SAMPLES * 2];
+        let mut worked = false;
+
+        while self.shared.mic.pop(&mut frame) {
+            worked = true;
+            let started = self.debug.is_some().then(std::time::Instant::now);
+            let decoded = decoder.decode(&frame, &mut pcm);
+            if let (Some(debug), Some(started)) = (self.debug.as_mut(), started) {
+                debug.decode_ns.push(started.elapsed().as_nanos() as u64);
+                debug.mic_toc.insert(frame[0]);
+                if let Ok(samples) = decoded {
+                    debug.mic_samples.insert(samples);
+                }
+                if !debug.dumped {
+                    debug.dumped = true;
+                    let hex: Vec<String> =
+                        frame.iter().map(|byte| format!("0x{byte:02x}")).collect();
+                    eprintln!("[codec] captured mic frame: [{}]", hex.join(", "));
+                }
+            }
+            // A frame that will not decode is exactly what packet loss
+            // concealment is for: let the codec extrapolate from what it has
+            // already played, which sounds like a brief smear rather than the
+            // hard click of a hole. The error is still counted — concealment
+            // hides the artefact, not the fault.
+            let samples = match decoded {
+                Ok(samples) => Some(samples),
+                Err(_) => {
+                    self.metrics.record_audio_error();
+                    decoder.conceal(&mut pcm).ok()
+                }
+            };
+            if let Some(samples) = samples {
+                for (index, sample) in pcm[..samples].iter().enumerate() {
+                    bytes[index * 2..index * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+                }
+                self.mic_pcm.push(&bytes[..samples * 2]);
+                self.metrics
+                    .record_mic_decoded(codec::peak(&pcm[..samples]));
+            }
+        }
+        worked
+    }
+
+    /// Discard buffered PCM so a re-enabled speaker starts from now rather
+    /// than replaying half a second of stale audio.
+    fn drain_stale_pcm(&mut self) {
+        let mut scratch = [0u8; SINK_FRAME_BYTES];
+        while self.speaker_pcm.pop(&mut scratch) {}
+        self.pending = None;
+    }
+}
+
+/// Compress a 512-frame epoch of stereo into the 480 samples an Opus frame
+/// holds — the 16/15 conversion both reference implementations perform.
+///
+/// The recurrence is the firmware's (`resample_epoch_speaker_mono`), ported
+/// rather than reinvented: for output frame `n` the source position is
+/// `n * 512 / 480`, and carrying `frac` avoids a divide per sample. `frac +
+/// 512` always lands in `[512, 991]`, so the source advances by exactly one or
+/// two frames and the branch is exhaustive. Rounding is symmetric, matching
+/// the firmware's `+/- 240` before the divide, so the two produce the same
+/// bytes for the same input.
+///
+/// The firmware additionally swaps left and right here (`channel ^ 1`), which
+/// is a correction for its own USB channel order and is deliberately not
+/// carried over: our sink already delivers FL then FR.
+fn resample_epoch(src: &[i16; EPOCH_FRAMES * 2], dst: &mut [i16; FRAME_SAMPLES * 2]) {
+    let mut source = 0usize;
+    let mut frac = 0usize;
+    for out in 0..FRAME_SAMPLES {
+        for channel in 0..2 {
+            let a = src[source * 2 + channel] as i32;
+            // The last output frame can point at the final source frame, so
+            // the successor is clamped rather than read past the end.
+            let next = (source + 1).min(EPOCH_FRAMES - 1);
+            let b = src[next * 2 + channel] as i32;
+            let mut delta = (b - a) * frac as i32;
+            delta += if delta >= 0 {
+                FRAME_SAMPLES as i32 / 2
+            } else {
+                -(FRAME_SAMPLES as i32 / 2)
+            };
+            dst[out * 2 + channel] =
+                (a + delta / FRAME_SAMPLES as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        frac += EPOCH_FRAMES;
+        if frac >= 2 * FRAME_SAMPLES {
+            source += 2;
+            frac -= 2 * FRAME_SAMPLES;
+        } else {
+            source += 1;
+            frac -= FRAME_SAMPLES;
+        }
+    }
+}
+
+/// Split one interleaved 4-channel frame into the stereo speaker pair and the
+/// decimated haptics block.
+///
+/// Haptics decimate to 3.2 kHz signed 8-bit, scaled `sample * 127 / 32768` —
+/// the firmware's `haptic_pcm16_to_i8` at unity gain. Its fixed-point rounding
+/// carries no wire meaning, because nothing downstream inspects sample values.
+fn split_channels(
+    frame: &[u8; SINK_FRAME_BYTES],
+    stereo: &mut [i16; EPOCH_FRAMES * 2],
+    haptics: &mut [u8; HAPTICS_BLOCK_LEN],
+) {
+    for index in 0..EPOCH_FRAMES {
+        let base = index * SINK_CHANNELS * 2;
+        let sample = |channel: usize| {
+            i16::from_le_bytes([frame[base + channel * 2], frame[base + channel * 2 + 1]])
+        };
+        stereo[index * 2] = sample(0);
+        stereo[index * 2 + 1] = sample(1);
+
+        if index % HAPTICS_DECIMATION == 0 {
+            let pair = (index / HAPTICS_DECIMATION) * 2;
+            if pair + 1 < HAPTICS_BLOCK_LEN {
+                haptics[pair] = haptic_i8(sample(2)) as u8;
+                haptics[pair + 1] = haptic_i8(sample(3)) as u8;
+            }
+        }
+    }
+}
+
+fn haptic_i8(sample: i16) -> i8 {
+    ((sample as i32 * 127) / 32768).clamp(-128, 127) as i8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    fn engine() -> (
+        Engine,
+        mpsc::Receiver<Message>,
+        Arc<Shared>,
+        Arc<ByteRing>,
+        Arc<ByteRing>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let (_switch_tx, switch_rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new());
+        // Sized as production sizes them: one maximum-quantum callback is a
+        // single 64 KiB chunk, and a ring smaller than one chunk rejects every
+        // chunk whole. A test double smaller than the real thing tests a
+        // system nobody runs.
+        let speaker = Arc::new(ByteRing::new(256 * 1024));
+        let mic = Arc::new(ByteRing::new(64 * 1024));
+        let engine = Engine::new(
+            tx,
+            switch_rx,
+            Arc::clone(&shared),
+            Arc::new(Metrics::new()),
+            Arc::clone(&speaker),
+            Arc::clone(&mic),
+        );
+        (engine, rx, shared, speaker, mic)
+    }
+
+    fn tone_frame() -> [u8; SINK_FRAME_BYTES] {
+        let mut frame = [0u8; SINK_FRAME_BYTES];
+        for index in 0..FRAME_SAMPLES {
+            let value = if index % 2 == 0 { 9000i16 } else { -9000 };
+            let base = index * SINK_CHANNELS * 2;
+            frame[base..base + 2].copy_from_slice(&value.to_le_bytes());
+            frame[base + 2..base + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        frame
+    }
+
+    #[test]
+    fn frames_leave_in_pairs_and_never_alone() {
+        // One 0x39 carries two 10 ms frames. A single frame must wait for its
+        // partner rather than being sent in a report of its own.
+        let (mut engine, outbox, _, speaker, _) = engine();
+        assert!(speaker.push(&tone_frame()));
+        engine.pump_speaker();
+        assert!(outbox.try_recv().is_err(), "one frame is not a pair");
+
+        assert!(speaker.push(&tone_frame()));
+        engine.pump_speaker();
+        assert!(matches!(outbox.try_recv(), Ok(Message::Audio(_))));
+    }
+
+    #[test]
+    fn the_jack_chooses_the_destination_of_every_pair() {
+        let (mut engine, outbox, shared, speaker, _) = engine();
+        shared.jack.store(0x01, Ordering::Relaxed); // headphones present
+        for _ in 0..2 {
+            speaker.push(&tone_frame());
+        }
+        engine.pump_speaker();
+        let Ok(Message::Audio(pair)) = outbox.try_recv() else {
+            panic!("expected a pair");
+        };
+        assert!(pair.headset, "a plugged headset routes to the jack");
+    }
+
+    #[test]
+    fn one_whole_pipewire_callback_is_never_treated_as_backlog() {
+        // `clock.max-quantum` is 8192 frames here, arriving as one 64 KiB
+        // chunk — 17 of our frames at once. A bound below that discards most
+        // of every chunk, which is exactly what a first version did.
+        const MAX_QUANTUM_FRAMES: usize = 8192 * SINK_CHANNELS * 2 / SINK_FRAME_BYTES;
+        // A compile-time check: this relationship must never regress, and a
+        // const block says so at build time rather than at test time.
+        const {
+            assert!(
+                MAX_BACKLOG_FRAMES > MAX_QUANTUM_FRAMES,
+                "the backlog bound must exceed one PipeWire callback, or most \
+                 of every callback is thrown away"
+            )
+        };
+
+        let (mut engine, outbox, _, speaker, _) = engine();
+        let frame = tone_frame();
+        for _ in 0..MAX_QUANTUM_FRAMES {
+            assert!(speaker.push(&frame));
+        }
+        for _ in 0..8 {
+            engine.pump_speaker();
+        }
+        let pairs = std::iter::from_fn(|| outbox.try_recv().ok()).count();
+        assert!(
+            pairs >= MAX_QUANTUM_FRAMES / 2 - 1,
+            "a single callback produced only {pairs} pairs from {MAX_QUANTUM_FRAMES} frames"
+        );
+    }
+
+    #[test]
+    fn a_genuine_backlog_is_trimmed_rather_than_played_late() {
+        let (mut engine, _outbox, _, speaker, _) = engine();
+        let frame = tone_frame();
+        for _ in 0..(MAX_BACKLOG_FRAMES * 3) {
+            speaker.push(&frame);
+        }
+        engine.pump_speaker();
+        assert!(
+            speaker.len() <= (MAX_BACKLOG_FRAMES + 1) * SINK_FRAME_BYTES,
+            "backlog was not trimmed: {} frames left",
+            speaker.len() / SINK_FRAME_BYTES
+        );
+    }
+
+    #[test]
+    fn haptics_decimation_fills_the_block_exactly() {
+        let mut frame = [0u8; SINK_FRAME_BYTES];
+        for index in 0..EPOCH_FRAMES {
+            let base = index * SINK_CHANNELS * 2;
+            frame[base + 4..base + 6].copy_from_slice(&i16::MAX.to_le_bytes());
+            frame[base + 6..base + 8].copy_from_slice(&(-16384i16).to_le_bytes());
+        }
+        let mut stereo = [0i16; EPOCH_FRAMES * 2];
+        let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
+        split_channels(&frame, &mut stereo, &mut haptics);
+
+        // 512, not 480. Both reference implementations build the 64-byte block
+        // from a 512-frame epoch, which puts the actuators at 3 kHz; deriving
+        // the factor from the 480-sample Opus frame gives 3.2 kHz and is the
+        // same 16/15 error as the speaker path.
+        assert_eq!(HAPTICS_DECIMATION, 16, "512 frames into 32 pairs");
+        assert_eq!(haptics[0] as i8, 126, "32767 * 127 / 32768");
+        assert_eq!(haptics[1] as i8, -63);
+        assert_eq!(
+            haptics[HAPTICS_BLOCK_LEN - 2] as i8,
+            126,
+            "the last pair too"
+        );
+        assert_eq!(haptics[HAPTICS_BLOCK_LEN - 1] as i8, -63);
+    }
+
+    #[test]
+    fn an_epoch_of_host_audio_becomes_one_opus_frame() {
+        // 512 host frames in, 480 samples out — the conversion both reference
+        // implementations perform and this project removed. Getting the count
+        // wrong is not a rounding error: it is 6.67% more audio per second
+        // than the controller plays.
+        let mut epoch = [0i16; EPOCH_FRAMES * 2];
+        for index in 0..EPOCH_FRAMES {
+            // A ramp, so interpolation is checkable rather than just present.
+            let value = (index as i32 * 60) as i16;
+            epoch[index * 2] = value;
+            epoch[index * 2 + 1] = -value;
+        }
+        let mut out = [0i16; FRAME_SAMPLES * 2];
+        resample_epoch(&epoch, &mut out);
+
+        assert_eq!(out[0], 0, "the first output frame is the first input one");
+        assert_eq!(out[1], 0);
+        // Output n samples source position n * 512 / 480; at the end that is
+        // the last input frame, clamped.
+        let last = out[(FRAME_SAMPLES - 1) * 2] as i32;
+        let expected = ((FRAME_SAMPLES - 1) * EPOCH_FRAMES / FRAME_SAMPLES) as i32 * 60;
+        assert!(
+            (last - expected).abs() <= 60,
+            "last output {last} should track source position {expected}"
+        );
+        // Monotone in, monotone out: interpolation must not fold the ramp.
+        for pair in out.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert!(pair[1][0] >= pair[0][0], "left channel must stay monotone");
+        }
+    }
+
+    #[test]
+    fn mic_frames_decode_into_the_source_ring() {
+        let (mut engine, _outbox, shared, _, mic_pcm) = engine();
+        let mut frame = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        frame.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
+        shared.mic.push(&frame);
+        engine.pump_mic();
+
+        let mut pcm = [0u8; FRAME_SAMPLES * 2];
+        assert!(mic_pcm.pop(&mut pcm), "one decoded frame must be waiting");
+        let peak = pcm
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(peak > 100, "the capture is speech, got peak {peak}");
+    }
+
+    #[test]
+    fn a_corrupt_frame_becomes_concealment_rather_than_a_hole() {
+        // A hole in the stream is a click. The codec can extrapolate from what
+        // it has already played, so a frame that will not decode should still
+        // produce ten milliseconds of something.
+        let (mut engine, _outbox, shared, _, mic_pcm) = engine();
+        let mut good = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        good.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
+        shared.mic.push(&good);
+        engine.pump_mic();
+        let mut scratch = [0u8; FRAME_SAMPLES * 2];
+        assert!(mic_pcm.pop(&mut scratch), "the good frame decoded");
+
+        // A TOC that cannot describe a 10 ms frame at this rate.
+        let mut corrupt = [0xFFu8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        corrupt[0] = 0x00;
+        shared.mic.push(&corrupt);
+        engine.pump_mic();
+        assert!(
+            mic_pcm.pop(&mut scratch),
+            "a frame that will not decode must still yield audio"
+        );
+    }
+
+    #[test]
+    fn an_idle_engine_does_no_work() {
+        // Nothing in either ring: both pumps report they did nothing, which is
+        // what lets the run loop park instead of spinning.
+        let (mut engine, outbox, _, _, _) = engine();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(10) {
+            assert!(!engine.pump_speaker());
+            assert!(!engine.pump_mic());
+        }
+        assert!(outbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn disabling_the_speaker_discards_what_was_buffered() {
+        let (mut engine, outbox, _, speaker, _) = engine();
+        for _ in 0..6 {
+            speaker.push(&tone_frame());
+        }
+        engine.set_speaker(false);
+        engine.pump_speaker();
+        assert_eq!(speaker.len(), 0, "stale audio must not resume later");
+        assert!(outbox.try_recv().is_err());
+    }
+}

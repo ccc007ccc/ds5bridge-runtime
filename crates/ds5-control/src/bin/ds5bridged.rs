@@ -1,0 +1,266 @@
+//! The bridge daemon.
+//!
+//! Publishes a control socket, keeps the bridge running, and hands the
+//! controller back whatever happens.
+//!
+//! That last part is not a nicety. While the bridge holds a claim the real
+//! controller is invisible to every unprivileged program on the machine, so a
+//! daemon that dies without releasing leaves the user with a controller that
+//! appears broken and no obvious way to fix it. An early build did exactly
+//! that — `systemctl stop` sends `SIGTERM`, whose default action terminates a
+//! process without running a single destructor — so the signals are handled
+//! here rather than left to their defaults.
+//!
+//! Usage:
+//!
+//! ```text
+//! ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--quiet]
+//! ```
+
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ds5_bridge::{State, Supervisor};
+use ds5_control::{ControlServer, Telemetry};
+use ds5_telemetry::Metrics;
+
+/// How often the loop looks up from waiting. Bounds how long a stop request
+/// takes to be noticed; the pumps have their own, similar bound.
+const TICK: Duration = Duration::from_millis(100);
+
+/// How often a line is printed. Long enough for the percentiles to mean
+/// something, short enough that a user moving the sticks sees it respond.
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// How long to leave a controller alone after a failed attach before trying
+/// again, so a controller that cannot be bridged does not become a hot loop.
+///
+/// Short, because it is also the delay before a *reconnected* controller is
+/// bridged again, and every millisecond of that is a window in which
+/// something else could open it. The standing claim means the controller is
+/// already hidden when it reappears, so this is now belt to that braces
+/// rather than the only defence.
+const RETRY_AFTER: Duration = Duration::from_millis(500);
+
+struct Options {
+    seconds: Option<u64>,
+    socket: std::path::PathBuf,
+    auto: bool,
+    quiet: bool,
+}
+
+fn parse_options() -> Result<Options, String> {
+    let mut options = Options {
+        seconds: None,
+        socket: ds5_control::SOCKET_PATH.into(),
+        auto: true,
+        quiet: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--seconds" => {
+                let value = args.next().ok_or("--seconds needs a number")?;
+                options.seconds = Some(value.parse().map_err(|_| "--seconds needs a number")?);
+            }
+            "--socket" => {
+                options.socket = args.next().ok_or("--socket needs a path")?.into();
+            }
+            "--no-auto" => options.auto = false,
+            "--quiet" => options.quiet = true,
+            "--help" | "-h" => return Err("help".into()),
+            // A bare number is kept because it is what every hardware test run
+            // so far has used, and breaking it would invalidate the comparison.
+            other => match other.parse::<u64>() {
+                Ok(value) => options.seconds = Some(value),
+                Err(_) => return Err(format!("unknown option {other}")),
+            },
+        }
+    }
+    Ok(options)
+}
+
+fn main() -> ExitCode {
+    let options = match parse_options() {
+        Ok(options) => options,
+        Err(message) => {
+            if message != "help" {
+                eprintln!("{message}");
+            }
+            eprintln!("usage: ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--quiet]");
+            return if message == "help" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    };
+
+    // Registered before anything is claimed, so there is no window in which a
+    // signal arriving would skip the release.
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
+        if let Err(error) = signal_hook::flag::register(signal, Arc::clone(&stop)) {
+            eprintln!("cannot install signal handlers, refusing to claim: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let owner = ds5_control::desktop_user();
+    let server = match ControlServer::bind(&options.socket, owner) {
+        Ok(server) => Arc::new(server),
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match owner {
+        Some(uid) => println!("control socket at {} (uid {uid})", options.socket.display()),
+        None => println!(
+            "control socket at {} (root only: no desktop session found)",
+            options.socket.display()
+        ),
+    }
+
+    let metrics = Arc::new(Metrics::new());
+    // Audio is on whenever the daemon runs. The engine also carries rumble, so
+    // a PipeWire failure is non-fatal.
+    let supervisor = Arc::new(Supervisor::with_audio(
+        Arc::clone(&metrics),
+        Some(owner.map(|uid| format!("/run/user/{uid}"))),
+    ));
+
+    let accept = {
+        let server = Arc::clone(&server);
+        let supervisor = Arc::clone(&supervisor);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || server.serve(supervisor, stop))
+    };
+
+    let start = Instant::now();
+    let deadline = options
+        .seconds
+        .map(|value| start + Duration::from_secs(value));
+    let first = metrics.snapshot(0);
+    let mut previous = first.clone();
+    let mut next_line = Instant::now() + REPORT_EVERY;
+    let mut next_attach = Instant::now();
+    let mut announced = String::new();
+
+    let ending = loop {
+        if stop.load(Ordering::Relaxed) {
+            break "signalled";
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break "time limit reached";
+        }
+
+        // Releases the claim if the controller went away, so a controller that
+        // disconnects is never left hidden from the rest of the system.
+        if supervisor.reap() && !options.quiet {
+            println!("controller disconnected; released");
+            announced.clear();
+        }
+
+        // Attaching here rather than once at startup is what makes reconnecting
+        // work: the daemon outlives any single controller session. Suspension
+        // is the exception: a user who just switched the bridge off must not
+        // have it switched back on by a timer — stopping un-hides the
+        // controller, which would otherwise re-arm this very condition.
+        if options.auto
+            && !supervisor.is_suspended()
+            && !supervisor.is_bridged()
+            && Instant::now() >= next_attach
+        {
+            next_attach = Instant::now() + RETRY_AFTER;
+            if let State::Available { .. } = ds5_bridge::probe_state() {
+                match supervisor.start() {
+                    Ok(_) => {}
+                    Err(error) => eprintln!("cannot bridge: {error}"),
+                }
+            }
+        }
+
+        if !options.quiet && Instant::now() >= next_line {
+            next_line += REPORT_EVERY;
+            let now = metrics.snapshot(start.elapsed().as_nanos() as u64);
+            let state = describe(&supervisor.state());
+            if state != announced {
+                announced = state.clone();
+                println!("{state}");
+            }
+            if supervisor.is_bridged() {
+                print_line(&Telemetry::between(&now, &previous));
+            }
+            previous = now;
+        }
+
+        std::thread::sleep(TICK);
+    };
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = accept.join();
+
+    if !options.quiet {
+        let total = metrics.snapshot(start.elapsed().as_nanos() as u64);
+        println!("\nstopping: {ending}");
+        if total.reports > 0 {
+            println!("over the whole run:");
+            // Differenced against the snapshot taken before the first report,
+            // so this is the average of the run rather than of its last window.
+            print_line(&Telemetry::between(&total, &first));
+        }
+    }
+
+    // Stopping releases the claim and destroys the virtual device, so the
+    // controller comes back however this program ended.
+    supervisor.stop();
+    drop(server);
+    println!("controller handed back");
+    ExitCode::SUCCESS
+}
+
+fn describe(state: &State) -> String {
+    match state {
+        State::NoController => "no Bluetooth DualSense is connected".into(),
+        State::Available { hidraw } => format!("controller at {}, not bridged", hidraw.display()),
+        State::Bridged {
+            real_mac,
+            virtual_mac,
+        } => format!("bridging {real_mac} as {virtual_mac}"),
+        State::Blocked { reason } => format!("blocked: {reason}"),
+    }
+}
+
+fn print_line(telemetry: &Telemetry) {
+    println!(
+        "  {:6.1} Hz  {:<7}  gap p50 {:>7} p99 {:>7}  bridge p50 {:>7} p99 {:>7}  \
+         stalls/s {:>4.1}  reports {:<8} mic {:<5} out {:<4} bad {}",
+        telemetry.rate_hz,
+        telemetry.link,
+        fmt(telemetry.gap_p50_ns),
+        fmt(telemetry.gap_p99_ns),
+        fmt(telemetry.bridge_p50_ns),
+        fmt(telemetry.bridge_p99_ns),
+        telemetry.stalls_per_second,
+        telemetry.reports,
+        telemetry.mic_frames,
+        telemetry.output_reports,
+        telemetry.errors,
+    );
+}
+
+fn fmt(value: Option<u64>) -> String {
+    match value {
+        Some(nanos) if nanos >= 1_000_000 => format!("{:.2}ms", nanos as f64 / 1e6),
+        Some(nanos) if nanos >= 1_000 => format!("{:.0}us", nanos as f64 / 1e3),
+        Some(nanos) => format!("{nanos}ns"),
+        None => "over".into(),
+    }
+}

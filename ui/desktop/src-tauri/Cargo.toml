@@ -1,0 +1,20 @@
+[package]
+name = "ds5bridge-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Desktop shell for the DS5 bridge"
+
+# Deliberately outside the workspace: Tauri pulls in a large dependency tree
+# and a webkit toolchain, and nothing else in the workspace should need either
+# to run `cargo test`.
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+strip = true
+lto = true

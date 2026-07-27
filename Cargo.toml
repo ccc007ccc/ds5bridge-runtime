@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+# The Tauri shell is a crate of its own: it needs a webkit toolchain and a
+# large dependency tree, and nothing else here should need either to build.
+exclude = ["ui/desktop/src-tauri"]
+members = ["crates/ds5-access", "crates/ds5-audio", "crates/ds5-bridge", "crates/ds5-bluez", "crates/ds5-control", "crates/ds5-protocol", "crates/ds5-hidraw", "crates/ds5-telemetry", "crates/ds5-transport", "crates/ds5-uhid-hook", "crates/ds5-virtual"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+opus = "0.3"
+pipewire = { version = "0.9", features = ["v0_3_49"] }
+signal-hook = { version = "0.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

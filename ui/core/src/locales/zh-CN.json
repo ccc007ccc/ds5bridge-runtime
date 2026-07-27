@@ -1,0 +1,112 @@
+{
+  "app": {
+    "title": "DS5 桥接"
+  },
+  "state": {
+    "label": {
+      "no_controller": "未连接手柄",
+      "available": "就绪",
+      "bridged": "桥接中",
+      "blocked": "无法接管"
+    },
+    "advice": {
+      "no_controller": "请打开手柄，或先通过蓝牙配对。",
+      "available": "已就绪。打开后手柄会对其他程序隐藏，并发布一个有线设备。",
+      "bridged": "正常工作中。游戏看到的是一只有线 DualSense。",
+      "blocked": "本机以桥接不会覆盖的方式授予手柄访问权限。"
+    }
+  },
+  "link": {
+    "good": "良好",
+    "fair": "一般",
+    "poor": "较差",
+    "unknown": "—"
+  },
+  "section": {
+    "bridge": "桥接",
+    "link": "链路",
+    "intervals": "到达间隔",
+    "diagnostics": "诊断信息",
+    "audio": "音频"
+  },
+  "reading": {
+    "rate": "回报率",
+    "stalls": "卡顿",
+    "stallsHint": "超过 10 毫秒的间隔",
+    "gapP99": "间隔 p99",
+    "bridgeAdded": "桥接引入延迟",
+    "p99": "p99"
+  },
+  "switch": {
+    "label": "桥接手柄"
+  },
+  "empty": {
+    "noMeasurement": "桥接未运行，暂无可测量的数据。"
+  },
+  "burst": {
+    "even": "报告以均匀间隔到达。",
+    "paired": "{percent} 的报告成对背靠背到达，其余的则在几毫秒的间隔之后。这是蓝牙的投递方式，不是故障。"
+  },
+  "connection": {
+    "connecting": "正在连接桥接守护进程…",
+    "unreachable": "桥接守护进程未运行。启动 ds5bridged 后，本面板会自动连上。",
+    "incompatible": "守护进程使用协议 {theirs}，本界面使用 {ours}。请更新其中较旧的一方。"
+  },
+  "value": {
+    "over": "超出",
+    "atMost": "≤ {value}",
+    "hz": "{value} Hz",
+    "perSecond": "{value}/秒",
+    "nanoseconds": "{value} 纳秒",
+    "microseconds": "{value} 微秒",
+    "milliseconds": "{value} 毫秒",
+    "seconds": "{value} 秒",
+    "minutesSeconds": "{minutes} 分 {seconds} 秒",
+    "hoursMinutes": "{hours} 小时 {minutes} 分"
+  },
+  "chart": {
+    "barRange": "{from} 至 {to}",
+    "barOver": "超过 {from}"
+  },
+  "diagnostics": {
+    "state": "状态",
+    "connection": "连接",
+    "protocol": "协议版本",
+    "hidraw": "hidraw 节点",
+    "controller": "手柄地址",
+    "virtualDevice": "虚拟设备",
+    "rate": "回报率",
+    "gapP50": "间隔 p50",
+    "gapP99": "间隔 p99",
+    "gapMax": "间隔最大",
+    "bridgeP50": "桥接 p50",
+    "bridgeP99": "桥接 p99",
+    "bridgeMax": "桥接最大",
+    "stalls": "卡顿率",
+    "reports": "报告数",
+    "micFrames": "麦克风帧",
+    "outputReports": "输出报告",
+    "errors": "错误数",
+    "speakerFrames": "扬声器帧",
+    "micDecoded": "麦克风解码",
+    "audioErrors": "音频错误"
+  },
+  "audio": {
+    "speaker": "手柄音频",
+    "speakerHint": "扬声器、耳机口与 HD 触觉",
+    "mic": "麦克风",
+    "micHint": "开启后手柄会持续回传音频流",
+    "level": "麦克风电平",
+    "unavailable": "无法连接 PipeWire，音频已关闭。输入与振动不受影响。",
+    "idle": "桥接运行后音频设备才会出现。",
+    "buffer": "音频缓冲",
+    "bufferHint": "手柄预留多少缓冲。越大越稳，但延迟也越大。",
+    "bufferUnit": "{value} 帧",
+    "test": "自检",
+    "testHint": "由桥接自己生成，不经过 PipeWire",
+    "testTone": "播放测试音",
+    "testRumble": "震动",
+    "testBoth": "测试音 + 震动",
+    "testRunning": "进行中…"
+  }
+}

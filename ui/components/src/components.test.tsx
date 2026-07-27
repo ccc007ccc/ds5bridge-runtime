@@ -1,0 +1,504 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { setLocale, type Status, type Telemetry, type Transport } from "@ds5bridge/core";
+
+import {
+  ConnectionNotice,
+  Diagnostics,
+  Distribution,
+  LiveNumbers,
+  StatusHeader,
+  AudioSection,
+} from "./panel.js";
+import { useBridge } from "./useBridge.js";
+import { defaultTokens } from "./tokens.js";
+
+afterEach(cleanup);
+
+/** Two token sets, standing in for the two shells. */
+const shells = {
+  decky: defaultTokens,
+  desktop: { ...defaultTokens, fontSize: 14, gap: 10, surface: "#101014" },
+};
+
+const bridged: Status = {
+  state: "bridged",
+  real_mac: "a0:fa:9c:35:29:6f",
+  virtual_mac: "a2:fa:9c:35:29:6f",
+  uptime_ms: 125_000,
+};
+
+/** The shape measured on real hardware, not an invented one. */
+const live: Telemetry = {
+  rate_hz: 637.6,
+  link: "good",
+  stalls_per_second: 7,
+  gap_p50_ns: 50_000,
+  gap_p99_ns: 20_000_000,
+  gap_max_ns: 34_073_000,
+  bridge_p50_ns: 10_000,
+  bridge_p99_ns: 25_000,
+  bridge_max_ns: 90_000,
+  reports: 5296,
+  mic_frames: 0,
+  output_reports: 9,
+  errors: 0,
+  interval_edges_ns: [
+    50_000, 100_000, 250_000, 500_000, 1_000_000, 1_500_000, 2_000_000,
+    2_500_000, 3_000_000, 4_000_000, 6_000_000, 10_000_000, 20_000_000,
+  ],
+  interval_counts: [324, 2, 0, 0, 1, 0, 104, 41, 94, 60, 6, 0, 1, 6],
+  speaker_frames: 199,
+  mic_decoded: 200,
+  audio_errors: 0,
+  mic_level: 0.4,
+};
+
+describe("every component renders in both shells", () => {
+  // The Decky side is the one nobody tests until it is packaged, so a change
+  // that breaks one shell has to be caught here rather than on a device.
+  for (const [name, tokens] of Object.entries(shells)) {
+    it(`${name}: status header`, () => {
+      const { asFragment } = render(
+        <StatusHeader status={bridged} tokens={tokens} onToggle={() => {}} />,
+      );
+      expect(asFragment()).toMatchSnapshot();
+    });
+
+    it(`${name}: live numbers`, () => {
+      const { asFragment } = render(
+        <LiveNumbers telemetry={live} rateHz={638} tokens={tokens} />,
+      );
+      expect(asFragment()).toMatchSnapshot();
+    });
+
+    it(`${name}: distribution`, () => {
+      const { asFragment } = render(<Distribution telemetry={live} tokens={tokens} />);
+      expect(asFragment()).toMatchSnapshot();
+    });
+
+    it(`${name}: diagnostics`, () => {
+      const { asFragment } = render(
+        <Diagnostics
+          status={bridged}
+          telemetry={live}
+          connection={{ kind: "connected" }}
+          daemonVersion={1}
+          tokens={tokens}
+        />,
+      );
+      expect(asFragment()).toMatchSnapshot();
+    });
+  }
+});
+
+describe("the switch", () => {
+  it("is off and offered when a controller is available", () => {
+    const toggled = vi.fn();
+    render(
+      <StatusHeader
+        status={{ state: "available", hidraw: "/dev/hidraw6" }}
+        onToggle={toggled}
+      />,
+    );
+    const control = screen.getByRole("switch");
+    expect(control).toHaveProperty("disabled", false);
+    expect(control.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(control);
+    expect(toggled).toHaveBeenCalledWith(true);
+  });
+
+  it("is on and can be turned off while bridged", () => {
+    const toggled = vi.fn();
+    render(<StatusHeader status={bridged} onToggle={toggled} />);
+    fireEvent.click(screen.getByRole("switch"));
+    expect(toggled).toHaveBeenCalledWith(false);
+  });
+
+  it("cannot be pressed with no controller", () => {
+    render(<StatusHeader status={{ state: "no_controller" }} onToggle={() => {}} />);
+    expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
+  });
+
+  it("explains a blocked system rather than offering a dead control", () => {
+    // The specific failure this component exists to prevent: a switch that
+    // looks available and silently does nothing.
+    render(
+      <StatusHeader
+        status={{
+          state: "blocked",
+          reason: "access is granted by membership of input",
+        }}
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
+    expect(screen.getByText(/membership of input/)).toBeTruthy();
+  });
+
+  it("cannot be pressed while a request is in flight", () => {
+    const toggled = vi.fn();
+    render(<StatusHeader status={bridged} busy onToggle={toggled} />);
+    const control = screen.getByRole("switch");
+    expect(control).toHaveProperty("disabled", true);
+    fireEvent.click(control);
+    expect(toggled).not.toHaveBeenCalled();
+  });
+});
+
+describe("the numbers", () => {
+  it("says there is nothing to measure rather than showing zeros", () => {
+    render(<LiveNumbers telemetry={null} />);
+    expect(screen.getByText(/Nothing to measure/)).toBeTruthy();
+    // Zeros would read as a broken link rather than as one that is not running.
+    expect(screen.queryByText("0 Hz")).toBeNull();
+  });
+
+  it("shows the smoothed rate when one is supplied", () => {
+    render(<LiveNumbers telemetry={live} rateHz={640} />);
+    expect(screen.getByText("640 Hz")).toBeTruthy();
+  });
+
+  it("marks percentiles as the bucket bounds they are", () => {
+    render(<LiveNumbers telemetry={live} />);
+    expect(screen.getByText("≤ 20.00 ms")).toBeTruthy();
+  });
+
+  it("colours a stall rate that has gone bad", () => {
+    // Compared against the healthy render rather than against a colour
+    // literal: the DOM normalises hex to rgb, so asserting on the token's
+    // spelling would test jsdom rather than the component.
+    render(<LiveNumbers telemetry={live} />);
+    const healthy = (screen.getByText("7.0/s") as HTMLElement).style.color;
+    cleanup();
+
+    render(<LiveNumbers telemetry={{ ...live, stalls_per_second: 40, link: "poor" }} />);
+    const bad = (screen.getByText("40.0/s") as HTMLElement).style.color;
+    expect(bad).not.toBe(healthy);
+  });
+
+  it("explains why a 650 Hz link has a 50 microsecond median gap", () => {
+    // Two numbers that look contradictory and are both true; leaving that
+    // unexplained is what makes people think the bridge is broken.
+    render(<Distribution telemetry={live} />);
+    expect(screen.getByText(/back to back in pairs/)).toBeTruthy();
+  });
+
+  it("draws one bar per bucket including the unbounded one", () => {
+    const { container } = render(<Distribution telemetry={live} />);
+    expect(container.querySelectorAll("div[title]").length).toBe(
+      live.interval_counts.length,
+    );
+  });
+});
+
+describe("the connection notice", () => {
+  it("stays out of the way when everything is fine", () => {
+    const { container } = render(
+      <ConnectionNotice connection={{ kind: "connected" }} />,
+    );
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("tells the user to start the daemon", () => {
+    render(
+      <ConnectionNotice connection={{ kind: "unreachable", message: "ENOENT" }} />,
+    );
+    expect(screen.getByRole("status").textContent).toMatch(/not running/);
+  });
+
+  it("distinguishes a version mismatch, because the fix is different", () => {
+    render(
+      <ConnectionNotice connection={{ kind: "incompatible", theirs: 4, ours: 1 }} />,
+    );
+    const text = screen.getByRole("status").textContent ?? "";
+    expect(text).toMatch(/protocol 4/);
+    expect(text).toMatch(/Update/);
+  });
+});
+
+describe("diagnostics", () => {
+  it("is selectable text carrying everything a bug report needs", () => {
+    render(
+      <Diagnostics
+        status={bridged}
+        telemetry={live}
+        connection={{ kind: "connected" }}
+        daemonVersion={1}
+      />,
+    );
+    const text = screen.getByTestId("diagnostics").textContent ?? "";
+    for (const expected of [
+      "a0:fa:9c:35:29:6f",
+      "a2:fa:9c:35:29:6f",
+      "637.6 Hz",
+      "34.07 ms",
+      "protocol",
+    ]) {
+      expect(text).toContain(expected);
+    }
+  });
+
+  it("omits what it does not have instead of printing blanks", () => {
+    render(
+      <Diagnostics
+        status={{ state: "no_controller" }}
+        telemetry={null}
+        connection={{ kind: "unreachable", message: "x" }}
+        daemonVersion={1}
+      />,
+    );
+    const text = screen.getByTestId("diagnostics").textContent ?? "";
+    expect(text).not.toContain("controller ");
+    expect(text).toContain("no_controller");
+  });
+});
+
+describe("useBridge", () => {
+  /** A transport the test hands messages to, standing in for a daemon. */
+  class Scripted implements Transport {
+    sent: string[] = [];
+    line: ((line: string) => void) | null = null;
+    close_: ((reason: string) => void) | null = null;
+    send(line: string) {
+      this.sent.push(line);
+      // Answer every request, so the client finishes connecting.
+      const { id } = JSON.parse(line) as { id: number };
+      queueMicrotask(() =>
+        this.line?.(JSON.stringify({ version: 1, id, result: { state: "available" } })),
+      );
+    }
+    onLine(handler: (line: string) => void) {
+      this.line = handler;
+    }
+    onClose(handler: (reason: string) => void) {
+      this.close_ = handler;
+    }
+    close() {}
+    push(value: unknown) {
+      this.line?.(JSON.stringify(value));
+    }
+  }
+
+  function Probe({ transport }: { transport: Scripted }) {
+    const bridge = useBridge(async () => transport);
+    return (
+      <div>
+        <span data-testid="state">{bridge.status.state}</span>
+        <span data-testid="rate">{Math.round(bridge.rateHz)}</span>
+        <span data-testid="connection">{bridge.connection.kind}</span>
+        <button onClick={() => bridge.toggle(true)}>start</button>
+      </div>
+    );
+  }
+
+  it("connects, subscribes and renders what arrives", async () => {
+    const transport = new Scripted();
+    render(<Probe transport={transport} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("connection").textContent).toBe("connected"),
+    );
+    expect(JSON.parse(transport.sent[0]!).method).toBe("subscribe");
+
+    await act(async () => {
+      transport.push({ version: 1, event: "telemetry", data: live });
+    });
+    expect(screen.getByTestId("rate").textContent).toBe("638");
+  });
+
+  it("drops stale numbers when the daemon goes away", async () => {
+    // Leaving the last rate on screen makes a dead daemon look like a live one.
+    const transport = new Scripted();
+    render(<Probe transport={transport} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("connection").textContent).toBe("connected"),
+    );
+    await act(async () => {
+      transport.push({ version: 1, event: "telemetry", data: live });
+    });
+    expect(screen.getByTestId("rate").textContent).toBe("638");
+
+    await act(async () => {
+      transport.close_?.("daemon exited");
+    });
+    expect(screen.getByTestId("rate").textContent).toBe("0");
+    expect(screen.getByTestId("connection").textContent).toBe("unreachable");
+  });
+});
+
+describe("translation", () => {
+  afterEach(() => setLocale("en-US"));
+
+  it("renders the whole panel in Simplified Chinese", () => {
+    setLocale("zh-CN");
+    const { asFragment } = render(
+      <div>
+        <StatusHeader status={bridged} onToggle={() => {}} />
+        <LiveNumbers telemetry={live} rateHz={638} />
+        <Distribution telemetry={live} />
+        <ConnectionNotice connection={{ kind: "incompatible", theirs: 4, ours: 1 }} />
+        <Diagnostics
+          status={bridged}
+          telemetry={live}
+          connection={{ kind: "connected" }}
+          daemonVersion={1}
+        />
+      </div>,
+    );
+    expect(asFragment()).toMatchSnapshot();
+  });
+
+  it("leaves no English in the Chinese panel's own text", () => {
+    // Catches a string that was added to a component but never given a key.
+    setLocale("zh-CN");
+    const { container } = render(<LiveNumbers telemetry={live} rateHz={638} />);
+    const text = container.textContent ?? "";
+    // Units and the p99 label stay Latin on purpose; nothing else should be.
+    const latinWords = text.match(/[A-Za-z]{4,}/g) ?? [];
+    expect(latinWords).toEqual([]);
+  });
+
+  it("switches language without a reload", () => {
+    setLocale("en-US");
+    const { rerender } = render(<StatusHeader status={bridged} onToggle={() => {}} />);
+    expect(screen.getByText("Bridged")).toBeTruthy();
+    setLocale("zh-CN");
+    rerender(<StatusHeader status={{ ...bridged, uptime_ms: 1000 }} onToggle={() => {}} />);
+    expect(screen.getByText("桥接中")).toBeTruthy();
+  });
+});
+
+
+describe("the audio section", () => {
+  const audio = { available: true, buffer_len: 96, speaker: true, mic: false };
+
+  it("renders nothing for a daemon that does not do audio", () => {
+    const { container } = render(
+      <AudioSection
+        audio={undefined}
+        bridged
+        onSpeaker={() => {}}
+        onMic={() => {}}
+      />,
+    );
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("offers both switches while bridged and available", () => {
+    const speaker = vi.fn();
+    const mic = vi.fn();
+    render(
+      <AudioSection audio={audio} bridged onSpeaker={speaker} onMic={mic} />,
+    );
+    fireEvent.click(screen.getByTestId("audio-speaker"));
+    expect(speaker).toHaveBeenCalledWith(false);
+    fireEvent.click(screen.getByTestId("audio-mic"));
+    expect(mic).toHaveBeenCalledWith(true);
+  });
+
+  it("explains an unavailable PipeWire instead of offering dead switches", () => {
+    render(
+      <AudioSection
+        audio={{ ...audio, available: false, buffer_len: 96, reason: "no session" }}
+        bridged
+        onSpeaker={() => {}}
+        onMic={() => {}}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toMatch(/PipeWire/);
+    expect(screen.getByTestId("audio-speaker")).toHaveProperty("disabled", true);
+  });
+
+  it("shows the level meter only while the mic is on and bridged", () => {
+    const live = { ...audio, mic: true };
+    render(
+      <AudioSection
+        audio={live}
+        bridged
+        micLevel={0.5}
+        onSpeaker={() => {}}
+        onMic={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("mic-meter")).toBeTruthy();
+    cleanup();
+    render(
+      <AudioSection audio={live} bridged={false} onSpeaker={() => {}} onMic={() => {}} />,
+    );
+    expect(screen.queryByTestId("mic-meter")).toBeNull();
+  });
+
+
+  it("tunes the buffer without interrupting what is being judged", () => {
+    // The depth is the one audio setting with no correct value, so it is
+    // tuned by ear. A slider that needed a restart to take effect would
+    // interrupt the very sound being compared.
+    const buffer = vi.fn();
+    render(
+      <AudioSection
+        audio={{ available: true, buffer_len: 96, speaker: true, mic: false }}
+        bridged
+        onSpeaker={() => {}}
+        onMic={() => {}}
+        onBuffer={buffer}
+      />,
+    );
+    const slider = screen.getByTestId("audio-buffer") as HTMLInputElement;
+    expect(slider.value).toBe("96");
+    fireEvent.change(slider, { target: { value: "160" } });
+    expect(buffer).toHaveBeenCalledWith(160);
+  });
+
+  it("offers a self test that does not need a game to hear it", () => {
+    const test = vi.fn();
+    render(
+      <AudioSection
+        audio={{ available: true, buffer_len: 96, speaker: true, mic: false }}
+        bridged
+        onSpeaker={() => {}}
+        onMic={() => {}}
+        onSelfTest={test}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("audio-test-tone"));
+    expect(test).toHaveBeenCalledWith({ tone: true, rumble: false });
+    fireEvent.click(screen.getByTestId("audio-test-rumble"));
+    expect(test).toHaveBeenCalledWith({ tone: false, rumble: true });
+    fireEvent.click(screen.getByTestId("audio-test-both"));
+    expect(test).toHaveBeenCalledWith({ tone: true, rumble: true });
+  });
+
+  it("cannot be asked to self test when nothing is bridged", () => {
+    const test = vi.fn();
+    render(
+      <AudioSection
+        audio={{ available: false, buffer_len: 96, speaker: true, mic: false }}
+        bridged={false}
+        onSpeaker={() => {}}
+        onMic={() => {}}
+        onSelfTest={test}
+      />,
+    );
+    expect((screen.getByTestId("audio-test-tone") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("renders in Chinese with no stray English", () => {
+    setLocale("zh-CN");
+    const { container } = render(
+      <AudioSection
+        audio={{ ...audio, mic: true }}
+        bridged
+        micLevel={0.2}
+        onSpeaker={() => {}}
+        onMic={() => {}}
+      />,
+    );
+    const latinWords = (container.textContent ?? "").match(/[A-Za-z]{4,}/g) ?? [];
+    // PipeWire is a proper noun and may appear; nothing else Latin should.
+    expect(latinWords.filter((word) => word !== "PipeWire")).toEqual([]);
+    setLocale("en-US");
+  });
+});

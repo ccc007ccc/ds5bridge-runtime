@@ -1,0 +1,398 @@
+//! The wire protocol, as types.
+//!
+//! Everything both front ends know about the daemon is in this file. If a field
+//! is not here, no UI can show it, which is the point: there is one definition
+//! and the Decky plugin and the desktop app cannot drift apart because neither
+//! of them defines anything.
+
+use serde::{Deserialize, Serialize};
+
+use ds5_bridge::supervisor::AudioState;
+use ds5_bridge::State;
+use ds5_telemetry::{LinkQuality, Snapshot};
+
+/// Bumped when a change would confuse an older front end.
+///
+/// The daemon and the plugin are packaged separately and updated independently,
+/// so a front end must be able to recognise a daemon it cannot talk to and say
+/// so, rather than rendering a panel full of blanks.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Fastest telemetry a client can subscribe to.
+///
+/// Not a performance limit — the snapshot is a handful of atomic loads — but a
+/// statement that no front end can turn itself into load on the daemon. 60 Hz is
+/// already faster than any display this runs on refreshes.
+pub const MAX_SUBSCRIBE_HZ: u32 = 60;
+pub const DEFAULT_SUBSCRIBE_HZ: u32 = 10;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Request {
+    /// Absent for a notification the client does not want answered.
+    pub id: Option<u64>,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Response {
+    pub version: u32,
+    pub id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+}
+
+impl Response {
+    pub fn ok(id: u64, result: serde_json::Value) -> Self {
+        Response {
+            version: PROTOCOL_VERSION,
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn failed(id: u64, code: &str, message: impl Into<String>) -> Self {
+        Response {
+            version: PROTOCOL_VERSION,
+            id,
+            result: None,
+            error: Some(ApiError {
+                code: code.to_owned(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiError {
+    /// Stable enough to branch on: `no_controller`, `blocked`, `bad_request`,
+    /// `unknown_method`, `internal`.
+    pub code: String,
+    /// For a human. Never parsed.
+    pub message: String,
+}
+
+/// A message the daemon sends unprompted.
+///
+/// Carries no `id`, which is how a client tells events from responses without
+/// tracking any state.
+#[derive(Debug, Clone, Serialize)]
+pub struct Event {
+    pub version: u32,
+    pub event: &'static str,
+    pub data: serde_json::Value,
+}
+
+impl Event {
+    pub fn new(event: &'static str, data: serde_json::Value) -> Self {
+        Event {
+            version: PROTOCOL_VERSION,
+            event,
+            data,
+        }
+    }
+}
+
+/// What the bridge is doing and what, if anything, the user should do about it.
+///
+/// Changes rarely, so the UI renders its structure from this and only its
+/// numbers from the telemetry stream.
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    /// `no_controller` | `available` | `bridged` | `blocked`
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidraw: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub real_mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_mac: Option<String>,
+    /// Present for `blocked`: why this machine cannot be bridged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<u64>,
+    /// Absent when this daemon was not asked to do audio at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioStatus>,
+}
+
+/// The audio story, structured so the UI can offer switches that mean
+/// something: `available` is about the machine, `speaker`/`mic` are the
+/// user's choices, and `reason` explains an unavailable machine.
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioStatus {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub speaker: bool,
+    pub mic: bool,
+    /// How much the controller is asked to buffer. Reported because it is the
+    /// one audio setting the user is expected to tune by ear, and a front end
+    /// cannot show a slider for a value it cannot read back.
+    pub buffer_len: u8,
+    /// Microseconds between audio reports. Exposed because the controller's
+    /// true consumption rate has never been verified against hardware, so it
+    /// is tuned by ear rather than asserted.
+    pub interval_us: u32,
+}
+
+impl AudioStatus {
+    pub fn from_state(state: &AudioState, bridged: bool) -> Option<Self> {
+        if !state.configured {
+            return None;
+        }
+        Some(AudioStatus {
+            // Availability is only knowable while a bridge is up; before
+            // that the switches still show the remembered choices.
+            available: bridged && state.available,
+            reason: state.reason.clone(),
+            speaker: state.speaker,
+            mic: state.mic,
+            buffer_len: state.buffer_len,
+            interval_us: state.interval_us,
+        })
+    }
+}
+
+impl Status {
+    pub fn from_state(state: &State, uptime_ms: Option<u64>, audio: Option<AudioStatus>) -> Self {
+        let mut status = Status {
+            state: "no_controller",
+            hidraw: None,
+            real_mac: None,
+            virtual_mac: None,
+            reason: None,
+            uptime_ms,
+            audio,
+        };
+        match state {
+            State::NoController => {}
+            State::Available { hidraw } => {
+                status.state = "available";
+                status.hidraw = Some(hidraw.display().to_string());
+            }
+            State::Bridged {
+                real_mac,
+                virtual_mac,
+            } => {
+                status.state = "bridged";
+                status.real_mac = Some(real_mac.clone());
+                status.virtual_mac = Some(virtual_mac.clone());
+            }
+            State::Blocked { reason } => {
+                status.state = "blocked";
+                status.reason = Some(reason.clone());
+            }
+        }
+        status
+    }
+}
+
+/// The numbers, derived over the window between two snapshots.
+///
+/// Percentiles are bucket upper bounds, not interpolations, so a UI can print
+/// them as "≤" without lying. The raw interval buckets ride along because they
+/// are thirteen integers and they are the only way to see that this link
+/// delivers in bursts; percentiles alone make a bimodal distribution look like
+/// a broken one.
+#[derive(Debug, Clone, Serialize)]
+pub struct Telemetry {
+    pub rate_hz: f64,
+    /// `good` | `fair` | `poor` | `unknown`
+    pub link: &'static str,
+    pub stalls_per_second: f64,
+    pub gap_p50_ns: Option<u64>,
+    pub gap_p99_ns: Option<u64>,
+    pub gap_max_ns: u64,
+    pub bridge_p50_ns: Option<u64>,
+    pub bridge_p99_ns: Option<u64>,
+    pub bridge_max_ns: u64,
+    pub reports: u64,
+    pub mic_frames: u64,
+    pub output_reports: u64,
+    pub errors: u64,
+    pub interval_edges_ns: &'static [u64],
+    pub interval_counts: Vec<u64>,
+    /// Windowed, like every other counter here.
+    pub speaker_frames: u64,
+    pub mic_decoded: u64,
+    pub audio_errors: u64,
+    /// Peak of the last decoded microphone frame, 0..=1. The proof-of-life
+    /// meter: if this moves when the user speaks, the whole path works.
+    pub mic_level: f64,
+}
+
+impl Telemetry {
+    pub fn between(now: &Snapshot, earlier: &Snapshot) -> Self {
+        let interval = now.interval.since(&earlier.interval);
+        let latency = now.latency.since(&earlier.latency);
+        Telemetry {
+            rate_hz: now.rate_hz(earlier).unwrap_or(0.0),
+            link: match now.link_quality(earlier) {
+                LinkQuality::Good => "good",
+                LinkQuality::Fair => "fair",
+                LinkQuality::Poor => "poor",
+                LinkQuality::Unknown => "unknown",
+            },
+            stalls_per_second: now.stall_rate(earlier).unwrap_or(0.0),
+            gap_p50_ns: interval.quantile_ns(0.5),
+            gap_p99_ns: interval.quantile_ns(0.99),
+            gap_max_ns: now.interval.max_ns,
+            bridge_p50_ns: latency.quantile_ns(0.5),
+            bridge_p99_ns: latency.quantile_ns(0.99),
+            bridge_max_ns: now.latency.max_ns,
+            reports: now.reports,
+            mic_frames: now.mic_frames,
+            output_reports: now.output_reports,
+            // Windowed like everything else in this struct. A lifetime total
+            // here made one transient error at startup mark the link degraded
+            // forever, because the UI's isDegraded() saw a count that could
+            // only ever grow.
+            errors: (now.malformed + now.write_errors + now.crc_failures)
+                .saturating_sub(earlier.malformed + earlier.write_errors + earlier.crc_failures),
+            interval_edges_ns: interval.edges,
+            interval_counts: interval.counts.clone(),
+            speaker_frames: now.speaker_frames.saturating_sub(earlier.speaker_frames),
+            mic_decoded: now.mic_decoded.saturating_sub(earlier.mic_decoded),
+            audio_errors: now.audio_errors.saturating_sub(earlier.audio_errors),
+            mic_level: f64::from(now.mic_peak) / f64::from(i16::MAX),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ds5_bridge::supervisor::AudioState;
+
+    #[test]
+    fn a_response_carries_either_a_result_or_an_error_never_both() {
+        let ok = serde_json::to_string(&Response::ok(1, serde_json::json!({"a": 1}))).unwrap();
+        assert!(ok.contains("\"result\""));
+        assert!(!ok.contains("\"error\""), "absent, not null: {ok}");
+
+        let bad = serde_json::to_string(&Response::failed(2, "blocked", "because")).unwrap();
+        assert!(bad.contains("\"error\""));
+        assert!(!bad.contains("\"result\""), "absent, not null: {bad}");
+    }
+
+    #[test]
+    fn every_message_names_its_protocol_version() {
+        // A front end packaged separately from the daemon has to be able to
+        // notice it is talking to a version it does not understand.
+        let response = serde_json::to_value(Response::ok(1, serde_json::Value::Null)).unwrap();
+        assert_eq!(response["version"], PROTOCOL_VERSION);
+        let event = serde_json::to_value(Event::new("telemetry", serde_json::Value::Null)).unwrap();
+        assert_eq!(event["version"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn an_event_has_no_id_and_a_response_always_does() {
+        let event = serde_json::to_value(Event::new("status", serde_json::Value::Null)).unwrap();
+        assert!(event.get("id").is_none(), "clients tell them apart by this");
+        let response = serde_json::to_value(Response::ok(7, serde_json::Value::Null)).unwrap();
+        assert_eq!(response["id"], 7);
+    }
+
+    #[test]
+    fn status_omits_fields_that_do_not_apply() {
+        let value =
+            serde_json::to_value(Status::from_state(&State::NoController, None, None)).unwrap();
+        assert_eq!(value["state"], "no_controller");
+        assert!(value.get("real_mac").is_none());
+        assert!(value.get("uptime_ms").is_none());
+    }
+
+    #[test]
+    fn a_blocked_status_carries_the_reason_the_ui_must_show() {
+        let state = State::Blocked {
+            reason: "access is granted by membership of input".into(),
+        };
+        let value = serde_json::to_value(Status::from_state(&state, None, None)).unwrap();
+        assert_eq!(value["state"], "blocked");
+        assert!(value["reason"].as_str().unwrap().contains("input"));
+    }
+
+    #[test]
+    fn audio_status_reflects_configuration_and_bridging() {
+        // Not configured -> absent entirely, so old UIs see no new field.
+        let off = AudioState {
+            configured: false,
+            buffer_len: 96,
+            interval_us: 20_000,
+            available: true,
+            reason: None,
+            speaker: true,
+            mic: false,
+        };
+        assert!(AudioStatus::from_state(&off, true).is_none());
+
+        // Configured but not bridged: switches show choices, availability is
+        // honestly false because nothing has tried yet.
+        let idle = AudioState {
+            configured: true,
+            buffer_len: 96,
+            interval_us: 20_000,
+            available: false,
+            reason: None,
+            speaker: true,
+            mic: true,
+        };
+        let status = AudioStatus::from_state(&idle, false).unwrap();
+        assert!(!status.available);
+        assert!(status.mic);
+
+        // Bridged with a PipeWire failure: the reason must survive to the UI.
+        let broken = AudioState {
+            configured: true,
+            buffer_len: 96,
+            interval_us: 20_000,
+            available: false,
+            reason: Some("cannot reach the user's PipeWire".into()),
+            speaker: true,
+            mic: false,
+        };
+        let status = AudioStatus::from_state(&broken, true).unwrap();
+        assert!(status.reason.unwrap().contains("PipeWire"));
+    }
+
+    #[test]
+    fn a_request_without_an_id_is_still_a_request() {
+        let request: Request =
+            serde_json::from_str(r#"{"method":"bridge.stop"}"#).expect("should parse");
+        assert_eq!(request.id, None);
+        assert_eq!(request.method, "bridge.stop");
+        assert!(request.params.is_null());
+    }
+
+    #[test]
+    fn telemetry_reports_the_buckets_a_ui_needs_to_draw_a_distribution() {
+        let metrics = ds5_telemetry::Metrics::new();
+        let first = metrics.snapshot(0);
+        let mut at = 0u64;
+        for index in 0..1000u64 {
+            // The measured shape: a pair, then a gap.
+            at += if index % 2 == 0 { 76_000 } else { 3_000_000 };
+            metrics.record_report(at, 12_000);
+        }
+        let telemetry = Telemetry::between(&metrics.snapshot(at), &first);
+
+        assert_eq!(
+            telemetry.interval_counts.len(),
+            telemetry.interval_edges_ns.len() + 1,
+            "one bucket past the last edge, or the tail would be dropped"
+        );
+        assert_eq!(
+            telemetry.interval_counts.iter().sum::<u64>(),
+            999,
+            "every interval between 1000 reports is accounted for"
+        );
+        assert!(telemetry.rate_hz > 0.0);
+    }
+}

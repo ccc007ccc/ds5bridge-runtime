@@ -1,0 +1,141 @@
+# Specification
+
+What gets built, in what order, and how each part is known to be correct. The
+architecture document says why; the module documents say how; this says what,
+and closes the open questions those documents left.
+
+## Decisions closed here
+
+| Question | Decision | Reason |
+|---|---|---|
+| Desktop front end | Tauri | The Decky side must be React; a native toolkit would mean writing every widget twice, forever. |
+| Link ownership | Read and write the kernel's hidraw node | BlueZ will not hand over the HID connection; this was measured, not assumed. |
+| Claim mechanism | udev rule numbered 72 plus a direct strip of live nodes | Rule 73 turns the tag into an ACL, and the builtin only ever grants. |
+| Group-based systems | Refuse and explain | Revoking a group would affect every member; silently breaking other users is worse than not running. |
+| Wired report descriptor | Reuse the firmware's verified 321-byte descriptor | It is already known to enumerate as a genuine DualSense on Linux and Windows. |
+| Virtual device serial | Derived from the controller's Bluetooth address | Keeps per-controller Steam bindings stable, and two bridged controllers stay distinguishable. |
+| Telemetry transport | Server-pushed subscription, capped | Polling costs a round trip per sample per client and lets a front end create load. |
+| Histogram exposure | Raw buckets over the socket | A distribution is far more useful than two percentiles, and 10 Hz of a few hundred bytes is nothing. |
+| Audio channel layout | One four-channel sink | Matches the firmware, and keeps speaker and haptics on one clock. |
+| Realtime audio report `0x39` | Not in the first implementation | `0x36` at 10 ms carries both speaker and haptics; `0x39` is an optimisation to evaluate with measurements, not to assume. |
+| Socket group | Configurable, defaulting to the invoking user's primary group | Creating a system group is a persistent change, which the rest of the design avoids. |
+
+## Deliberately not doing
+
+* **No minimum viable shortcuts.** Where a choice is between something quick and
+  something maintainable, this project takes the maintainable one. The firmware
+  work that preceded it showed the cost of the alternative.
+* **No porting of firmware optimisations.** Fixed-point Opus, DSP intrinsics and
+  cache placement solved a 320 MHz problem that does not exist on a host CPU.
+  Carrying them over would add complexity for no gain.
+* **No persistent system changes.** Nothing outside `/run`. An OS update must
+  have nothing to inherit.
+* **No second API.** Decky forwards bytes; it does not interpret them.
+
+## Build order
+
+Each stage is independently verifiable and leaves the tree working.
+
+### Stage 1 *(implemented)* — protocol
+
+Pure translation, no I/O. Delivered with tests that run without hardware.
+
+* `parse_bluetooth` over `0x31`, returning either a decoded state report or a
+  borrowed microphone payload.
+* `write_wired` producing the 64-byte `0x01` report.
+* `build_set_state` and `build_audio` with the `0xA2`-seeded CRC32.
+
+Correct when: the CRC vectors from the firmware's `test_dualsense_protocol.py`
+pass; recorded `0x31` captures translate to reports matching what the same
+controller produces over USB; arbitrary input never panics.
+
+### Stage 2 *(implemented)* — telemetry
+
+Atomics and histograms, no dependency on anything above.
+
+* `record_report` costs a handful of relaxed atomic operations.
+* `snapshot` derives rate and percentiles on the reader's side.
+
+Correct when: a benchmark shows `record_report` does not allocate and costs less
+than the syscalls around it; percentiles land within one bucket width of a
+reference computed from the same samples.
+
+### Stage 3 *(implemented)* — virtual device
+
+Own `/dev/uhid` and publish the wired DualSense.
+
+* Create with `BUS_USB`, `0x054C:0x0CE6`, the firmware's descriptor, and a
+  serial derived from the controller's address.
+* `send_input`, `poll_output`, `Drop` destroys.
+
+Correct when: the kernel binds `hid-playstation` to it and logs
+`Registered DualSense controller`; the input devices it creates carry
+`Bus=0003`; the device disappears when the process is killed.
+
+### Stage 4 *(implemented)* — bridge
+
+Join stages 1 to 3 with the existing access module into a working daemon.
+
+* Supervisor claims, creates the virtual device, starts the hot path.
+* Hot path: blocking read, translate, write, record. No allocation, no logging,
+  no lock.
+* Reverse path: host output reports translated and forwarded to the controller.
+
+Correct when: with the bridge running, Steam shows exactly one controller and it
+is on `Bus=0003`; the real Bluetooth nodes are unreachable to the desktop user;
+stopping the bridge restores the controller without touching it.
+
+### Stage 5 *(implemented)* — control socket
+
+The API both front ends speak.
+
+* `status`, `subscribe`, `bridge.start`, `bridge.stop`.
+* Newline-delimited JSON, versioned, multiple clients.
+
+Correct when: two clients subscribe at different rates and neither affects the
+hot path's latency histogram.
+
+### Stage 6 *(implemented)* — UI
+
+`core`, `components`, and the two shells.
+
+Correct when: the snapshot test renders every component in both shells; `pnpm
+dev` hot-reloads against a daemon from the working tree; the Decky bundle is
+built only by `pnpm package`.
+
+### Stage 7 — audio
+
+The reason the project exists, and the last thing built because everything else
+must work first.
+
+* PipeWire four-channel sink and a source.
+* Opus encode and decode at 10 ms.
+* `0x32` handshake, `0x36` carrying speaker and haptics.
+
+Correct when: recorded microphone payloads decode to the expected PCM; a tone
+played into the sink is audible from the controller; the microphone source
+carries real audio; a PipeWire failure leaves input working.
+
+## Standing rules during implementation
+
+These apply to every stage and are the point of writing this down.
+
+**Reflect before adding.** Every new dependency, thread, lock or file is
+justified in the module document before it appears in code. If it cannot be
+justified there, it does not belong.
+
+**Measure rather than assert.** The hot path's cost is a histogram, not a
+comment. Claims about performance that are not backed by a number in the
+diagnostics panel are removed from the documentation.
+
+**Verify rather than assume.** `engage` checks that the nodes are actually
+hidden. The virtual device checks that the kernel bound it. A stage is not done
+because the code looks right.
+
+**Fail toward a working controller.** Every failure path ends with the user
+having a usable controller, even if the bridge is not running. Nothing is worth
+leaving someone unable to play.
+
+**No dead abstraction.** A trait with one implementation, or a layer that only
+forwards, is removed. The Decky backend forwards bytes because that is the whole
+job; anything else that only forwards is a mistake.

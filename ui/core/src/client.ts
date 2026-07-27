@@ -1,0 +1,317 @@
+/**
+ * The control-socket client, with no assumption about how bytes get anywhere.
+ *
+ * The two shells reach the daemon by different routes — the desktop app through
+ * Tauri's Rust side, the Decky panel through its Python backend — but neither of
+ * those routes involves any knowledge of the protocol. So the transport is an
+ * interface with four methods and everything else lives here, once.
+ *
+ * Nothing in this file renders, so all of it is testable without a DOM.
+ */
+
+import {
+  PROTOCOL_VERSION,
+  isEvent,
+  type ApiError,
+  type Connection,
+  type DaemonEvent,
+  type Response,
+  type Status,
+  type Telemetry,
+} from "./types.js";
+
+/** A byte pipe to the daemon. Line-oriented, because the protocol is. */
+export interface Transport {
+  send(line: string): void | Promise<void>;
+  /** Called for each complete line received. */
+  onLine(handler: (line: string) => void): void;
+  /** Called once, when the connection ends for any reason. */
+  onClose(handler: (reason: string) => void): void;
+  close(): void;
+}
+
+export type TransportFactory = () => Promise<Transport>;
+
+export interface ClientOptions {
+  /** Telemetry rate to ask for. The daemon caps it and says so. */
+  hz?: number;
+  /** Overridable so tests do not have to wait real seconds. */
+  now?: () => number;
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+}
+
+export interface Listeners {
+  onStatus?: (status: Status) => void;
+  onTelemetry?: (telemetry: Telemetry) => void;
+  onConnection?: (connection: Connection) => void;
+}
+
+/**
+ * Reconnect delays in milliseconds.
+ *
+ * Backing off matters more here than in most clients: the usual reason the
+ * socket is missing is that the daemon is not running, which can be the case for
+ * hours while a panel sits open. A fixed one-second retry would be a wakeup
+ * every second, all day, on a handheld running on battery.
+ */
+const RECONNECT_MS = [250, 500, 1000, 2000, 5000, 10000] as const;
+
+export class BridgeClient {
+  private transport: Transport | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+  >();
+  private attempt = 0;
+  private closed = false;
+  private timer: unknown = null;
+  private connection: Connection = { kind: "connecting" };
+
+  private readonly hz: number;
+  private readonly now: () => number;
+  private readonly setTimer: (callback: () => void, ms: number) => unknown;
+  private readonly clearTimer: (handle: unknown) => void;
+
+  constructor(
+    private readonly connect: TransportFactory,
+    private readonly listeners: Listeners = {},
+    options: ClientOptions = {},
+  ) {
+    this.hz = options.hz ?? 10;
+    this.now = options.now ?? (() => Date.now());
+    this.setTimer =
+      options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
+    this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as number));
+  }
+
+  /** Current view of the daemon, including "cannot reach it". */
+  get state(): Connection {
+    return this.connection;
+  }
+
+  async start(): Promise<void> {
+    this.closed = false;
+    await this.open();
+  }
+
+  stop(): void {
+    this.closed = true;
+    if (this.timer !== null) {
+      this.clearTimer(this.timer);
+      this.timer = null;
+    }
+    this.failPending("client stopped");
+    this.transport?.close();
+    this.transport = null;
+  }
+
+  async request<T>(method: string, params?: unknown): Promise<T> {
+    const transport = this.transport;
+    if (!transport) throw new Error("not connected");
+    const id = this.nextId++;
+    const message: Record<string, unknown> = { id, method };
+    if (params !== undefined) message["params"] = params;
+
+    const answered = new Promise<unknown>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+    });
+    await transport.send(JSON.stringify(message) + "\n");
+    return (await answered) as T;
+  }
+
+  startBridge(): Promise<Status> {
+    return this.request<Status>("bridge.start");
+  }
+
+  stopBridge(): Promise<Status & { was_running: boolean }> {
+    return this.request<Status & { was_running: boolean }>("bridge.stop");
+  }
+
+  getStatus(): Promise<Status> {
+    return this.request<Status>("status");
+  }
+
+  setAudio(options: { speaker?: boolean; mic?: boolean }): Promise<Status> {
+    return this.request<Status>("audio.set", options);
+  }
+
+  /** Change the controller-side buffer depth while the audio keeps playing. */
+  setAudioBuffer(len: number): Promise<{ len: number }> {
+    return this.request<{ len: number }>("audio.buffer", { len });
+  }
+
+  /**
+   * Play a tone and/or run the motors, both driven from inside the daemon.
+   *
+   * The tone is synthesised downstream of PipeWire, so it exercises the
+   * encoder, the transmitter and the radio while leaving the graph out: a
+   * tone that is clean when a played file is not places the fault upstream.
+   */
+  selfTest(options: {
+    tone?: boolean;
+    rumble?: boolean;
+    tone_ms?: number;
+    rumble_ms?: number;
+    strength?: number;
+  }): Promise<{ tone_ms: number | null; rumble_ms: number | null }> {
+    return this.request("audio.test", options);
+  }
+
+  private async open(): Promise<void> {
+    if (this.closed) return;
+    // Only the first attempt says "connecting". A retry loop that flipped
+    // between "connecting" and "cannot reach the daemon" every few seconds
+    // would make a panel alternate between two messages that mean the same
+    // thing, which reads as something going wrong repeatedly rather than as
+    // one thing still being wrong.
+    if (this.attempt === 0) this.announce({ kind: "connecting" });
+    // Anything still open is released before a new one is made, so a stale
+    // transport can never outlive its replacement.
+    const stale = this.transport;
+    this.transport = null;
+    stale?.close();
+
+    let transport: Transport;
+    try {
+      transport = await this.connect();
+    } catch (error) {
+      this.announce({ kind: "unreachable", message: describe(error) });
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.transport = transport;
+    transport.onLine((line) => this.receive(line));
+    transport.onClose((reason) => this.dropped(reason));
+
+    try {
+      await this.request("subscribe", { hz: this.hz });
+      // Asked for explicitly rather than waiting for the pushed one, so a panel
+      // that opens while nothing is changing still renders immediately.
+      const status = await this.request<Status>("status");
+      this.listeners.onStatus?.(status);
+      this.attempt = 0;
+      this.announce({ kind: "connected" });
+    } catch (error) {
+      this.announce({ kind: "unreachable", message: describe(error) });
+      this.dropped(describe(error));
+    }
+  }
+
+  private receive(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let message: Response | DaemonEvent;
+    try {
+      message = JSON.parse(trimmed) as Response | DaemonEvent;
+    } catch {
+      // A line that is not JSON is the daemon's problem, not something to
+      // crash a panel over.
+      return;
+    }
+    // `JSON.parse` happily returns `null`, `7` or `"x"`, none of which have the
+    // fields read below. Checked rather than assumed, because the alternative
+    // is a panel that dies on one stray byte.
+    if (message === null || typeof message !== "object") return;
+
+    if (typeof message.version === "number" && message.version !== PROTOCOL_VERSION) {
+      // Reported rather than tolerated: the two halves ship separately, so a
+      // mismatch is a real situation with a real fix, and rendering a panel of
+      // blanks would hide it.
+      this.announce({
+        kind: "incompatible",
+        theirs: message.version,
+        ours: PROTOCOL_VERSION,
+      });
+      return;
+    }
+
+    if (isEvent(message)) {
+      if (message.event === "status") {
+        this.listeners.onStatus?.(message.data as Status);
+      } else if (message.event === "telemetry") {
+        this.listeners.onTelemetry?.(message.data as Telemetry);
+      }
+      return;
+    }
+
+    const waiting = this.pending.get(message.id);
+    if (!waiting) return;
+    this.pending.delete(message.id);
+    if (message.error) {
+      waiting.reject(new ApiFailure(message.error));
+    } else {
+      waiting.resolve(message.result);
+    }
+  }
+
+  private dropped(reason: string): void {
+    // Closed, not just forgotten. A transport holds host-side subscriptions —
+    // Tauri event listeners, Decky event handlers — and dropping the reference
+    // without releasing them leaves them attached. The next connection then
+    // shares its event names with the dead one, so the dead one's close notice
+    // tears down a healthy connection, which reconnects, which happens again:
+    // a loop that looks exactly like a daemon refusing connections.
+    const gone = this.transport;
+    this.transport = null;
+    gone?.close();
+    this.failPending(reason);
+    if (this.closed) return;
+    if (this.connection.kind !== "incompatible") {
+      this.announce({ kind: "unreachable", message: reason });
+    }
+    this.scheduleReconnect();
+  }
+
+  private failPending(reason: string): void {
+    for (const waiting of this.pending.values()) {
+      waiting.reject(new Error(reason));
+    }
+    this.pending.clear();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed) return;
+    // Idempotent, because one failure can arrive twice: the transport's close
+    // handler fires, and the open() that was awaiting the handshake rejects
+    // and reports the same death. Without this guard each arrival armed its
+    // own timer, only the second was tracked, and the orphaned chain retried
+    // forever — closing healthy connections it mistook for stale ones.
+    if (this.timer !== null) return;
+    const index = Math.min(this.attempt, RECONNECT_MS.length - 1);
+    const delay = RECONNECT_MS[index] ?? 10000;
+    this.attempt += 1;
+    this.timer = this.setTimer(() => {
+      this.timer = null;
+      void this.open();
+    }, delay);
+  }
+
+  private announce(connection: Connection): void {
+    // Compared by value so a reconnect loop does not re-render a panel every
+    // few seconds with the state it already had.
+    if (JSON.stringify(connection) === JSON.stringify(this.connection)) return;
+    this.connection = connection;
+    this.listeners.onConnection?.(connection);
+  }
+}
+
+/** An error the daemon reported, keeping its code so the UI can branch on it. */
+export class ApiFailure extends Error {
+  readonly code: string;
+  constructor(error: ApiError) {
+    super(error.message);
+    this.name = "ApiFailure";
+    this.code = error.code;
+  }
+}
+
+function describe(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+/** The reconnect schedule, exported so a UI can explain the wait. */
+export const reconnectSchedule: readonly number[] = RECONNECT_MS;

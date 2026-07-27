@@ -1,0 +1,165 @@
+# Architecture
+
+ds5bridge republishes a Bluetooth DualSense as a virtual wired one, so games
+see the USB report format and the controller keeps every feature, including the
+audio and haptics channels Linux has no driver for.
+
+## What problem this solves
+
+`hid-playstation` already gives buttons, sticks, gyro, touchpad, rumble and
+battery over Bluetooth. Two things are missing and cannot come from the kernel:
+
+* the controller speaker, headset jack and microphone, carried as Opus frames
+  in the proprietary `0x32`/`0x36`/`0x39` reports;
+* HD haptics, which ride in those same reports.
+
+There is also a compatibility gap. Over Bluetooth the controller reports as
+`0x31` (78 bytes); wired it reports as `0x01` (64 bytes). Games that read the
+DualSense directly often only handle the wired format, and Steam Input's
+normalisation flattens the controller into an Xbox-shaped pad, which loses
+adaptive triggers and the rest. Publishing a wired-looking device keeps the full
+feature set for every game, whether or not Steam Input is enabled.
+
+## Constraints established by measurement
+
+These are results, not assumptions. Everything below was verified on hardware
+and each one closes off a design that would otherwise look reasonable.
+
+| Finding | Consequence |
+|---|---|
+| BlueZ owns the HID UUID. Registering a `Profile1` for it is refused, and registering the raw PSMs 0x11/0x13 under a private UUID succeeds but never receives the connection. | The bridge cannot own the L2CAP link while BlueZ's input plugin is loaded. It reads and writes the controller through the hidraw node the kernel already publishes. |
+| `73-seat-late.rules` turns the `uaccess` tag into an ACL. A rule that drops the tag later than 73 has no effect, because 73 has already queued the action. | The claim rule must sort between 70 and 73. It is installed as `72-ds5bridge-claim.rules`. |
+| The `uaccess` builtin only grants. With the tag gone it does not run, so it never revokes an ACL that already exists. | Engaging must strip live nodes directly; only releasing can rely on a retrigger. |
+| Removing the rule and retriggering restores access without touching the controller. | Release is clean and instant. The user never has to power-cycle the controller to get it back. |
+| The desktop user reaches the controller purely through the login ACL; it is not in the `input` group. | Revoking that ACL hides the controller from Steam and games while root keeps full access. Systems that grant through group membership need different handling and are detected rather than assumed. |
+
+## Process shape
+
+```
+ds5bridged  (Rust, root)
+  ├── claim          take the Bluetooth nodes from unprivileged programs
+  ├── hot path       hidraw 0x31 ──► translate ──► /dev/uhid 0x01
+  ├── audio          PipeWire ◄──► Opus ◄──► 0x36 / 0x39
+  ├── telemetry      lock-free snapshot; the hot path only ever writes atomics
+  └── control        /run/ds5bridge/control.sock, newline-delimited JSON
+            ▲                                  ▲
+            │                                  │
+   Decky backend (Python, forwards bytes)   desktop app (connects directly)
+            │                                  │
+            └────── one shared component set ──┘
+```
+
+The daemon is the product. Decky is one way to launch and present it, not a
+dependency: no core module knows Decky exists. The same daemon runs under a
+systemd unit on any other Linux machine.
+
+## Threads and ownership
+
+| Thread | Owns | Rule |
+|---|---|---|
+| hot path | the hidraw fd and the uhid fd | never allocates, never logs, never takes a lock that another thread can hold |
+| audio | the PipeWire streams and the Opus codecs | exchanges frames with the hot path through a bounded queue; a full queue drops a frame rather than stalling input |
+| control | the control socket | reads telemetry snapshots, issues commands; cannot block the hot path |
+| supervisor | the claim, and the lifecycle of the others | the only thread allowed to touch udev or the filesystem |
+
+Single ownership per resource is deliberate. It removes the class of bugs where
+two threads both write the controller and interleave reports.
+
+## Module boundaries
+
+Each module has its own document under `docs/modules/`.
+
+| Module | Responsibility |
+|---|---|
+| `access` | Claim the Bluetooth nodes from unprivileged programs and hand them back cleanly. |
+| `protocol` | Parse `0x31`, build `0x01`, build the output reports with CRC32. Pure functions over byte slices, no I/O. |
+| `virtual-device` | Own `/dev/uhid`, publish a wired-looking DualSense, and pump reports. |
+| `audio` | Opus encode and decode, PipeWire virtual devices, haptics blocks. |
+| `telemetry` | Lock-free counters and histograms, sampled by the control thread. |
+| `control` | The socket protocol both front ends speak. |
+| `ui` | The shared component set and the two shells. |
+
+`protocol` deliberately does no I/O so it can be tested exhaustively against
+recorded reports without hardware, which is how correctness is established
+before anything is flashed or connected.
+
+## Front ends
+
+A Decky plugin must be React/TypeScript, because it renders inside Steam's own
+interface. Any desktop toolkit that is not web-based therefore forfeits all
+sharing and means writing the UI twice, which guarantees drift.
+
+**Decision:** the desktop front end is a Tauri application. It is a compiled desktop program with a native window and no
+browser and no HTTP server; it connects to the control socket directly. Its
+rendering layer is a webview, which is what makes the component set shareable
+with the Decky plugin.
+
+The alternative, a native toolkit such as egui or Slint, renders without a
+webview but duplicates every widget and every piece of view state. That cost is
+paid forever, on every feature.
+
+Layout is the only thing the two shells decide:
+
+| Path | Role |
+|---|---|
+| `ui/core/` | state, formatting, the control-socket client; no rendering |
+| `ui/components/` | every widget, layout agnostic, no host assumptions |
+| `ui/decky/` | one narrow column, sized for the Quick Access panel |
+| `ui/desktop/` | the same components in a wider grid |
+
+A feature is added once, in `components/`. A shared snapshot test renders every
+component in both shells, so a change that breaks one is caught in CI rather
+than on a device.
+
+## Development workflow
+
+Reinstalling the plugin for every edit is the main thing to design away.
+
+```
+pnpm dev        desktop shell with hot reload against a daemon from target/debug
+pnpm verify     typecheck, tests, both bundles
+pnpm package    Decky zip; only needed to ship
+```
+
+The Decky bundle is built at the end, never during iteration.
+
+## Performance
+
+The hot path is one thread and one rule: nothing that can block or allocate.
+
+```
+blocking read(hidraw)      78-byte 0x31
+  └─ translate in place    into a preallocated 64-byte 0x01 buffer
+      └─ write(uhid)
+```
+
+* No async runtime on this thread. For a single file descriptor a blocking read
+  is both simpler and lower latency than a reactor.
+* Buffers are allocated once at startup and reused, so the loop never reaches
+  the allocator.
+* No logging in the loop. Counters are atomics; formatting is someone else's
+  job.
+* `SCHED_FIFO` where permitted, so a busy desktop cannot delay a report.
+
+Telemetry is a snapshot of atomics written by the hot path and sampled by the
+control thread at its own rate. The UI polls at roughly 10 Hz and can never slow
+the controller down, however slow the UI is.
+
+Latency is measured rather than asserted. A timestamp is taken when a report is
+read and again after the uhid write; the difference goes into a histogram the
+diagnostics panel exposes. The target is that the bridge adds well under a
+millisecond, and the histogram is what confirms or refutes it.
+
+## Failure behaviour
+
+The controller must never be left unusable because the bridge stopped.
+
+| Failure | Behaviour |
+|---|---|
+| clean stop | rule removed, retrigger, access restored without touching the controller |
+| panic or kill | the claim's destructor releases; the supervisor is the only owner |
+| destructor did not run | the next start clears the stale rule before doing anything else |
+| worst case | the rule lives in `/run`, a tmpfs, so a reboot always clears it |
+
+Nothing is written outside `/run`, so an OS update has nothing to inherit and
+nothing to overwrite.

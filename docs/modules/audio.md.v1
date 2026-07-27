@@ -1,0 +1,109 @@
+# Module: audio
+
+Carry the controller speaker, headset jack, microphone and HD haptics, which is
+the capability Linux has no driver for and the reason this project exists.
+
+Status: not yet implemented. This is the largest module and the last to be
+built, because everything else has to work first.
+
+## What the controller expects
+
+Audio rides in the Bluetooth output reports alongside the set-state block:
+
+| Report | Length | Payload |
+|---|---|---|
+| `0x32` | 142 | audio status, including the microphone enable handshake |
+| `0x36` | 398 | set-state, a 64-byte haptics block, a 200-byte speaker Opus frame |
+| `0x39` | 547 | two haptics blocks and two Opus frames, for realtime audio |
+
+Microphone audio comes back in `0x31` reports with bit 1 of the header byte set,
+carrying a fixed 71-byte Opus frame.
+
+The speaker stream is 10 ms Opus at 160 kbit/s. The microphone stream, from the
+firmware's verified fast path, is a single 10 ms stereo CELT frame with TOC
+`0xD4` and 70 payload bytes.
+
+Enabling the microphone is a handshake, not a flag: the host sends `0x32` with
+the audio status telling the controller the microphone is active, and only then
+does the controller start sending audio-flagged input reports.
+
+## Why this is far cheaper here than on the firmware
+
+The BL616 firmware spent roughly 66% of a 320 MHz core on this: 3.4 ms to encode
+and 3.2 ms to decode per 10 ms frame, and it was memory bound rather than
+compute bound, because two codecs fought over a 16 KB two-way data cache on an
+80 MHz bus.
+
+None of that applies on a host CPU. libopus at 10 ms frames costs microseconds
+here. Every optimisation the firmware needed — fixed point, DSP intrinsics,
+cache placement — is irrelevant and must not be carried over. The design freedom
+that buys is worth stating explicitly: correctness and clarity win over cleverness
+everywhere in this module.
+
+## Structure
+
+```
+PipeWire virtual sink   ──► resample ──► Opus encode ──► 0x36 speaker frame
+PipeWire virtual source ◄── upmix    ◄── Opus decode ◄── 0x31 mic frame
+haptics from the sink's extra channels ──► 64-byte haptics block
+```
+
+The module owns its own thread and the PipeWire streams. It exchanges data with
+the hot path through bounded single-producer queues; a full queue drops a frame
+rather than stalling input, because a dropped audio frame is a click and a
+stalled hot path is a controller that stops responding.
+
+## Sample rates and framing
+
+The controller works in 10 ms frames at 48 kHz. PipeWire will deliver whatever
+quantum it is configured for, which is usually not 10 ms. The module therefore
+accumulates into a 480-sample frame rather than assuming alignment, and the
+accumulator is the only place where the two clocks meet.
+
+The firmware needed a 512-to-480 resampler because its USB source delivered
+512-frame epochs. Here PipeWire delivers 48 kHz directly, so no resampling is
+needed at all — another firmware complexity that must not be ported over.
+
+## Channel layout
+
+The virtual sink exposes the speaker pair and the haptics pair, matching what
+the firmware presented over USB: four channels, speaker left and right on 0 and
+1, haptics left and right on 2 and 3. Games and PipeWire both handle a
+four-channel sink, and it keeps the haptics path a normal audio path rather than
+a side channel.
+
+Whether to also present a two-channel sink for applications that cannot cope
+with four is an open question below.
+
+## Failure behaviour
+
+| Failure | Behaviour |
+|---|---|
+| PipeWire unavailable | the bridge runs without audio and says so in status; input must not depend on audio |
+| encode or decode error | count it, drop the frame, continue |
+| queue full | drop the oldest frame, count it; never block the hot path |
+| controller stops sending mic frames | the virtual source produces silence rather than stalling its consumers |
+
+The first row is the important one. Audio is the reason the project exists, but
+a user whose PipeWire is misconfigured should still get a working controller.
+
+## Testing
+
+The codec path is testable without hardware: feed known PCM through encode and
+decode and compare, and replay recorded `0x36` and `0x31` payloads from the
+firmware's captures. The firmware repository contains a verified reference frame
+(`decoder_benchmark_opus`) that decodes to known output.
+
+What cannot be tested without hardware is the handshake and the controller's
+tolerance of timing, which is why this module is last.
+
+## Open questions
+
+* Whether `0x39` realtime audio is needed, or whether `0x36` at 10 ms is
+  sufficient for both speaker and haptics. The firmware implements both.
+* Whether to present one four-channel sink or separate speaker and haptics
+  devices. Four channels matches the firmware and keeps one clock; separate
+  devices are easier for applications but introduce two clocks to reconcile.
+* How the microphone should appear when the bridge is running but the controller
+  has no headset attached, since the DualSense has both a built-in microphone
+  and a headset jack.

@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // The bundle is emitted by Rollup, not tsc. Rollup's TypeScript plugin
+    // refuses to run with `declaration` on unless it is also given somewhere to
+    // put the declarations, and there is nothing here that would consume them.
+    "declaration": false
+  },
+  "include": ["src"]
+}
