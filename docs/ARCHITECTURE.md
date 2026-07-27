@@ -27,6 +27,16 @@ normalisation flattens the controller into an Xbox-shaped pad, losing adaptive
 triggers. Publishing a wired-looking device keeps the full feature set without
 asking anything of the game.
 
+## Optional native USB backend
+
+UHID cannot create a shared USB parent or a host-side `snd-usb-audio` card. An
+optional kernel backend is therefore being developed as a separate, gated
+subproject. It supplies only a virtual high-speed HCD/UDC transport with
+isochronous support; Bluetooth, Opus and DualSense policy stay in userspace.
+The design and release safety model are in `docs/kernel/`. The current module
+stage is a reproducible load/unload skeleton and is not an automatic runtime
+dependency.
+
 ## The firmware is a specification, not a template
 
 The firmware runs on a BL616: one core at 320 MHz, a 16 KB two-way data cache

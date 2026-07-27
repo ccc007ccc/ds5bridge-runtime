@@ -1,0 +1,97 @@
+name: Kernel module CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/kernel-ci.yml'
+      - 'kernel/**'
+      - 'scripts/kernel/**'
+      - 'tools/kernel-builder/**'
+      - 'docs/kernel/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/kernel-ci.yml'
+      - 'kernel/**'
+      - 'scripts/kernel/**'
+      - 'tools/kernel-builder/**'
+      - 'docs/kernel/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Validate target lock and create matrix
+        id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/kernel/validate-targets.sh
+          matrix=$(jq -c '{include: [.targets[] | {target: .id}]}' kernel/targets/targets.json)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: targets
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Validate scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/kernel/*.sh tools/kernel-builder/build-module.sh
+          ./scripts/kernel/validate-targets.sh
+          test -z "$(git status --porcelain)"
+
+      - name: Build target once
+        shell: bash
+        env:
+          CONTAINER_ENGINE: docker
+        run: |
+          set -euo pipefail
+          ./scripts/kernel/build-local.sh \
+            --target '${{ matrix.target }}' \
+            --output-root "$RUNNER_TEMP/kernel-build-a"
+
+      - name: Build target again without network
+        shell: bash
+        env:
+          CONTAINER_ENGINE: docker
+        run: |
+          set -euo pipefail
+          ./scripts/kernel/build-local.sh \
+            --target '${{ matrix.target }}' \
+            --no-image-build \
+            --output-root "$RUNNER_TEMP/kernel-build-b"
+
+      - name: Verify reproducibility and release eligibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          a="$RUNNER_TEMP/kernel-build-a/${{ matrix.target }}"
+          b="$RUNNER_TEMP/kernel-build-b/${{ matrix.target }}"
+          cmp "$a/ds5bridge_vhci.ko" "$b/ds5bridge_vhci.ko"
+          cmp "$a/ds5bridge_vhci.ko.zst" "$b/ds5bridge_vhci.ko.zst"
+          test "$(jq -r '.source.dirty' "$a/manifest.json")" = false
+
+      - name: Upload unsigned compile artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kernel-${{ matrix.target }}
+          path: ${{ runner.temp }}/kernel-build-a/${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 14

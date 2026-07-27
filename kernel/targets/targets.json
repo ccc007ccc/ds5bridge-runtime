@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "targets": [
+    {
+      "id": "steamos-3.8-neptune-616-drm-exec-x86_64",
+      "stream": "jupiter-3.8",
+      "architecture": "x86_64",
+      "kernel": {
+        "package": "linux-neptune-616-drm-exec",
+        "version": "6.16.12.drmexec7.valve24.5-1",
+        "release": "6.16.12-drmexec7-valve24.5-1-neptune-616-drm-exec-gf253f5da553e",
+        "headers_package": "linux-neptune-616-drm-exec-headers",
+        "headers_version": "6.16.12.drmexec7.valve24.5-1",
+        "headers_sha256": "c5cfabe2ae9a0ec50b1b140a857265e1587875251df986cc47c4a3d45734b15f"
+      },
+      "toolchain": {
+        "gcc": "15.1.1+r7+gf36ec88aa85a-1",
+        "binutils": "2.45-1",
+        "make": "4.4.1-2",
+        "pahole": "1:1.30-2",
+        "python": "3.13.5-1"
+      },
+      "builder": {
+        "base_image": "docker.io/library/archlinux@sha256:b56c8d469450280984a379494de6326da570fdc9ff5cd5b1e46791020baaff8a",
+        "holo_keyring_url": "https://steamdeck-packages.steamos.cloud/archlinux-mirror/holo-3.8/os/x86_64/holo-keyring-20250801-1-any.pkg.tar.zst",
+        "holo_keyring_sha256": "a5efa4f9c161ce9607fd9dfcccaf2a587baa9acd35eae04d3c01d967dddc9722"
+      }
+    }
+  ]
+}
