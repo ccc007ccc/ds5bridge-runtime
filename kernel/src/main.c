@@ -28,7 +28,7 @@ module_param_cb(abi_version, &ds5bridge_vhci_abi_ops, &abi_version, 0444);
 MODULE_PARM_DESC(abi_version, "userspace/kernel control ABI version");
 module_param(init_fail_step, uint, 0444);
 MODULE_PARM_DESC(init_fail_step,
-		 "one-shot Stage 1 initialization failure point (test only, 0-13)");
+		 "one-shot controller initialization failure point (test only, 0-13)");
 
 static int __init ds5bridge_vhci_init(void)
 {
@@ -44,8 +44,8 @@ static int __init ds5bridge_vhci_init(void)
 		return ret;
 	}
 
-	pr_info("ds5bridge_vhci: disconnected controller registered (ABI %u)\n",
-		abi_version);
+	pr_info("ds5bridge_vhci: controller registered (ABI %u, stage %u)\n",
+		abi_version, DS5BRIDGE_VHCI_IMPLEMENTATION_STAGE);
 	return 0;
 }
 

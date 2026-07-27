@@ -949,13 +949,6 @@ static int ds5bridge_pullup(struct usb_gadget *_gadget, int value)
 	struct ds5bridge	*dum;
 	unsigned long	flags;
 
-	/* Stage 1 registers both controller sides but cannot expose a device. */
-	if (value) {
-		dev_dbg(&_gadget->dev,
-			"connection is disabled by the Stage 1 safety gate\n");
-		return -EOPNOTSUPP;
-	}
-
 	dum = gadget_dev_to_ds5bridge(&_gadget->dev);
 	dum_hcd = gadget_to_ds5bridge_hcd(_gadget);
 
@@ -978,6 +971,9 @@ static int ds5bridge_pullup(struct usb_gadget *_gadget, int value)
 		}
 	}
 	spin_unlock_irqrestore(&dum->lock, flags);
+
+	if (!value)
+		usb_gadget_set_state(_gadget, USB_STATE_NOTATTACHED);
 
 	usb_hcd_poll_rh_status(ds5bridge_hcd_to_hcd(dum_hcd));
 	return 0;

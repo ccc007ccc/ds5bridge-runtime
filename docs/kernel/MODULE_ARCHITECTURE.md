@@ -48,15 +48,21 @@ or patching the immutable kernel would make updates and recovery worse.
 The implementation therefore derives a renamed, GPL-compatible external driver
 from the exact stable `dummy_hcd` baseline, retains attribution and records its
 commit and file hash in `kernel/UPSTREAM.md`. Initial changes are limited to
-names, fixed topology, testable initialization and the Stage 1 connection gate.
-ISO support is then added behind isolated transfer and scheduler functions.
-This makes upstream security fixes reviewable as a diff instead of producing a
-new USB lifecycle from memory.
+names, fixed topology and testable initialization. Stage 1 used a temporary
+connection gate; Stage 2 removes it so the inherited root-hub and EP0 behavior
+can be verified. ISO support is then added behind isolated transfer and
+scheduler functions. This makes upstream security fixes reviewable as a diff
+instead of producing a new USB lifecycle from memory.
 
-Stage 1 is implemented: the renamed HCD and UDC register under unique names,
-remain disconnected, and expose deterministic initialization failure points.
+Stage 2 is implemented: the renamed HCD and UDC retain the Stage 1 lifecycle
+and failure injection, while a bound gadget may connect and enumerate. Its
+acceptance fixture and exact descriptor/EP0 contract are fixed in
+`docs/kernel/STAGE2_ENUMERATION.md`.
 
-## Host-visible topology
+## Target host-visible topology
+
+The following is the final topology, not the Stage 2 fixture. Sony identity and
+the UAC1 interfaces remain gated behind later HID and isochronous stages.
 
 ```text
 Linux USB host core
@@ -82,7 +88,7 @@ The single module is split by responsibility as implementation advances:
 ```text
 kernel/src/
   main.c         module parameters, instance creation and teardown
-  controller.c   Stage 1 namespaced upstream baseline; split as stages advance
+  controller.c   namespaced upstream controller baseline; split as stages advance
   hcd.c          hc_driver callbacks and virtual root hub
   udc.c          usb_gadget and usb_ep operations
   ep0.c          setup/data/status control-transfer state machine
@@ -256,7 +262,7 @@ the current acceptance tests pass.
 |---:|---|---|
 | 0 | lifecycle skeleton and pinned build | exact compile, byte reproducibility, 1,000 load/unload cycles on matching VM |
 | 1 | renamed upstream HCD/UDC baseline, disconnected | register/unregister loop, fault injection at every allocation, no leaked devices |
-| 2 | root hub and EP0 enumeration | descriptor/control trace comparison, reset/disconnect storms, no gadget driver after stop |
+| 2 | root hub and EP0 enumeration | fixed descriptor/control trace comparison, 100 bind/disconnect cycles, no owned resources after stop |
 | 3 | interrupt IN/OUT | HID enumeration, feature reports, sustained input/output, cancellation races |
 | 4 | ISO OUT | 4-channel 48 kHz playback, underrun behavior, one-hour stress |
 | 5 | ISO IN | 2-channel 48 kHz capture, overrun behavior, one-hour stress |
@@ -265,8 +271,9 @@ the current acceptance tests pass.
 | 8 | ds5bridge integration | native identity diff, ALSA/UCM, Proton and game compatibility matrix |
 | 9 | updater and stable release | signed exact-target install, quarantine, fallback and simulated bad-update recovery |
 
-Stage 1 is the latest implemented module stage. Root-hub connection and EP0
-enumeration remain gated until Stage 2 acceptance work begins.
+Stage 2 is the latest implemented module stage. It enables connection only to
+exercise root-hub and EP0 behavior with the fixed test identity. Native Sony
+identity, feature reports and endpoint data remain gated by later stages.
 
 ## Test environments
 

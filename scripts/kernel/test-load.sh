@@ -21,7 +21,7 @@ usage() {
     printf '%s\n' \
         'usage: test-load.sh --target ID [--output-root DIR] [--cycles N] [--fault-injection]' \
         '' \
-        'Runs the exact-kernel Stage 1 registration and teardown tests.'
+        'Runs the exact-kernel controller registration and teardown tests.'
 }
 
 cleanup() {
@@ -99,7 +99,7 @@ assert_registered_disconnected() {
     last_root_bus=${usb_roots[0]}
     bus_number=${last_root_bus##*/usb}
     [[ ! -e /sys/bus/usb/devices/"$bus_number"-1 ]] || {
-        printf 'Stage 1 root port unexpectedly exposed a USB device\n' >&2
+        printf 'unbound root port unexpectedly exposed a USB device\n' >&2
         return 1
     }
     [[ -r $udc_class/state ]] || {
@@ -108,7 +108,7 @@ assert_registered_disconnected() {
     }
     udc_state=$(< "$udc_class/state")
     [[ $udc_state == 'not attached' ]] || {
-        printf 'Stage 1 UDC is not disconnected: %s\n' "$udc_state" >&2
+        printf 'unbound UDC is not disconnected: %s\n' "$udc_state" >&2
         return 1
     }
 }
@@ -180,7 +180,7 @@ target=$(jq --arg id "$target_id" -cS '.targets[] | select(.id == $id)' "$target
 
 expected_release=$(jq -r '.kernel.release' <<< "$target")
 expected_abi=1
-expected_stage=1
+expected_stage=2
 running_release=$(uname -r)
 [[ $running_release == "$expected_release" ]] || {
     printf 'running kernel does not match artifact\nexpected: %s\nrunning:  %s\n' \
@@ -239,7 +239,7 @@ if [[ $loaded_udc_core == true ]]; then
     loaded_udc_core=false
 fi
 
-printf 'Stage 1 passed: %d registration cycles' "$cycles"
+printf 'Stage 2 lifecycle passed: %d registration cycles' "$cycles"
 if [[ $test_failpoints == true ]]; then
     printf ', %d initialization failure points' "$failpoint_count"
 fi

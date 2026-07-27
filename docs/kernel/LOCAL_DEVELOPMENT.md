@@ -59,7 +59,7 @@ For a reproducibility check, build twice with separate output roots and compare
 both `.ko` and `.ko.zst` byte for byte. Compile CI performs this on every
 kernel-related change.
 
-## Loading the Stage 1 controller
+## Testing the controller lifecycle
 
 Only load an artifact when `uname -r` exactly equals the target release. The
 guarded registration test is:
@@ -100,11 +100,41 @@ this system. Unloading does not clear those taint bits; a reboot does. This is
 expected during development and is another reason qualification logs must
 record whether a failure happened before or after a test module was loaded.
 
-Stage 1 registers a virtual root hub and UDC but deliberately refuses gadget
-pull-up, so no device can enumerate. It must not be configured in
-`modules-load.d`, initramfs or a system service.
+The Stage 2 module accepts gadget pull-up, but `test-load.sh` never binds a
+gadget and still verifies the disconnected lifecycle. Development artifacts
+must not be configured in `modules-load.d`, initramfs or a system service.
 
-## Development loop after Stage 1
+## Testing Stage 2 enumeration
+
+The exact fixture, descriptors and usbmon contract are defined in
+`STAGE2_ENUMERATION.md`. A single-cycle smoke test is:
+
+```sh
+./scripts/kernel/test-enumeration.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64
+```
+
+The Stage 2 acceptance run uses 100 connection cycles and can retain the trace
+at an explicit path:
+
+```sh
+./scripts/kernel/test-enumeration.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --cycles 100 \
+  --trace-output /tmp/ds5bridge-stage2-usbmon.log
+```
+
+ConfigFS and debugfs must already be mounted. The script loads only missing
+modules, creates only `ds5bridge_stage2_test`, and restores modules it loaded.
+It refuses a pre-existing fixture rather than assuming ownership. Other
+gadgets, including `ds5bridge_probe`, are not bound, edited or removed.
+
+The fixture's `1d6b:0104` identity is intentional. Do not substitute
+`054c:0ce6`: Stage 2 does not yet satisfy `hid-playstation` or the DualSense
+feature-report contract. UAC1 is also excluded because this stage has no
+isochronous transport.
+
+## Staged development loop
 
 Every test begins and ends from a known disconnected state:
 

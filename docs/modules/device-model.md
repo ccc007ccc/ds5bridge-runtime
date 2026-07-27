@@ -84,15 +84,18 @@ USB descriptors (VID 054C, PID 0CE6)
                     └─ splits one 4-channel PCM into six devices
 ```
 
-We have no USB device, therefore no `snd-usb-audio` card, no `CardComponents`
-string, and no UCM match. PipeWire currently synthesises the useful desktop end
-result while the native USB baseline is used to define the remaining gap.
+The production bridge has no composed Sony USB device yet, therefore no
+`snd-usb-audio` card, no `CardComponents` string, and no UCM match. PipeWire
+currently synthesises the useful desktop end result while the native USB
+baseline defines the remaining gap.
 
-A software USB gadget is not a viable substitute on this machine. UAC1 uses
-isochronous endpoints, while the available `dummy_hcd`/virtual UDC paths do
-not support the required transfers, and the Steam Deck exposes no usable
-hardware UDC. A true USB Audio identity would require suitable hardware or a
-custom isochronous-capable virtual controller.
+The in-tree `dummy_hcd` and the Steam Deck's hardware cannot provide this path:
+UAC1 needs isochronous endpoints, stock `dummy_hcd` rejects them, and the Deck
+exposes no usable hardware UDC. The optional `ds5bridge_vhci` module is the
+custom isochronous-capable virtual-controller path. Stage 2 currently proves
+only software root-hub and EP0 enumeration with a non-Sony HID fixture. It does
+not yet expose a DualSense or an ALSA card; ISO OUT/IN and the composed Sony
+identity remain explicit later acceptance stages.
 
 ## What the hardware layer actually is
 

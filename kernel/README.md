@@ -10,12 +10,14 @@ virtual USB host/device controller and will eventually add high-speed
 isochronous support. The Bluetooth protocol, Opus codec and DualSense policy
 remain in userspace.
 
-The current source is the Stage 1 disconnected lifecycle baseline. It registers
-one high-speed HCD and UDC under project-specific names, but a safety gate
-rejects gadget pull-up, so no USB device can enumerate. The controller derives
-from the exact Linux v6.16.12 `dummy_hcd` source recorded in `UPSTREAM.md`.
-Every transport feature is added only after the preceding lifecycle and race
-tests pass.
+The current source is Stage 2. It registers one high-speed HCD and UDC under
+project-specific names and permits a bound gadget driver to connect, so the
+root hub and EP0 can be tested end to end. Stage 2 deliberately enumerates only
+the fixed non-Sony HID fixture documented in
+`docs/kernel/STAGE2_ENUMERATION.md`; it does not claim native HID or audio
+compatibility. The controller derives from the exact Linux v6.16.12
+`dummy_hcd` source recorded in `UPSTREAM.md`. Every transport feature is added
+only after the preceding lifecycle and race tests pass.
 
 ## Build entry points
 
@@ -42,5 +44,7 @@ the integration gates described in `docs/kernel/MODULE_ARCHITECTURE.md`.
   invariants and staged acceptance tests.
 * `docs/kernel/LOCAL_DEVELOPMENT.md` describes the reproducible local loop and
   the safety rules for loading a module on SteamOS.
+* `docs/kernel/STAGE2_ENUMERATION.md` fixes the minimal gadget identity,
+  descriptor hashes, EP0 trace and cleanup acceptance contract.
 * `kernel/UPSTREAM.md` fixes the inherited Linux source identity, licensing,
   SteamOS cross-check and maintained project delta.
