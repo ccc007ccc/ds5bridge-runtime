@@ -31,6 +31,10 @@ iterations can skip the image build:
   --no-image-build
 ```
 
+`--no-image-build` succeeds only when both the reviewed target lock and all
+files embedded in the builder image match. A change to the Containerfile,
+package configuration or in-image build script requires one normal image build.
+
 Artifacts appear below `artifacts/kernel/<target>/`. That directory is ignored
 by Git. `manifest.json` records dirty source explicitly; a dirty artifact is
 never releasable.
@@ -55,10 +59,10 @@ For a reproducibility check, build twice with separate output roots and compare
 both `.ko` and `.ko.zst` byte for byte. Compile CI performs this on every
 kernel-related change.
 
-## Loading the Stage 0 skeleton
+## Loading the Stage 1 controller
 
 Only load an artifact when `uname -r` exactly equals the target release. The
-guarded smoke test is:
+guarded registration test is:
 
 ```sh
 ./scripts/kernel/test-load.sh \
@@ -66,9 +70,29 @@ guarded smoke test is:
 ```
 
 The script revalidates the artifact, rejects a different running kernel,
-checks module loading policy, prompts through normal `sudo`, loads the module,
-checks its ABI sysfs value and unloads it. An exit trap attempts cleanup if a
-post-load assertion fails.
+checks module loading policy, prompts through normal `sudo`, loads `udc-core`
+only if it is missing, then loads the project module. It verifies the ABI, one
+HCD, one UDC, one root bus, an unattached UDC and an empty root port before
+unloading. It also checks that the module, platform devices, platform drivers,
+UDC and root bus all disappear, and restores an initially unloaded `udc-core`.
+An exit trap attempts cleanup if a post-load assertion fails.
+
+Run repeated controller registration and every deterministic initialization
+failure path with:
+
+```sh
+./scripts/kernel/test-load.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --cycles 1000 \
+  --fault-injection
+```
+
+`init_fail_step` is a read-only, load-time test parameter. Each nonzero value
+from 1 through the `ds5bridge_init_failpoints` module metadata forces exactly
+one owned allocation or registration boundary to fail. A failure test passes
+only when `insmod` fails and no project module, driver, device or UDC remains.
+This deterministic mechanism is required because the production SteamOS
+kernel does not enable `CONFIG_FAULT_INJECTION`.
 
 Loading any out-of-tree development module taints the running kernel for
 diagnostic purposes. An unsigned module also records a verification warning on
@@ -76,9 +100,9 @@ this system. Unloading does not clear those taint bits; a reboot does. This is
 expected during development and is another reason qualification logs must
 record whether a failure happened before or after a test module was loaded.
 
-Stage 0 registers no USB devices. Its load test proves only the build ABI and
-module lifecycle. It must not be configured in `modules-load.d`, initramfs or a
-system service.
+Stage 1 registers a virtual root hub and UDC but deliberately refuses gadget
+pull-up, so no device can enumerate. It must not be configured in
+`modules-load.d`, initramfs or a system service.
 
 ## Development loop after Stage 1
 

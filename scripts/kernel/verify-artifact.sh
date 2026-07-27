@@ -64,6 +64,10 @@ headers_version=$(jq -r '.kernel.headers_version' <<< "$target")
 target_sha256=$(printf '%s' "$target" | sha256sum | awk '{print $1}')
 headers_sha256=$(jq -r '.kernel.headers_sha256' <<< "$target")
 builder_base_image=$(jq -r '.builder.base_image' <<< "$target")
+builder_context_sha256=$(
+    cd "$repo_dir/tools/kernel-builder"
+    sha256sum Containerfile build-module.sh pacman.conf | sha256sum | awk '{print $1}'
+)
 manifest_release=$(jq -r '.target.kernel_release' "$manifest")
 manifest_target=$(jq -r '.target.id' "$manifest")
 manifest_sha=$(jq -r '.module.sha256' "$manifest")
@@ -76,6 +80,9 @@ module_name=$(modinfo -F name "$module")
 module_version=$(modinfo -F version "$module")
 module_license=$(modinfo -F license "$module")
 module_abi=$(modinfo -F ds5bridge_abi "$module")
+module_stage=$(modinfo -F ds5bridge_stage "$module")
+module_failpoints=$(modinfo -F ds5bridge_init_failpoints "$module")
+module_upstream_commit=$(modinfo -F ds5bridge_upstream_commit "$module")
 
 [[ $manifest_target == "$target_id" ]] || {
     printf 'manifest target mismatch: %s\n' "$manifest_target" >&2
@@ -113,6 +120,10 @@ module_abi=$(modinfo -F ds5bridge_abi "$module")
     printf 'manifest builder base image mismatch\n' >&2
     exit 1
 }
+[[ $(jq -r '.builder.context_sha256' "$manifest") == "$builder_context_sha256" ]] || {
+    printf 'manifest builder source hash mismatch\n' >&2
+    exit 1
+}
 for tool in gcc binutils make pahole python; do
     [[ $(jq -r ".toolchain.$tool" "$manifest") == $(jq -r ".toolchain.$tool" <<< "$target") ]] || {
         printf 'manifest toolchain mismatch: %s\n' "$tool" >&2
@@ -142,9 +153,15 @@ esac
 [[ $module_name == ds5bridge_vhci ]]
 [[ $module_license == GPL ]]
 [[ $module_abi == 1 ]]
+[[ $module_stage =~ ^[0-9]+$ ]]
+[[ $module_failpoints =~ ^[0-9]+$ ]]
+[[ $module_upstream_commit =~ ^[0-9a-f]{40}$ ]]
 [[ $(jq -r '.module.name' "$manifest") == "$module_name" ]]
 [[ $(jq -r '.module.version' "$manifest") == "$module_version" ]]
 [[ $(jq -r '.module.abi' "$manifest") == "$module_abi" ]]
+[[ $(jq -r '.module.implementation_stage' "$manifest") == "$module_stage" ]]
+[[ $(jq -r '.module.init_failpoints' "$manifest") == "$module_failpoints" ]]
+[[ $(jq -r '.module.upstream_commit' "$manifest") == "$module_upstream_commit" ]]
 [[ $(jq -r '.module.vermagic' "$manifest") == "$vermagic" ]]
 
 printf 'verified ds5bridge_vhci for %s\n' "$kernel_release"

@@ -1,4 +1,4 @@
 obj-m += ds5bridge_vhci.o
-ds5bridge_vhci-y := src/main.o
+ds5bridge_vhci-y := src/main.o src/controller.o
 
 ccflags-y += -I$(src)/include

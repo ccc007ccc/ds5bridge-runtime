@@ -13,6 +13,7 @@ required=(
     TARGET_SHA256
     BUILDER_BASE_IMAGE
     BUILDER_IMAGE_ID
+    BUILDER_CONTEXT_SHA256
     SOURCE_REVISION
     SOURCE_DATE_EPOCH
     SOURCE_DIRTY
@@ -68,6 +69,9 @@ module_name=$(modinfo -F name "$module")
 module_version=$(modinfo -F version "$module")
 module_license=$(modinfo -F license "$module")
 module_abi=$(modinfo -F ds5bridge_abi "$module")
+module_stage=$(modinfo -F ds5bridge_stage "$module")
+module_failpoints=$(modinfo -F ds5bridge_init_failpoints "$module")
+module_upstream_commit=$(modinfo -F ds5bridge_upstream_commit "$module")
 vermagic=$(modinfo -F vermagic "$module")
 
 [[ $module_name == ds5bridge_vhci ]] || {
@@ -80,6 +84,18 @@ vermagic=$(modinfo -F vermagic "$module")
 }
 [[ $module_abi =~ ^[0-9]+$ ]] || {
     printf 'invalid module ABI metadata: %s\n' "$module_abi" >&2
+    exit 1
+}
+[[ $module_stage =~ ^[0-9]+$ ]] || {
+    printf 'invalid implementation stage metadata: %s\n' "$module_stage" >&2
+    exit 1
+}
+[[ $module_failpoints =~ ^[0-9]+$ ]] || {
+    printf 'invalid initialization failpoint metadata: %s\n' "$module_failpoints" >&2
+    exit 1
+}
+[[ $module_upstream_commit =~ ^[0-9a-f]{40}$ ]] || {
+    printf 'invalid upstream commit metadata: %s\n' "$module_upstream_commit" >&2
     exit 1
 }
 case "$vermagic" in
@@ -116,6 +132,9 @@ jq --null-input \
     --arg module_name "$module_name" \
     --arg module_version "$module_version" \
     --arg module_abi "$module_abi" \
+    --arg module_stage "$module_stage" \
+    --arg module_failpoints "$module_failpoints" \
+    --arg module_upstream_commit "$module_upstream_commit" \
     --arg vermagic "$vermagic" \
     --arg source_revision "$SOURCE_REVISION" \
     --arg source_date_epoch "$SOURCE_DATE_EPOCH" \
@@ -127,6 +146,7 @@ jq --null-input \
     --arg python "$python_version" \
     --arg builder_base_image "$BUILDER_BASE_IMAGE" \
     --arg builder_image_id "$BUILDER_IMAGE_ID" \
+    --arg builder_context_sha256 "$BUILDER_CONTEXT_SHA256" \
     --arg module_sha256 "$module_sha256" \
     --arg compressed_sha256 "$compressed_sha256" \
     '{
@@ -150,6 +170,9 @@ jq --null-input \
             name: $module_name,
             version: $module_version,
             abi: ($module_abi | tonumber),
+            implementation_stage: ($module_stage | tonumber),
+            init_failpoints: ($module_failpoints | tonumber),
+            upstream_commit: $module_upstream_commit,
             vermagic: $vermagic,
             file: "ds5bridge_vhci.ko.zst",
             sha256: $compressed_sha256,
@@ -169,7 +192,8 @@ jq --null-input \
         },
         builder: {
             base_image: $builder_base_image,
-            local_image_id: $builder_image_id
+            local_image_id: $builder_image_id,
+            context_sha256: $builder_context_sha256
         }
     }' > "$output_root/manifest.json"
 

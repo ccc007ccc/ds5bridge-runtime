@@ -5,14 +5,17 @@ separate Kbuild project inside the main repository so that the privileged code
 has its own build, review and release gates while the userspace protocol code
 can evolve atomically with it.
 
-The first module is intentionally a small, GPL-only module named
-`ds5bridge_vhci`. It will eventually register a paired virtual USB host/device
-controller with high-speed isochronous support. The Bluetooth protocol,
-Opus codec and DualSense policy remain in userspace.
+The first module is a GPL module named `ds5bridge_vhci`. It registers a paired
+virtual USB host/device controller and will eventually add high-speed
+isochronous support. The Bluetooth protocol, Opus codec and DualSense policy
+remain in userspace.
 
-The current source is the safe load/unload skeleton. It does not register a
-USB controller or create devices yet. That is deliberate: every transport
-feature is added only after the previous lifecycle and race tests pass.
+The current source is the Stage 1 disconnected lifecycle baseline. It registers
+one high-speed HCD and UDC under project-specific names, but a safety gate
+rejects gadget pull-up, so no USB device can enumerate. The controller derives
+from the exact Linux v6.16.12 `dummy_hcd` source recorded in `UPSTREAM.md`.
+Every transport feature is added only after the preceding lifecycle and race
+tests pass.
 
 ## Build entry points
 
@@ -39,3 +42,5 @@ the integration gates described in `docs/kernel/MODULE_ARCHITECTURE.md`.
   invariants and staged acceptance tests.
 * `docs/kernel/LOCAL_DEVELOPMENT.md` describes the reproducible local loop and
   the safety rules for loading a module on SteamOS.
+* `kernel/UPSTREAM.md` fixes the inherited Linux source identity, licensing,
+  SteamOS cross-check and maintained project delta.

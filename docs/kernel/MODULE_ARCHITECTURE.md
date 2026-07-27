@@ -41,20 +41,20 @@ by real applications. It is not created preemptively.
 
 ## Why a renamed external driver
 
-Linux 6.16 `dummy_hcd` already provides a sound lifecycle model for a paired
-HCD/UDC, but explicitly rejects isochronous transfers. Replacing Valve's module
+Linux v6.16.12 `dummy_hcd` provides a sound lifecycle model for a paired HCD/UDC,
+but explicitly rejects isochronous transfers. Replacing Valve's module
 or patching the immutable kernel would make updates and recovery worse.
 
 The implementation therefore derives a renamed, GPL-compatible external driver
-from the exact upstream `dummy_hcd` baseline, retains attribution and keeps a
-recorded upstream commit. Initial changes are limited to names and out-of-tree
-build compatibility. ISO support is then added behind isolated transfer and
-scheduler functions. This makes upstream security fixes reviewable as a diff
-instead of producing a new USB lifecycle from memory.
+from the exact stable `dummy_hcd` baseline, retains attribution and records its
+commit and file hash in `kernel/UPSTREAM.md`. Initial changes are limited to
+names, fixed topology, testable initialization and the Stage 1 connection gate.
+ISO support is then added behind isolated transfer and scheduler functions.
+This makes upstream security fixes reviewable as a diff instead of producing a
+new USB lifecycle from memory.
 
-The current repository stage contains only a load/unload skeleton. No upstream
-source has been imported yet; import happens at Stage 1 with its provenance and
-license in the same commit.
+Stage 1 is implemented: the renamed HCD and UDC register under unique names,
+remain disconnected, and expose deterministic initialization failure points.
 
 ## Host-visible topology
 
@@ -82,6 +82,7 @@ The single module is split by responsibility as implementation advances:
 ```text
 kernel/src/
   main.c         module parameters, instance creation and teardown
+  controller.c   Stage 1 namespaced upstream baseline; split as stages advance
   hcd.c          hc_driver callbacks and virtual root hub
   udc.c          usb_gadget and usb_ep operations
   ep0.c          setup/data/status control-transfer state machine
@@ -93,8 +94,10 @@ kernel/include/
   internal.h
 ```
 
-These are object files within one `.ko`, not private modules with an unstable
-cross-module ABI.
+`controller.c` currently contains the inherited HCD/UDC implementation so its
+delta from upstream remains reviewable. The responsibility-specific files are
+introduced when their stages require material changes. They are object files
+within one `.ko`, not private modules with an unstable cross-module ABI.
 
 ## Core objects
 
@@ -262,8 +265,8 @@ the current acceptance tests pass.
 | 8 | ds5bridge integration | native identity diff, ALSA/UCM, Proton and game compatibility matrix |
 | 9 | updater and stable release | signed exact-target install, quarantine, fallback and simulated bad-update recovery |
 
-Stage 0 is the only implemented module stage at the time this document is
-introduced.
+Stage 1 is the latest implemented module stage. Root-hub connection and EP0
+enumeration remain gated until Stage 2 acceptance work begins.
 
 ## Test environments
 

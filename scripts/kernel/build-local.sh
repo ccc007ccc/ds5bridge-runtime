@@ -83,6 +83,10 @@ pahole_version=$(json_value '.toolchain.pahole')
 python_version=$(json_value '.toolchain.python')
 image_tag="localhost/ds5bridge-kernel-builder:$target_id"
 target_sha256=$(printf '%s' "$target" | sha256sum | awk '{print $1}')
+builder_context_sha256=$(
+    cd "$repo_dir/tools/kernel-builder"
+    sha256sum Containerfile build-module.sh pacman.conf | sha256sum | awk '{print $1}'
+)
 
 if [[ $build_image == true ]]; then
     "$container_engine" build \
@@ -101,6 +105,7 @@ if [[ $build_image == true ]]; then
         --build-arg "KERNEL_RELEASE=$kernel_release" \
         --label "org.ds5bridge.kernel-target=$target_id" \
         --label "org.ds5bridge.target-lock-sha256=$target_sha256" \
+        --label "org.ds5bridge.builder-context-sha256=$builder_context_sha256" \
         --tag "$image_tag" \
         "$repo_dir/tools/kernel-builder"
 fi
@@ -110,8 +115,15 @@ builder_image_id=$(jq -er '.[0].Id' <<< "$image_metadata")
 image_target_sha256=$(jq -er \
     '.[0].Config.Labels["org.ds5bridge.target-lock-sha256"] // .[0].Labels["org.ds5bridge.target-lock-sha256"]' \
     <<< "$image_metadata")
+image_builder_context_sha256=$(jq -r \
+    '.[0].Config.Labels["org.ds5bridge.builder-context-sha256"] // .[0].Labels["org.ds5bridge.builder-context-sha256"] // empty' \
+    <<< "$image_metadata")
 [[ $image_target_sha256 == "$target_sha256" ]] || {
     printf 'builder image target lock mismatch; rebuild without --no-image-build\n' >&2
+    exit 1
+}
+[[ $image_builder_context_sha256 == "$builder_context_sha256" ]] || {
+    printf 'builder image source mismatch; rebuild without --no-image-build\n' >&2
     exit 1
 }
 
@@ -136,6 +148,7 @@ run_args=(
     --env "TARGET_SHA256=$target_sha256"
     --env "BUILDER_BASE_IMAGE=$base_image"
     --env "BUILDER_IMAGE_ID=$builder_image_id"
+    --env "BUILDER_CONTEXT_SHA256=$builder_context_sha256"
     --env "SOURCE_REVISION=$source_revision"
     --env "SOURCE_DATE_EPOCH=$source_date_epoch"
     --env "SOURCE_DIRTY=$source_dirty"

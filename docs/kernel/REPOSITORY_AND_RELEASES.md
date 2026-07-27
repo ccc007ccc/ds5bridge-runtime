@@ -95,6 +95,12 @@ the exact target kernel.
 Release builds must have `source.dirty=false`. Local dirty builds are permitted
 and clearly marked in the manifest.
 
+The builder image also carries a hash of `Containerfile`, `build-module.sh` and
+`pacman.conf`. `--no-image-build` validates this builder-context hash in
+addition to the target-lock hash. A source change to an embedded builder tool
+therefore cannot silently reuse an old image; the same hash is recorded in and
+verified against the artifact manifest.
+
 ## Action architecture
 
 The workflows have separate trust and permission levels.

@@ -1,0 +1,72 @@
+# Upstream controller baseline
+
+`src/controller.c` is derived from Linux's `dummy_hcd` lifecycle and transfer
+model. The imported baseline is fixed by all of the following identities:
+
+| Field | Value |
+|---|---|
+| repository | `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` |
+| annotated tag | `v6.16.12` (`433ad3e3cbed7234c8a94b420c7228019951faa2`) |
+| peeled commit | `d997d33eb340e2add100eac1222e107cc1396e76` |
+| source path | `drivers/usb/gadget/udc/dummy_hcd.c` |
+| source SHA-256 | `8226ccf4d618e8bceb825052b2b021b8e4422d6933b3e3ca532b96b1b042936d` |
+| upstream SPDX | `GPL-2.0+` |
+
+The original David Brownell and Alan Stern copyright notices and Alan Stern's
+upstream maintainer attribution remain at the top of the derived source. The
+linked module is distributed under GPLv2, which is compatible with both the
+upstream `GPL-2.0+` file and the project's `GPL-2.0-only` glue.
+
+## SteamOS cross-check
+
+The target package is
+`linux-neptune-616-drm-exec 6.16.12.drmexec7.valve24.5-1`. Its packaged source
+URL names Valve's `6.16.12-drmexec7-valve24.5` tree, but that GitLab instance
+requires authentication. The installed signed `dummy_hcd.ko.zst` was therefore
+cross-checked against the stable source by compiling the exact file in the
+pinned ds5bridge target builder.
+
+Both modules report this source version:
+
+```text
+85605AE475E78C67E4DF578
+```
+
+Both also report the complete target vermagic
+`6.16.12-drmexec7-valve24.5-1-neptune-616-drm-exec-gf253f5da553e SMP preempt mod_unload`.
+This demonstrates that Valve built this driver from the same stable source;
+the external build still uses Valve's exact headers and compiler.
+
+## Maintained differences
+
+The Stage 1 delta is deliberately bounded:
+
+* all `dummy`/`DUMMY` identifiers are namespaced as `ds5bridge`/`DS5BRIDGE`;
+* platform driver, platform device, UDC and host-controller names are unique,
+  so the signed in-tree `dummy_hcd` can remain loaded;
+* module entry, exit and metadata live in `src/main.c`;
+* topology is fixed to one USB 2.0 high-speed controller;
+* the gadget pull-up rejects connection while the Stage 1 safety gate exists;
+* 13 one-shot initialization failpoints cover each owned allocation and
+  registration boundary so rollback is testable without kernel fault injection;
+* project module version, ABI, stage and upstream commit are recorded by
+  `modinfo` and the artifact manifest.
+
+The inherited transfer implementation remains unreachable while pull-up is
+gated. ISO endpoint advertisement and ISO transfer support are still absent.
+
+## Updating the baseline
+
+An upstream refresh is a review task, not an automated text replacement:
+
+1. verify the new stable tag signature and record its peeled commit;
+2. hash the exact `dummy_hcd.c` file and compile it against every supported
+   target to compare `srcversion` where an in-tree module is available;
+3. review the upstream diff first, especially locking, callback and teardown
+   changes;
+4. reapply only the maintained differences above and update this file;
+5. run reproducible builds, every initialization failpoint, repeated
+   registration/unregistration and the current stage's exact-kernel tests.
+
+Never refresh this file from a moving branch or silently retain an old source
+hash after resolving a conflict.
