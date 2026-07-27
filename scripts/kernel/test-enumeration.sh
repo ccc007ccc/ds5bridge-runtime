@@ -20,6 +20,7 @@ udc_name=ds5bridge-vhci-udc.0
 udc_class="/sys/class/udc/$udc_name"
 hcd_device=/sys/bus/platform/devices/ds5bridge-vhci-hcd.0
 udc_device=/sys/bus/platform/devices/ds5bridge-vhci-udc.0
+connect_ready="$udc_device/connect_ready"
 hcd_driver=/sys/bus/platform/drivers/ds5bridge-vhci-hcd
 udc_driver=/sys/bus/platform/drivers/ds5bridge-vhci-udc
 protected_probe="$gadget_root/ds5bridge_probe"
@@ -264,10 +265,11 @@ module="$output_root/$target_id/ds5bridge_vhci.ko"
     printf 'enumeration test requires module ABI 1\n' >&2
     exit 1
 }
-[[ $(modinfo -F ds5bridge_stage "$module") == 2 ]] || {
-    printf 'enumeration test requires implementation Stage 2\n' >&2
+module_stage=$(modinfo -F ds5bridge_stage "$module")
+if [[ ! $module_stage =~ ^[0-9]+$ ]] || ((module_stage < 2)); then
+    printf 'enumeration test requires implementation Stage 2 or later\n' >&2
     exit 1
-}
+fi
 
 if [[ -z $trace_output ]]; then
     trace_output=$(mktemp -p "${TMPDIR:-/tmp}" ds5bridge-stage2-usbmon.XXXXXX)
@@ -319,6 +321,7 @@ module_loaded=true
     exit 1
 }
 wait_for 'unbound project UDC' udc_is_detached
+assert_attr "$connect_ready" 0 'initial connection gate'
 
 shopt -s nullglob
 usb_roots=("$hcd_device"/usb*)
@@ -446,6 +449,13 @@ verify_enumerated_device() {
 
 bind_fixture() {
     write_attr "$gadget/UDC" "$udc_name"
+    assert_attr "$connect_ready" 0 'gated connection'
+    [[ ! -e $usb_device && ! -L $usb_device ]] || {
+        printf 'host USB device appeared before the connection gate opened\n' >&2
+        return 1
+    }
+    write_attr "$connect_ready" 1
+    assert_attr "$connect_ready" 1 'open connection gate'
     wait_for 'host USB device' path_exists "$usb_device"
     wait_for 'configured project UDC' udc_is_configured
     udevadm settle --timeout=5
@@ -454,6 +464,7 @@ bind_fixture() {
 
 unbind_fixture() {
     write_attr "$gadget/UDC" ''
+    assert_attr "$connect_ready" 0 'reset connection gate'
     wait_for 'host USB device removal' path_absent "$usb_device"
     wait_for 'detached project UDC' udc_is_detached
     udevadm settle --timeout=5

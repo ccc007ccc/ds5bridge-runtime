@@ -5,6 +5,7 @@
 The SteamOS host needs only:
 
 * Podman;
+* the `dev` distrobox for Rust userspace helper builds;
 * `jq`, `git`, `modinfo`, `sha256sum` and `zstd`;
 * enough storage for the target builder image;
 * root access only for an explicit load test.
@@ -100,8 +101,8 @@ this system. Unloading does not clear those taint bits; a reboot does. This is
 expected during development and is another reason qualification logs must
 record whether a failure happened before or after a test module was loaded.
 
-The Stage 2 module accepts gadget pull-up, but `test-load.sh` never binds a
-gadget and still verifies the disconnected lifecycle. Development artifacts
+`test-load.sh` never binds a gadget. It verifies both the disconnected
+lifecycle and the default-closed `connect_ready` gate. Development artifacts
 must not be configured in `modules-load.d`, initramfs or a system service.
 
 ## Testing Stage 2 enumeration
@@ -130,9 +131,46 @@ It refuses a pre-existing fixture rather than assuming ownership. Other
 gadgets, including `ds5bridge_probe`, are not bound, edited or removed.
 
 The fixture's `1d6b:0104` identity is intentional. Do not substitute
-`054c:0ce6`: Stage 2 does not yet satisfy `hid-playstation` or the DualSense
-feature-report contract. UAC1 is also excluded because this stage has no
-isochronous transport.
+`054c:0ce6`: this test does not supply valid per-controller DualSense feature
+data. UAC1 is also excluded because the current module has no isochronous
+transport.
+
+## Testing Stage 3 HID
+
+Build the userspace HID helper inside the development distrobox, not on the
+SteamOS host:
+
+```sh
+distrobox enter dev -- bash -lc \
+  'cd /home/deck/Code/Steam/ds5bridge && \
+   cargo build -p ds5-gadget-hid --bin stage3-hid-test'
+```
+
+Then run a short exact-kernel smoke test:
+
+```sh
+./scripts/kernel/test-hid.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --reports 128 \
+  --cycles 3
+```
+
+The acceptance run uses at least 512 reports in both directions and 100
+connection cycles:
+
+```sh
+./scripts/kernel/test-hid.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --reports 512 \
+  --cycles 100
+```
+
+The script writes the gadget's `UDC` first so `usb_f_hid` creates
+`/dev/hidgN`, verifies that the host is still detached, preloads feature report
+`0x09`, and only then writes `connect_ready=1`. Every unbind must reset the gate
+to zero and remove the host USB, HID, hidraw and gadget HID nodes. The fixture
+uses `1d6b:0105`; passing it proves generic HID transport, not native Sony
+identity.
 
 ## Staged development loop
 

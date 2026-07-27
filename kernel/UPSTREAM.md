@@ -39,24 +39,30 @@ the external build still uses Valve's exact headers and compiler.
 
 ## Maintained differences
 
-The maintained Stage 2 delta is deliberately bounded:
+The maintained Stage 3 delta is deliberately bounded:
 
 * all `dummy`/`DUMMY` identifiers are namespaced as `ds5bridge`/`DS5BRIDGE`;
 * platform driver, platform device, UDC and host-controller names are unique,
   so the signed in-tree `dummy_hcd` can remain loaded;
 * module entry, exit and metadata live in `src/main.c`;
 * topology is fixed to one USB 2.0 high-speed controller;
-* 13 one-shot initialization failpoints cover each owned allocation and
+* 14 one-shot initialization failpoints cover each owned allocation and
   registration boundary so rollback is testable without kernel fault injection;
 * project module version, ABI, stage and upstream commit are recorded by
   `modinfo` and the artifact manifest;
-* Stage 2 removes the temporary pull-up rejection and otherwise retains the
-  upstream root-hub, EP0 and non-isochronous transfer behavior;
+* Stage 2 removes the temporary pull-up rejection and verifies the inherited
+  root-hub and EP0 behavior;
+* Stage 3 schedules interrupt endpoints on absolute `CLOCK_MONOTONIC`
+  microframe deadlines while preserving each endpoint and direction's phase;
+* a default-closed `connect_ready` gate lets a composite function bind and
+  create `/dev/hidgN` before the virtual root-hub connection becomes visible;
 * disconnect explicitly returns the UDC state to `not attached`, correcting
-  the inherited stale `configured` sysfs state after gadget unbind.
+  the inherited stale `configured` sysfs state after gadget unbind, and resets
+  the connection gate for the next bind.
 
-Only the fixed non-Sony Stage 2 fixture is permitted during current tests.
-Isochronous endpoint advertisement and transfer support are still absent.
+Only the fixed non-Sony Stage 2 and Stage 3 fixtures are permitted during
+current tests. Native Sony identity and isochronous endpoint advertisement and
+transfer support are still absent.
 
 ## Updating the baseline
 

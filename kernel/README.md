@@ -10,14 +10,16 @@ virtual USB host/device controller and will eventually add high-speed
 isochronous support. The Bluetooth protocol, Opus codec and DualSense policy
 remain in userspace.
 
-The current source is Stage 2. It registers one high-speed HCD and UDC under
-project-specific names and permits a bound gadget driver to connect, so the
-root hub and EP0 can be tested end to end. Stage 2 deliberately enumerates only
-the fixed non-Sony HID fixture documented in
-`docs/kernel/STAGE2_ENUMERATION.md`; it does not claim native HID or audio
-compatibility. The controller derives from the exact Linux v6.16.12
-`dummy_hcd` source recorded in `UPSTREAM.md`. Every transport feature is added
-only after the preceding lifecycle and race tests pass.
+The current source is Stage 3. It registers one high-speed HCD and UDC under
+project-specific names, carries EP0 plus scheduled interrupt IN/OUT traffic,
+and exposes a connection-readiness gate so userspace can prime synchronous HID
+feature reports before host enumeration. The fixed non-Sony contracts are
+documented in `docs/kernel/STAGE2_ENUMERATION.md` and
+`docs/kernel/STAGE3_HID.md`. Stage 3 proves generic HID transport; it does not
+yet claim native Sony identity or USB audio compatibility. The controller
+derives from the exact Linux v6.16.12 `dummy_hcd` source recorded in
+`UPSTREAM.md`. Every transport feature is added only after the preceding
+lifecycle and race tests pass.
 
 ## Build entry points
 
@@ -46,5 +48,7 @@ the integration gates described in `docs/kernel/MODULE_ARCHITECTURE.md`.
   the safety rules for loading a module on SteamOS.
 * `docs/kernel/STAGE2_ENUMERATION.md` fixes the minimal gadget identity,
   descriptor hashes, EP0 trace and cleanup acceptance contract.
+* `docs/kernel/STAGE3_HID.md` fixes interrupt scheduling, feature-report,
+  full-duplex HID and cancellation acceptance contracts.
 * `kernel/UPSTREAM.md` fixes the inherited Linux source identity, licensing,
   SteamOS cross-check and maintained project delta.

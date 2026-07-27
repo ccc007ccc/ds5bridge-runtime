@@ -48,20 +48,24 @@ or patching the immutable kernel would make updates and recovery worse.
 The implementation therefore derives a renamed, GPL-compatible external driver
 from the exact stable `dummy_hcd` baseline, retains attribution and records its
 commit and file hash in `kernel/UPSTREAM.md`. Initial changes are limited to
-names, fixed topology and testable initialization. Stage 1 used a temporary
-connection gate; Stage 2 removes it so the inherited root-hub and EP0 behavior
-can be verified. ISO support is then added behind isolated transfer and
-scheduler functions. This makes upstream security fixes reviewable as a diff
-instead of producing a new USB lifecycle from memory.
+names, fixed topology and testable initialization. Stage 1 rejected every
+connection; Stage 2 enables connection so the inherited root-hub and EP0
+behavior can be verified. Stage 3 adds an explicit readiness gate because
+`usb_f_hid` creates `/dev/hidgN` only after composite bind, while synchronous
+feature reports must be cached before host enumeration. ISO support is then
+added behind isolated transfer and scheduler functions. This makes upstream
+security fixes reviewable as a diff instead of producing a new USB lifecycle
+from memory.
 
-Stage 2 is implemented: the renamed HCD and UDC retain the Stage 1 lifecycle
-and failure injection, while a bound gadget may connect and enumerate. Its
-acceptance fixture and exact descriptor/EP0 contract are fixed in
-`docs/kernel/STAGE2_ENUMERATION.md`.
+Stage 3 is implemented. The renamed HCD and UDC retain the lifecycle and
+failure injection contracts, while an absolute monotonic scheduler carries
+interrupt IN and OUT at the endpoint's requested interval. The Stage 2
+descriptor/EP0 contract and Stage 3 HID contract are fixed in
+`docs/kernel/STAGE2_ENUMERATION.md` and `docs/kernel/STAGE3_HID.md`.
 
 ## Target host-visible topology
 
-The following is the final topology, not the Stage 2 fixture. Sony identity and
+The following is the final topology, not the Stage 3 fixture. Sony identity and
 the UAC1 interfaces remain gated behind later HID and isochronous stages.
 
 ```text
@@ -171,8 +175,11 @@ The gadget side implements:
 * endpoint autoconfiguration capabilities for HID and UAC1.
 
 An ISO endpoint cannot halt. Disabling an endpoint completes all its queued
-requests before returning. Pullup controls the virtual root-hub connection
-change and is the only way a composed gadget becomes visible to the host.
+requests before returning. A gadget pullup request records that composite bind
+is complete but does not connect the virtual root hub until userspace writes
+`1` to the UDC platform device's `connect_ready` attribute. Writing `0`, or
+clearing the ConfigFS gadget's `UDC`, disconnects the host side; clearing `UDC`
+also resets readiness so every later bind requires a fresh confirmation.
 
 ## EP0
 
@@ -182,9 +189,9 @@ the virtual controller; other requests are delivered to the bound gadget
 driver. A new SETUP cancels stale queued EP0 data before invoking the gadget
 callback.
 
-Stage 2 records every native enumeration request and compares virtual behavior.
-Feature-report control requests must reach `f_hid` and userspace without being
-special-cased in the HCD.
+Stage 2 records every fixture enumeration request and compares virtual
+behavior. Stage 3 proves feature-report control requests reach `f_hid` and its
+persistent userspace-populated cache without being special-cased in the HCD.
 
 ## Non-periodic transfers
 
@@ -271,9 +278,10 @@ the current acceptance tests pass.
 | 8 | ds5bridge integration | native identity diff, ALSA/UCM, Proton and game compatibility matrix |
 | 9 | updater and stable release | signed exact-target install, quarantine, fallback and simulated bad-update recovery |
 
-Stage 2 is the latest implemented module stage. It enables connection only to
-exercise root-hub and EP0 behavior with the fixed test identity. Native Sony
-identity, feature reports and endpoint data remain gated by later stages.
+Stage 3 is the latest implemented module stage. It proves generic HID feature,
+interrupt IN/OUT and disconnect behavior with a fixed non-Sony identity. Native
+Sony identity with real per-controller feature data, USB audio and
+isochronous transfer remain gated by later stages.
 
 ## Test environments
 

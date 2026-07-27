@@ -1,0 +1,246 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use ds5_gadget_hid::{Error as GadgetError, FeatureMode, GadgetHid, MAX_REPORT_LENGTH};
+use ds5_hidraw::HidRaw;
+
+const INPUT_ID: u8 = 0x01;
+const OUTPUT_ID: u8 = 0x02;
+const FEATURE_ID: u8 = 0x09;
+const FEATURE_LENGTH: usize = 20;
+
+fn usage() {
+    eprintln!(
+        "usage:\n  \
+stage3-hid-test preload --gadget PATH\n  \
+stage3-hid-test exercise --gadget PATH --host PATH [--reports N]\n  \
+stage3-hid-test wait-disconnect --gadget PATH [--timeout-seconds N]"
+    );
+}
+
+fn value_after(args: &[String], name: &str) -> Result<String> {
+    let position = args
+        .iter()
+        .position(|arg| arg == name)
+        .with_context(|| format!("missing {name}"))?;
+    args.get(position + 1)
+        .cloned()
+        .with_context(|| format!("missing value after {name}"))
+}
+
+fn optional_usize(args: &[String], name: &str, default: usize) -> Result<usize> {
+    let Some(position) = args.iter().position(|arg| arg == name) else {
+        return Ok(default);
+    };
+    let value = args
+        .get(position + 1)
+        .with_context(|| format!("missing value after {name}"))?;
+    let value = value
+        .parse::<usize>()
+        .with_context(|| format!("invalid {name}: {value}"))?;
+    if value == 0 {
+        bail!("{name} must be positive");
+    }
+    Ok(value)
+}
+
+fn report(id: u8, sequence: u64) -> [u8; MAX_REPORT_LENGTH] {
+    let mut report = [0u8; MAX_REPORT_LENGTH];
+    report[0] = id;
+    report[1..9].copy_from_slice(&sequence.to_le_bytes());
+    for (offset, byte) in report[9..].iter_mut().enumerate() {
+        *byte = (sequence as u8).wrapping_mul(17).wrapping_add(offset as u8);
+    }
+    report
+}
+
+fn validate_report(bytes: &[u8], id: u8, sequence: u64) -> Result<()> {
+    let expected = report(id, sequence);
+    if bytes != expected {
+        bail!(
+            "report mismatch for id 0x{id:02x}, sequence {sequence}: got {} bytes",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+fn feature_report() -> [u8; FEATURE_LENGTH] {
+    let mut feature = [0u8; FEATURE_LENGTH];
+    feature[0] = FEATURE_ID;
+    for (offset, byte) in feature[1..].iter_mut().enumerate() {
+        *byte = 0xa0u8.wrapping_add(offset as u8);
+    }
+    feature
+}
+
+fn preload(gadget_path: &Path) -> Result<()> {
+    let gadget = GadgetHid::open(gadget_path)?;
+    gadget.write_feature(FEATURE_ID, &feature_report(), FeatureMode::Persistent)?;
+    println!("feature 0x09 preloaded");
+    Ok(())
+}
+
+fn join<T>(handle: thread::JoinHandle<Result<T>>, name: &str) -> Result<T> {
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("{name} thread panicked"))?
+        .with_context(|| format!("{name} thread failed"))
+}
+
+fn exercise(gadget_path: &Path, host_path: &Path, reports: usize) -> Result<()> {
+    if reports < 64 {
+        bail!("--reports must be at least 64 so interval timing is meaningful");
+    }
+
+    let gadget = GadgetHid::open(gadget_path)?;
+    let mut host = HidRaw::open(host_path)?;
+
+    let feature = feature_report();
+    let returned = host.feature_report(FEATURE_ID, FEATURE_LENGTH)?;
+    if returned != feature {
+        bail!("feature report 0x{FEATURE_ID:02x} did not round-trip");
+    }
+
+    let mut gadget_in = gadget.try_clone()?;
+    let mut gadget_out = gadget;
+    let mut host_in = host.try_clone()?;
+    let mut host_out = host;
+    let barrier = Arc::new(Barrier::new(4));
+
+    let in_writer_barrier = barrier.clone();
+    let input_writer = thread::spawn(move || -> Result<()> {
+        in_writer_barrier.wait();
+        for sequence in 0..reports as u64 {
+            gadget_in.write_input(&report(INPUT_ID, sequence))?;
+        }
+        Ok(())
+    });
+
+    let in_reader_barrier = barrier.clone();
+    let input_reader = thread::spawn(move || -> Result<Duration> {
+        let mut buffer = [0u8; MAX_REPORT_LENGTH];
+        in_reader_barrier.wait();
+        let started = Instant::now();
+        for sequence in 0..reports as u64 {
+            loop {
+                if let Some(length) =
+                    host_in.read_report_within(&mut buffer, Duration::from_secs(2))?
+                {
+                    if length != MAX_REPORT_LENGTH {
+                        bail!("input report was {length} bytes, expected {MAX_REPORT_LENGTH}");
+                    }
+                    validate_report(&buffer[..length], INPUT_ID, sequence)?;
+                    break;
+                }
+            }
+        }
+        Ok(started.elapsed())
+    });
+
+    let out_writer_barrier = barrier.clone();
+    let output_writer = thread::spawn(move || -> Result<()> {
+        out_writer_barrier.wait();
+        for sequence in 0..reports as u64 {
+            host_out.write_report(&report(OUTPUT_ID, sequence))?;
+        }
+        Ok(())
+    });
+
+    let output_reader = thread::spawn(move || -> Result<Duration> {
+        let mut buffer = [0u8; MAX_REPORT_LENGTH];
+        barrier.wait();
+        let started = Instant::now();
+        for sequence in 0..reports as u64 {
+            loop {
+                if let Some(length) =
+                    gadget_out.read_output_within(&mut buffer, Duration::from_secs(2))?
+                {
+                    if length != MAX_REPORT_LENGTH {
+                        bail!("output report was {length} bytes, expected {MAX_REPORT_LENGTH}");
+                    }
+                    validate_report(&buffer[..length], OUTPUT_ID, sequence)?;
+                    break;
+                }
+            }
+        }
+        Ok(started.elapsed())
+    });
+
+    join(input_writer, "interrupt IN writer")?;
+    join(output_writer, "interrupt OUT writer")?;
+    let input_elapsed = join(input_reader, "interrupt IN reader")?;
+    let output_elapsed = join(output_reader, "interrupt OUT reader")?;
+
+    let minimum = Duration::from_micros((reports as u64 - 1) * 600);
+    let maximum = Duration::from_secs(2) + Duration::from_millis(reports as u64 * 5);
+    for (direction, elapsed) in [("IN", input_elapsed), ("OUT", output_elapsed)] {
+        if elapsed < minimum {
+            bail!(
+                "interrupt {direction} completed {reports} reports in {elapsed:?}; \
+                 bInterval=4 must not run like a 125 us polling loop"
+            );
+        }
+        if elapsed > maximum {
+            bail!("interrupt {direction} took {elapsed:?}, above {maximum:?}");
+        }
+    }
+
+    println!(
+        "feature 0x09 and {reports} full-duplex 64-byte reports passed; \
+         IN={input_elapsed:?}, OUT={output_elapsed:?}"
+    );
+    Ok(())
+}
+
+fn wait_disconnect(gadget_path: &Path, timeout: Duration) -> Result<()> {
+    let mut gadget = GadgetHid::open(gadget_path)?;
+    println!("ready");
+    let started = Instant::now();
+    let mut buffer = [0u8; MAX_REPORT_LENGTH];
+
+    while started.elapsed() < timeout {
+        match gadget.read_output_within(&mut buffer, Duration::from_secs(1)) {
+            Err(GadgetError::Disconnected) => {
+                println!("disconnected");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    bail!("gadget read did not exit within {timeout:?}");
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first().map(String::as_str) else {
+        usage();
+        bail!("missing command");
+    };
+
+    match command {
+        "preload" => {
+            let gadget = PathBuf::from(value_after(&args, "--gadget")?);
+            preload(&gadget)
+        }
+        "exercise" => {
+            let gadget = PathBuf::from(value_after(&args, "--gadget")?);
+            let host = PathBuf::from(value_after(&args, "--host")?);
+            let reports = optional_usize(&args, "--reports", 512)?;
+            exercise(&gadget, &host, reports)
+        }
+        "wait-disconnect" => {
+            let gadget = PathBuf::from(value_after(&args, "--gadget")?);
+            let seconds = optional_usize(&args, "--timeout-seconds", 10)?;
+            wait_disconnect(&gadget, Duration::from_secs(seconds as u64))
+        }
+        _ => {
+            usage();
+            bail!("unknown command: {command}")
+        }
+    }
+}

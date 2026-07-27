@@ -37,6 +37,7 @@
 #include <linux/init.h>
 #include <linux/hrtimer.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/usb.h>
@@ -58,7 +59,8 @@
 #define POWER_BUDGET	500	/* in mA; use 8 for low-power port testing */
 #define POWER_BUDGET_3	900	/* in mA */
 
-#define DS5BRIDGE_TIMER_INT_NSECS	125000 /* 1 microframe */
+#define DS5BRIDGE_UFRAME_NSECS		125000
+#define DS5BRIDGE_PERIODIC_EP_COUNT	32
 
 static const char	driver_name[] = "ds5bridge-vhci-hcd";
 static const char	driver_desc[] = DRIVER_DESC;
@@ -108,6 +110,8 @@ static const char *ds5bridge_failpoint_name(enum ds5bridge_init_failpoint step)
 		return "udc-add";
 	case DS5BRIDGE_FAIL_UDC_SYSFS_ADD:
 		return "udc-sysfs-add";
+	case DS5BRIDGE_FAIL_UDC_CONNECT_READY_SYSFS_ADD:
+		return "udc-connect-ready-sysfs-add";
 	case DS5BRIDGE_FAIL_NONE:
 	default:
 		break;
@@ -277,7 +281,13 @@ struct urbp {
 	struct urb		*urb;
 	struct list_head	urbp_list;
 	struct sg_mapping_iter	miter;
+	u64			next_uframe;
 	u32			miter_started;
+};
+
+struct ds5bridge_periodic_ep {
+	u64			next_uframe;
+	u32			interval_uframes;
 };
 
 
@@ -298,6 +308,8 @@ struct ds5bridge_hcd {
 	struct usb_device		*udev;
 	struct list_head		urbp_list;
 	struct urbp			*next_frame_urbp;
+	struct ds5bridge_periodic_ep periodic_ep[DS5BRIDGE_PERIODIC_EP_COUNT];
+	u64				timer_deadline_ns;
 
 	u32				stream_en_ep;
 	u8				num_stream[30 / 2];
@@ -324,6 +336,8 @@ struct ds5bridge {
 	u16				devstatus;
 	unsigned			ints_enabled:1;
 	unsigned			udc_suspended:1;
+	unsigned			pullup_requested:1;
+	unsigned			connect_ready:1;
 	unsigned			pullup:1;
 
 	/*
@@ -351,6 +365,38 @@ static inline struct device *ds5bridge_dev(struct ds5bridge_hcd *dum)
 static inline struct device *udc_dev(struct ds5bridge *dum)
 {
 	return dum->gadget.dev.parent;
+}
+
+static u64 ds5bridge_now_uframe(void)
+{
+	return div_u64(ktime_get_ns(), DS5BRIDGE_UFRAME_NSECS);
+}
+
+static u64 ds5bridge_uframe_deadline_ns(u64 uframe)
+{
+	return uframe * DS5BRIDGE_UFRAME_NSECS;
+}
+
+static u64 ds5bridge_next_periodic_uframe(u64 next, u32 interval, u64 now)
+{
+	if (next > now)
+		return next;
+
+	return next + (div64_u64(now - next, interval) + 1) * interval;
+}
+
+/* Caller holds dum->lock. A newly earlier deadline may replace an active one. */
+static void ds5bridge_schedule_timer(struct ds5bridge_hcd *dum_hcd,
+		u64 deadline_ns)
+{
+	if (dum_hcd->timer_pending &&
+	    dum_hcd->timer_deadline_ns <= deadline_ns)
+		return;
+
+	dum_hcd->timer_pending = 1;
+	dum_hcd->timer_deadline_ns = deadline_ns;
+	hrtimer_start(&dum_hcd->timer, ns_to_ktime(deadline_ns),
+			HRTIMER_MODE_ABS_SOFT);
 }
 
 static inline struct ds5bridge *ep_to_ds5bridge(struct ds5bridge_ep *ep)
@@ -893,10 +939,7 @@ static const struct usb_ep_ops ds5bridge_ep_ops = {
 /* there are both host and device side versions of this call ... */
 static int ds5bridge_g_get_frame(struct usb_gadget *_gadget)
 {
-	struct timespec64 ts64;
-
-	ktime_get_ts64(&ts64);
-	return ts64.tv_nsec / NSEC_PER_MSEC;
+	return div_u64(ktime_get_ns(), NSEC_PER_MSEC) & 0x7ff;
 }
 
 static int ds5bridge_wakeup(struct usb_gadget *_gadget)
@@ -953,7 +996,10 @@ static int ds5bridge_pullup(struct usb_gadget *_gadget, int value)
 	dum_hcd = gadget_to_ds5bridge_hcd(_gadget);
 
 	spin_lock_irqsave(&dum->lock, flags);
-	dum->pullup = (value != 0);
+	dum->pullup_requested = (value != 0);
+	if (!value)
+		dum->connect_ready = 0;
+	dum->pullup = dum->pullup_requested && dum->connect_ready;
 	set_link_state(dum_hcd);
 	if (value == 0) {
 		/*
@@ -1026,6 +1072,53 @@ static ssize_t function_show(struct device *dev, struct device_attribute *attr,
 	return scnprintf(buf, PAGE_SIZE, "%s\n", dum->driver->function);
 }
 static DEVICE_ATTR_RO(function);
+
+/* Hold host enumeration until userspace has primed synchronous HID reports. */
+static ssize_t connect_ready_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ds5bridge *dum = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool ready;
+
+	spin_lock_irqsave(&dum->lock, flags);
+	ready = dum->connect_ready;
+	spin_unlock_irqrestore(&dum->lock, flags);
+
+	return sysfs_emit(buf, "%u\n", ready);
+}
+
+static ssize_t connect_ready_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ds5bridge *dum = dev_get_drvdata(dev);
+	struct ds5bridge_hcd *dum_hcd;
+	unsigned long flags;
+	bool ready;
+	int rc;
+
+	rc = kstrtobool(buf, &ready);
+	if (rc)
+		return rc;
+
+	dum_hcd = gadget_to_ds5bridge_hcd(&dum->gadget);
+	spin_lock_irqsave(&dum->lock, flags);
+	if (ready && !dum->pullup_requested) {
+		spin_unlock_irqrestore(&dum->lock, flags);
+		return -ENODEV;
+	}
+	dum->connect_ready = ready;
+	dum->pullup = dum->pullup_requested && dum->connect_ready;
+	set_link_state(dum_hcd);
+	spin_unlock_irqrestore(&dum->lock, flags);
+
+	if (!ready)
+		usb_gadget_set_state(&dum->gadget, USB_STATE_NOTATTACHED);
+	usb_hcd_poll_rh_status(ds5bridge_hcd_to_hcd(dum_hcd));
+
+	return count;
+}
+static DEVICE_ATTR_RW(connect_ready);
 
 /*-------------------------------------------------------------------------*/
 
@@ -1129,6 +1222,7 @@ static void init_ds5bridge_udc_hw(struct ds5bridge *dum)
 static int ds5bridge_udc_probe(struct platform_device *pdev)
 {
 	struct ds5bridge	*dum;
+	unsigned long	flags;
 	int		rc;
 
 	dum = *((void **)dev_get_platdata(&pdev->dev));
@@ -1145,6 +1239,11 @@ static int ds5bridge_udc_probe(struct platform_device *pdev)
 
 	dum->gadget.dev.parent = &pdev->dev;
 	init_ds5bridge_udc_hw(dum);
+	spin_lock_irqsave(&dum->lock, flags);
+	dum->pullup_requested = 0;
+	dum->connect_ready = 0;
+	dum->pullup = 0;
+	spin_unlock_irqrestore(&dum->lock, flags);
 
 	if (ds5bridge_should_fail(DS5BRIDGE_FAIL_UDC_ADD))
 		rc = -ENOMEM;
@@ -1160,7 +1259,18 @@ static int ds5bridge_udc_probe(struct platform_device *pdev)
 	if (rc < 0)
 		goto err_dev;
 	platform_set_drvdata(pdev, dum);
-	return rc;
+	if (ds5bridge_should_fail(
+			DS5BRIDGE_FAIL_UDC_CONNECT_READY_SYSFS_ADD))
+		rc = -ENOMEM;
+	else
+		rc = device_create_file(&pdev->dev, &dev_attr_connect_ready);
+	if (rc < 0)
+		goto err_connect_ready;
+	return 0;
+
+err_connect_ready:
+	platform_set_drvdata(pdev, NULL);
+	device_remove_file(&dum->gadget.dev, &dev_attr_function);
 
 err_dev:
 	usb_del_gadget_udc(&dum->gadget);
@@ -1172,6 +1282,7 @@ static void ds5bridge_udc_remove(struct platform_device *pdev)
 {
 	struct ds5bridge	*dum = platform_get_drvdata(pdev);
 
+	device_remove_file(&pdev->dev, &dev_attr_connect_ready);
 	device_remove_file(&dum->gadget.dev, &dev_attr_function);
 	usb_del_gadget_udc(&dum->gadget);
 }
@@ -1316,6 +1427,93 @@ static int ds5bridge_validate_stream(struct ds5bridge_hcd *dum_hcd, struct urb *
 	return 0;
 }
 
+static u32 ds5bridge_interrupt_interval_uframes(const struct urb *urb)
+{
+	switch (urb->dev->speed) {
+	case USB_SPEED_SUPER_PLUS:
+	case USB_SPEED_SUPER:
+	case USB_SPEED_HIGH:
+		return urb->interval;
+	case USB_SPEED_FULL:
+	case USB_SPEED_LOW:
+		return urb->interval * 8;
+	default:
+		return 0;
+	}
+}
+
+/* Caller holds dum->lock. */
+static int ds5bridge_prepare_interrupt_urb(struct ds5bridge_hcd *dum_hcd,
+		struct urbp *urbp)
+{
+	struct urb *urb = urbp->urb;
+	struct ds5bridge_periodic_ep *periodic_ep;
+	u32 index, interval;
+	u64 now;
+
+	if (usb_pipetype(urb->pipe) != PIPE_INTERRUPT)
+		return 0;
+
+	interval = ds5bridge_interrupt_interval_uframes(urb);
+	if (!interval)
+		return -EINVAL;
+
+	index = usb_pipeendpoint(urb->pipe) << 1;
+	if (usb_urb_dir_in(urb))
+		index |= 1;
+	if (WARN_ON_ONCE(index >= DS5BRIDGE_PERIODIC_EP_COUNT))
+		return -EINVAL;
+
+	now = ds5bridge_now_uframe();
+	periodic_ep = &dum_hcd->periodic_ep[index];
+	if (periodic_ep->interval_uframes != interval) {
+		periodic_ep->interval_uframes = interval;
+		periodic_ep->next_uframe = now + interval;
+	} else {
+		periodic_ep->next_uframe = ds5bridge_next_periodic_uframe(
+				periodic_ep->next_uframe, interval, now);
+	}
+
+	urbp->next_uframe = periodic_ep->next_uframe;
+	return 0;
+}
+
+/* Caller holds dum->lock. */
+static u64 ds5bridge_interrupt_deadline(struct ds5bridge_hcd *dum_hcd,
+		struct urbp *urbp)
+{
+	struct urb *urb = urbp->urb;
+	struct ds5bridge_periodic_ep *periodic_ep;
+	u32 index = usb_pipeendpoint(urb->pipe) << 1;
+
+	if (usb_urb_dir_in(urb))
+		index |= 1;
+	periodic_ep = &dum_hcd->periodic_ep[index];
+	urbp->next_uframe = max(urbp->next_uframe,
+				  periodic_ep->next_uframe);
+	return urbp->next_uframe;
+}
+
+/* Caller holds dum->lock. One poll opportunity was consumed, even on NAK. */
+static void ds5bridge_advance_interrupt(struct ds5bridge_hcd *dum_hcd,
+		struct urbp *urbp, u64 now_uframe)
+{
+	struct urb *urb = urbp->urb;
+	struct ds5bridge_periodic_ep *periodic_ep;
+	u32 index = usb_pipeendpoint(urb->pipe) << 1;
+	u32 interval;
+	u64 next;
+
+	if (usb_urb_dir_in(urb))
+		index |= 1;
+	periodic_ep = &dum_hcd->periodic_ep[index];
+	interval = periodic_ep->interval_uframes;
+	next = max(urbp->next_uframe, periodic_ep->next_uframe) + interval;
+	next = ds5bridge_next_periodic_uframe(next, interval, now_uframe);
+	periodic_ep->next_uframe = next;
+	urbp->next_uframe = next;
+}
+
 static int ds5bridge_urb_enqueue(
 	struct usb_hcd			*hcd,
 	struct urb			*urb,
@@ -1331,11 +1529,17 @@ static int ds5bridge_urb_enqueue(
 		return -ENOMEM;
 	urbp->urb = urb;
 	urbp->miter_started = 0;
+	urbp->next_uframe = 0;
 
 	dum_hcd = hcd_to_ds5bridge_hcd(hcd);
 	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
 
 	rc = ds5bridge_validate_stream(dum_hcd, urb);
+	if (rc) {
+		kfree(urbp);
+		goto done;
+	}
+	rc = ds5bridge_prepare_interrupt_urb(dum_hcd, urbp);
 	if (rc) {
 		kfree(urbp);
 		goto done;
@@ -1360,12 +1564,13 @@ static int ds5bridge_urb_enqueue(
 	if (usb_pipetype(urb->pipe) == PIPE_CONTROL)
 		urb->error_count = 1;		/* mark as a new urb */
 
-	/* kick the scheduler, it'll do the rest */
-	if (!dum_hcd->timer_pending) {
-		dum_hcd->timer_pending = 1;
-		hrtimer_start(&dum_hcd->timer, ns_to_ktime(DS5BRIDGE_TIMER_INT_NSECS),
-				HRTIMER_MODE_REL_SOFT);
-	}
+	/* Kick the scheduler; interrupt URBs wait for their reserved poll slot. */
+	if (usb_pipetype(urb->pipe) == PIPE_INTERRUPT)
+		ds5bridge_schedule_timer(dum_hcd,
+			ds5bridge_uframe_deadline_ns(urbp->next_uframe));
+	else
+		ds5bridge_schedule_timer(dum_hcd,
+			ktime_get_ns() + DS5BRIDGE_UFRAME_NSECS);
 
  done:
 	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
@@ -1384,10 +1589,8 @@ static int ds5bridge_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int statu
 	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
 
 	rc = usb_hcd_check_unlink_urb(hcd, urb, status);
-	if (rc == 0 && !dum_hcd->timer_pending) {
-		dum_hcd->timer_pending = 1;
-		hrtimer_start(&dum_hcd->timer, ns_to_ktime(0), HRTIMER_MODE_REL_SOFT);
-	}
+	if (rc == 0)
+		ds5bridge_schedule_timer(dum_hcd, ktime_get_ns());
 
 	spin_unlock_irqrestore(&dum_hcd->dum->lock, flags);
 	return rc;
@@ -1850,6 +2053,7 @@ static enum hrtimer_restart ds5bridge_timer(struct hrtimer *t)
 	unsigned long		flags;
 	int			limit, total;
 	int			i;
+	u64			next_deadline_ns = U64_MAX;
 
 	/* simplistic model for one frame's bandwidth */
 	/* FIXME: account for transaction and packet overhead */
@@ -1876,6 +2080,7 @@ static enum hrtimer_restart ds5bridge_timer(struct hrtimer *t)
 	/* look at each urb queued by the host side driver */
 	spin_lock_irqsave(&dum->lock, flags);
 	dum_hcd->timer_pending = 0;
+	dum_hcd->timer_deadline_ns = 0;
 
 	if (!dum_hcd->udev) {
 		dev_err(ds5bridge_dev(dum_hcd),
@@ -1898,6 +2103,9 @@ restart:
 		u8			address;
 		struct ds5bridge_ep		*ep = NULL;
 		int			status = -EINPROGRESS;
+		bool			interrupt;
+		u64			now_uframe;
+		u64			interrupt_uframe;
 
 		/* stop when we reach URBs queued after the timer interrupt */
 		if (urbp == dum_hcd->next_frame_urbp)
@@ -1910,8 +2118,11 @@ restart:
 			continue;
 
 		/* Used up this frame's bandwidth? */
-		if (total <= 0)
+		if (total <= 0) {
+			next_deadline_ns = min(next_deadline_ns,
+				ktime_get_ns() + DS5BRIDGE_UFRAME_NSECS);
 			continue;
+		}
 
 		/* find the gadget's ep for this request (if configured) */
 		address = usb_pipeendpoint (urb->pipe);
@@ -1930,6 +2141,17 @@ restart:
 		if (ep->already_seen)
 			continue;
 		ep->already_seen = 1;
+		interrupt = usb_pipetype(urb->pipe) == PIPE_INTERRUPT;
+		if (interrupt) {
+			now_uframe = ds5bridge_now_uframe();
+			interrupt_uframe = ds5bridge_interrupt_deadline(
+					dum_hcd, urbp);
+			if (now_uframe < interrupt_uframe) {
+				next_deadline_ns = min(next_deadline_ns,
+					ds5bridge_uframe_deadline_ns(interrupt_uframe));
+				continue;
+			}
+		}
 		if (ep == &dum->ep[0] && urb->error_count) {
 			ep->setup_stage = 1;	/* a new urb */
 			urb->error_count = 0;
@@ -2023,16 +2245,23 @@ restart:
 			break;
 
 		case PIPE_INTERRUPT:
-			/* FIXME is it urb->interval since the last xfer?
-			 * this almost certainly polls too fast.
-			 */
 			limit = max(limit, periodic_bytes(dum, ep));
-			fallthrough;
+			ep->last_io = jiffies;
+			total -= transfer(dum_hcd, urb, ep, limit, &status);
+			ds5bridge_advance_interrupt(dum_hcd, urbp,
+					ds5bridge_now_uframe());
+			if (status == -EINPROGRESS)
+				next_deadline_ns = min(next_deadline_ns,
+					ds5bridge_uframe_deadline_ns(urbp->next_uframe));
+			break;
 
 		default:
 treat_control_like_bulk:
 			ep->last_io = jiffies;
 			total -= transfer(dum_hcd, urb, ep, limit, &status);
+			if (status == -EINPROGRESS)
+				next_deadline_ns = min(next_deadline_ns,
+					ktime_get_ns() + DS5BRIDGE_UFRAME_NSECS);
 			break;
 		}
 
@@ -2057,12 +2286,9 @@ return_urb:
 	if (list_empty(&dum_hcd->urbp_list)) {
 		usb_put_dev(dum_hcd->udev);
 		dum_hcd->udev = NULL;
-	} else if (!dum_hcd->timer_pending &&
-			dum_hcd->rh_state == DS5BRIDGE_RH_RUNNING) {
-		/* want a 1 msec delay here */
-		dum_hcd->timer_pending = 1;
-		hrtimer_start(&dum_hcd->timer, ns_to_ktime(DS5BRIDGE_TIMER_INT_NSECS),
-				HRTIMER_MODE_REL_SOFT);
+	} else if (dum_hcd->rh_state == DS5BRIDGE_RH_RUNNING &&
+		   next_deadline_ns != U64_MAX) {
+		ds5bridge_schedule_timer(dum_hcd, next_deadline_ns);
 	}
 
 	spin_unlock_irqrestore(&dum->lock, flags);
@@ -2455,10 +2681,8 @@ static int ds5bridge_bus_resume(struct usb_hcd *hcd)
 	} else {
 		dum_hcd->rh_state = DS5BRIDGE_RH_RUNNING;
 		set_link_state(dum_hcd);
-		if (!list_empty(&dum_hcd->urbp_list)) {
-			dum_hcd->timer_pending = 1;
-			hrtimer_start(&dum_hcd->timer, ns_to_ktime(0), HRTIMER_MODE_REL_SOFT);
-		}
+		if (!list_empty(&dum_hcd->urbp_list))
+			ds5bridge_schedule_timer(dum_hcd, ktime_get_ns());
 		hcd->state = HC_STATE_RUNNING;
 	}
 	spin_unlock_irq(&dum_hcd->dum->lock);
@@ -2536,7 +2760,8 @@ static DEVICE_ATTR_RO(urbs);
 
 static int ds5bridge_start_ss(struct ds5bridge_hcd *dum_hcd)
 {
-	hrtimer_setup(&dum_hcd->timer, ds5bridge_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+	hrtimer_setup(&dum_hcd->timer, ds5bridge_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS_SOFT);
 	dum_hcd->rh_state = DS5BRIDGE_RH_RUNNING;
 	dum_hcd->stream_en_ep = 0;
 	INIT_LIST_HEAD(&dum_hcd->urbp_list);
@@ -2565,7 +2790,8 @@ static int ds5bridge_start(struct usb_hcd *hcd)
 		return ds5bridge_start_ss(dum_hcd);
 
 	spin_lock_init(&dum_hcd->dum->lock);
-	hrtimer_setup(&dum_hcd->timer, ds5bridge_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+	hrtimer_setup(&dum_hcd->timer, ds5bridge_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS_SOFT);
 	dum_hcd->rh_state = DS5BRIDGE_RH_RUNNING;
 
 	INIT_LIST_HEAD(&dum_hcd->urbp_list);
@@ -2588,6 +2814,7 @@ static void ds5bridge_stop(struct usb_hcd *hcd)
 
 	hrtimer_cancel(&dum_hcd->timer);
 	dum_hcd->timer_pending = 0;
+	dum_hcd->timer_deadline_ns = 0;
 	device_remove_file(ds5bridge_dev(dum_hcd), &dev_attr_urbs);
 	dev_info(ds5bridge_dev(dum_hcd), "stopped\n");
 }

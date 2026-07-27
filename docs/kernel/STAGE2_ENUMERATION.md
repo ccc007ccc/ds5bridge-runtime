@@ -9,8 +9,9 @@ host side, and disconnect it repeatedly without leaking either side.
 This is a controller test, not a DualSense compatibility claim. The fixture
 uses Linux Foundation's test VID/PID `1d6b:0104`, contains one vendor-defined
 HID interface, and contains no audio function. It must not use Sony's
-`054c:0ce6` identity until Stage 3 supplies the native HID feature-report
-contract. UAC1 and isochronous endpoints remain disabled until Stages 4 and 5.
+`054c:0ce6` identity until a later native-identity gate supplies valid
+per-controller feature data. UAC1 and isochronous endpoints remain disabled
+until Stages 4 and 5.
 
 ## Fixed fixture
 
@@ -89,12 +90,14 @@ ConfigFS source attributes.
 
 `scripts/kernel/test-enumeration.sh` performs this sequence:
 
-1. verify the exact-kernel artifact and Stage 2 metadata;
+1. verify the exact-kernel artifact and Stage 2-or-later metadata;
 2. refuse to run if the project module or its fixed fixture already exists;
 3. load only missing dependencies and the project module;
 4. create the fixed HID fixture and verify its source report descriptor;
 5. open usbmon for the project root bus before binding the fixture;
-6. bind, wait for configuration, verify identity and both host-side hashes;
+6. bind the gadget while the connection gate stays closed, verify that no host
+   device appeared, open the gate, then verify configuration, identity and both
+   host-side hashes;
 7. stop and validate the trace before disconnecting;
 8. unbind and rebind for the requested cycle count, checking appearance and
    disappearance every time;
@@ -116,7 +119,7 @@ test failure; forced module removal is never permitted.
 Stage 2 is accepted only when all of the following pass on the exact target
 kernel:
 
-* the Stage 1 lifecycle loop and all 13 initialization failpoints still pass;
+* the Stage 1 lifecycle loop and all 14 initialization failpoints still pass;
 * one traced enumeration satisfies the EP0 request and descriptor contracts;
 * at least 100 bind/unbind cycles each create and remove the same host device;
 * the UDC returns to `not attached` after every disconnect;

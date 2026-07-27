@@ -58,6 +58,7 @@ assert_absent() {
 assert_registered_disconnected() {
     local abi_path=/sys/module/ds5bridge_vhci/parameters/abi_version
     local fail_path=/sys/module/ds5bridge_vhci/parameters/init_fail_step
+    local connect_ready_path="$udc_device/connect_ready"
     local candidate
     local candidate_name
     local bus_number
@@ -82,6 +83,10 @@ assert_registered_disconnected() {
             return 1
         }
     done
+    [[ -r $connect_ready_path && $(< "$connect_ready_path") == 0 ]] || {
+        printf 'UDC connection gate is missing or initially open\n' >&2
+        return 1
+    }
 
     shopt -s nullglob
     for candidate in "$hcd_device"/usb*; do
@@ -180,7 +185,7 @@ target=$(jq --arg id "$target_id" -cS '.targets[] | select(.id == $id)' "$target
 
 expected_release=$(jq -r '.kernel.release' <<< "$target")
 expected_abi=1
-expected_stage=2
+minimum_stage=2
 running_release=$(uname -r)
 [[ $running_release == "$expected_release" ]] || {
     printf 'running kernel does not match artifact\nexpected: %s\nrunning:  %s\n' \
@@ -209,11 +214,11 @@ module="$output_root/$target_id/ds5bridge_vhci.ko"
 module_stage=$(modinfo -F ds5bridge_stage "$module")
 failpoint_count=$(modinfo -F ds5bridge_init_failpoints "$module")
 
-[[ $module_stage == "$expected_stage" ]] || {
-    printf 'test expects implementation stage %s, artifact is stage %s\n' \
-        "$expected_stage" "$module_stage" >&2
+if [[ ! $module_stage =~ ^[0-9]+$ ]] || ((module_stage < minimum_stage)); then
+    printf 'test requires implementation stage %s or later, artifact is stage %s\n' \
+        "$minimum_stage" "$module_stage" >&2
     exit 1
-}
+fi
 [[ $failpoint_count =~ ^[1-9][0-9]*$ ]] || {
     printf 'artifact has invalid failure point metadata: %s\n' "$failpoint_count" >&2
     exit 1
@@ -239,7 +244,7 @@ if [[ $loaded_udc_core == true ]]; then
     loaded_udc_core=false
 fi
 
-printf 'Stage 2 lifecycle passed: %d registration cycles' "$cycles"
+printf 'Stage %s lifecycle passed: %d registration cycles' "$module_stage" "$cycles"
 if [[ $test_failpoints == true ]]; then
     printf ', %d initialization failure points' "$failpoint_count"
 fi

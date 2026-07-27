@@ -270,6 +270,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds5-gadget-hid"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ds5-hidraw",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
 name = "ds5-hidraw"
 version = "0.1.0"
 dependencies = [

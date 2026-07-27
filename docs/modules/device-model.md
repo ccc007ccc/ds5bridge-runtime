@@ -92,10 +92,11 @@ baseline defines the remaining gap.
 The in-tree `dummy_hcd` and the Steam Deck's hardware cannot provide this path:
 UAC1 needs isochronous endpoints, stock `dummy_hcd` rejects them, and the Deck
 exposes no usable hardware UDC. The optional `ds5bridge_vhci` module is the
-custom isochronous-capable virtual-controller path. Stage 2 currently proves
-only software root-hub and EP0 enumeration with a non-Sony HID fixture. It does
-not yet expose a DualSense or an ALSA card; ISO OUT/IN and the composed Sony
-identity remain explicit later acceptance stages.
+planned isochronous-capable virtual-controller path. Stage 3 currently proves
+software root-hub and EP0 enumeration, synchronous feature reports, and
+scheduled bidirectional interrupt HID with a non-Sony fixture. It does not yet
+expose a DualSense or an ALSA card; ISO OUT/IN and the composed Sony identity
+remain explicit later acceptance stages.
 
 ## What the hardware layer actually is
 
