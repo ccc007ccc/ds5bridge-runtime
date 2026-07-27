@@ -68,6 +68,16 @@ HCD/UDC reprobe and suspend/resume transport recovery. Its fixed 60-second,
 bytes and 63,000 reports in each HID direction with bounded URBs. This remains a
 generic non-Sony UAC2 fixture until the Stage 8 identity gate.
 
+Current repository state:
+
+| Item | Status | Rollback point |
+|---|---|---|
+| close Kernel Stage 7 | complete | main repository `076110f` |
+| split `ds5bridge-kernel` and reproduce module bytes | complete | kernel repository `d0a2402` |
+| remove kernel build ownership from the main repository | complete in the current change | restore from `076110f` |
+| consumer verifier and failed-attempt state core | in progress | remote trust remains disabled until a production key exists |
+| native Sony/UAC1 composite and end-to-end bridge | pending | Stage 8 |
+
 ## Execution order
 
 ### 1. Close Kernel Stage 7

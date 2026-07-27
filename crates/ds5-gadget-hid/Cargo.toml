@@ -10,7 +10,3 @@ anyhow.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 ds5-hidraw = { path = "../ds5-hidraw" }
-
-[[bin]]
-name = "stage3-hid-test"
-path = "src/bin/stage3-hid-test.rs"

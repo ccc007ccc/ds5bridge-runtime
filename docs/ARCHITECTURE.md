@@ -34,8 +34,9 @@ kernel backend is therefore developed and released from the separate
 `ds5bridge-kernel` repository. It supplies only a virtual high-speed HCD/UDC
 transport, including isochronous support; Bluetooth, Opus and DualSense policy
 stay in this userspace repository. The repository boundary, safety model and
-delivery order are in `docs/kernel/REPOSITORY_AND_RELEASES.md` and
-`docs/ROADMAP.md`. The current Stage 7 module proves generic EP0, bidirectional
+delivery order are in `docs/KERNEL_BACKEND.md` and `docs/ROADMAP.md`; module
+implementation contracts live in the sibling `ds5bridge-kernel` repository.
+The current Stage 7 module proves generic EP0, bidirectional
 interrupt HID, four-channel high-speed ISO OUT and two-channel high-speed ISO IN
 concurrently on one non-Sony composite fixture, including USB bandwidth,
 teardown and recovery gates. Native Sony/UAC1 composition is the next integration

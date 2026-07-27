@@ -10,21 +10,5 @@ ui/decky/*.zip
 /captures/
 /artifacts/
 
-# Kernel module build output is always produced in a disposable tree.
-/kernel/*.o
-/kernel/*.ko
-/kernel/*.ko.zst
-/kernel/*.mod
-/kernel/*.mod.c
-/kernel/*.order
-/kernel/Module.symvers
-/kernel/.modules.order.cmd
-/kernel/.Module.symvers.cmd
-/kernel/.*.cmd
-/kernel/src/*.o
-/kernel/src/.*.cmd
-/kernel/src/*.mod
-/kernel/src/*.mod.c
-
 *.log
 .DS_Store

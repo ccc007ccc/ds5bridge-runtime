@@ -1,0 +1,91 @@
+name: Main repository CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install userspace build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libclang-dev \
+            libopus-dev \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.85.0
+          components: rustfmt
+
+      - name: Verify repository boundary and contract JSON
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**' \
+            'scripts/kernel/**' 'tools/kernel-builder/**')"
+          jq --exit-status . config/kernel-contract.json >/dev/null
+          jq --exit-status . config/kernel-contract.schema.json >/dev/null
+
+      - name: Test userspace workspace
+        shell: bash
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+
+  ui:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 11.17.0
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install locked UI dependencies
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, type-check and test UI
+        working-directory: ui
+        run: pnpm verify
+
+      - name: Build Decky package
+        working-directory: ui
+        run: pnpm package
+
+      - name: Upload Decky package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ds5bridge-decky
+          path: ui/decky/ds5bridge.zip
+          if-no-files-found: error
+          retention-days: 14

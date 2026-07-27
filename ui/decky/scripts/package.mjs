@@ -31,4 +31,4 @@ for (const file of ["main.py", "plugin.json", "package.json"]) {
 }
 
 execFileSync("zip", ["-qr", `../${name}.zip`, name], { cwd: join(root, "build") });
-console.log(`built build/${name}.zip`);
+console.log(`built ${name}.zip`);

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "module": {
+    "name": "ds5bridge_vhci",
+    "accepted_abis": [1],
+    "minimum_implementation_stage": 8,
+    "artifact_file": "ds5bridge_vhci.ko.zst"
+  },
+  "accepted_manifest_schemas": [1],
+  "accepted_index_schemas": [1],
+  "release": {
+    "repository": "ccc007ccc/ds5bridge-kernel",
+    "stable_index_asset": "ds5bridge-kernel-stable-index.json",
+    "stable_index_signature_asset": "ds5bridge-kernel-stable-index.json.minisig"
+  },
+  "trusted_public_keys": []
+}

@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ccc007ccc/ds5bridge/blob/main/config/kernel-contract.schema.json",
+  "title": "ds5bridge kernel consumer contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "module",
+    "accepted_manifest_schemas",
+    "accepted_index_schemas",
+    "release",
+    "trusted_public_keys"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "accepted_abis", "minimum_implementation_stage", "artifact_file"],
+      "properties": {
+        "name": { "const": "ds5bridge_vhci" },
+        "accepted_abis": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "minimum_implementation_stage": { "type": "integer", "minimum": 1 },
+        "artifact_file": { "const": "ds5bridge_vhci.ko.zst" }
+      }
+    },
+    "accepted_manifest_schemas": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "accepted_index_schemas": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "stable_index_asset", "stable_index_signature_asset"],
+      "properties": {
+        "repository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+        "stable_index_asset": { "type": "string", "minLength": 1 },
+        "stable_index_signature_asset": { "type": "string", "minLength": 1 }
+      }
+    },
+    "trusted_public_keys": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "minisign_base64"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "minisign_base64": { "type": "string", "minLength": 56, "maxLength": 56 }
+        }
+      }
+    }
+  }
+}
