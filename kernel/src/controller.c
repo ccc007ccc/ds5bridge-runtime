@@ -24,8 +24,7 @@
  * Having this all in one kernel can help some stages of development,
  * bypassing some hardware (and driver) issues.  UML could help too.
  *
- * Stage 4 includes high-speed isochronous OUT transfers.  Isochronous IN is
- * deliberately withheld until its packet semantics are implemented.
+ * Stage 5 includes high-speed isochronous OUT and IN transfers.
  */
 
 #include <linux/module.h>
@@ -245,7 +244,7 @@ static const struct {
 	EP_INFO("ep-aout",
 		USB_EP_CAPS(TYPE_BULK_INT_OR_ISO, USB_EP_CAPS_DIR_OUT)),
 	EP_INFO("ep-bin",
-		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
+		USB_EP_CAPS(TYPE_BULK_INT_OR_ISO, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep-cout",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
 	EP_INFO("ep-dout",
@@ -1503,8 +1502,6 @@ static int ds5bridge_validate_iso_urb(struct urb *urb)
 	u32 max_packet;
 	int i;
 
-	if (usb_urb_dir_in(urb))
-		return -EOPNOTSUPP;
 	if (urb->number_of_packets <= 0 || urb->num_sgs)
 		return -EINVAL;
 
@@ -1998,6 +1995,92 @@ static int ds5bridge_transfer_iso_out(struct ds5bridge_hcd *dum_hcd,
 	return copied;
 }
 
+/*
+ * Consume expired descriptors without replaying old audio in a burst, then
+ * transfer at most the newest due packet.  A short IN packet is successful;
+ * a gadget request larger than the host packet is an overflow.  Caller holds
+ * dum->lock.
+ */
+static int ds5bridge_transfer_iso_in(struct ds5bridge_hcd *dum_hcd,
+		struct urbp *urbp, struct ds5bridge_ep *ep, u64 now_uframe,
+		int *status)
+{
+	struct ds5bridge *dum = dum_hcd->dum;
+	struct ds5bridge_periodic_ep *periodic_ep;
+	struct ds5bridge_request *req = NULL;
+	struct usb_iso_packet_descriptor *packet;
+	struct urb *urb = urbp->urb;
+	u32 index = ds5bridge_urb_ep_index(urb);
+	u32 copied = 0;
+	u32 missed;
+	u32 remaining;
+	u64 late_slots;
+
+	periodic_ep = &dum_hcd->periodic_ep[index];
+	late_slots = div64_u64(now_uframe - urbp->next_uframe,
+				 periodic_ep->interval_uframes);
+	remaining = urb->number_of_packets - urbp->iso_packet;
+	missed = min_t(u64, late_slots, remaining);
+	while (missed--) {
+		packet = &urb->iso_frame_desc[urbp->iso_packet++];
+		packet->actual_length = 0;
+		packet->status = -EXDEV;
+		urb->error_count++;
+		ds5bridge_advance_iso(dum_hcd, urbp, 1);
+	}
+
+	if (urbp->iso_packet == urb->number_of_packets) {
+		*status = 0;
+		return 0;
+	}
+
+	packet = &urb->iso_frame_desc[urbp->iso_packet++];
+	packet->actual_length = 0;
+	if (list_empty(&ep->queue)) {
+		packet->status = -EXDEV;
+		urb->error_count++;
+	} else {
+		u32 request_remaining;
+
+		req = list_first_entry(&ep->queue, struct ds5bridge_request,
+				       queue);
+		if (WARN_ON_ONCE(req->req.actual > req->req.length))
+			request_remaining = 0;
+		else
+			request_remaining = req->req.length - req->req.actual;
+		copied = min(packet->length, request_remaining);
+		if (copied)
+			memcpy(urb->transfer_buffer + packet->offset,
+			       req->req.buf + req->req.actual, copied);
+
+		req->req.actual += copied;
+		packet->actual_length = copied;
+		urb->actual_length += copied;
+		if (request_remaining <= packet->length) {
+			packet->status = 0;
+			req->req.status = 0;
+		} else {
+			packet->status = -EOVERFLOW;
+			req->req.status = -EOVERFLOW;
+			urb->error_count++;
+		}
+		list_del_init(&req->queue);
+		ep->last_io = jiffies;
+	}
+
+	ds5bridge_advance_iso(dum_hcd, urbp, 1);
+	if (urbp->iso_packet == urb->number_of_packets)
+		*status = 0;
+
+	if (req) {
+		spin_unlock(&dum->lock);
+		usb_gadget_giveback_request(&ep->ep, &req->req);
+		spin_lock(&dum->lock);
+	}
+
+	return copied;
+}
+
 static int periodic_bytes(struct ds5bridge *dum, struct ds5bridge_ep *ep)
 {
 	int	limit = ep->ep.maxpacket;
@@ -2434,8 +2517,12 @@ restart:
 		case PIPE_ISOCHRONOUS:
 			limit = max(limit, periodic_bytes(dum, ep));
 			ep->last_io = jiffies;
-			total -= ds5bridge_transfer_iso_out(dum_hcd, urbp, ep,
-					now_uframe, &status);
+			if (usb_urb_dir_in(urb))
+				total -= ds5bridge_transfer_iso_in(dum_hcd, urbp,
+						ep, now_uframe, &status);
+			else
+				total -= ds5bridge_transfer_iso_out(dum_hcd, urbp,
+						ep, now_uframe, &status);
 			if (status == -EINPROGRESS)
 				next_deadline_ns = min(next_deadline_ns,
 					ds5bridge_uframe_deadline_ns(urbp->next_uframe));

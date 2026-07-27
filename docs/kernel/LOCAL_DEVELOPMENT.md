@@ -207,6 +207,42 @@ Deliberately closing the readiness gate during active playback can make
 two `-ENODEV` teardown diagnostics are expected only beside that test's USB
 disconnect. Any other transfer, ALSA or enumeration error fails the log audit.
 
+## Testing Stage 5 ISO IN
+
+The Stage 5 fixture is an asynchronous UAC2 capture device used only to qualify
+the class-independent ISO IN transport. It is not the final DualSense UAC1
+function. A short smoke test is:
+
+```sh
+./scripts/kernel/test-iso-in.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 2 \
+  --cycles 1
+```
+
+The mandatory development acceptance run uses 60 seconds of exact PCM and ten
+bind/capture/unbind cycles:
+
+```sh
+./scripts/kernel/test-iso-in.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 60 \
+  --cycles 10
+```
+
+The script selects the gadget playback PCM and host capture PCM through owned
+sysfs ancestry. Host capture starts the USB clock before deterministic gadget
+playback begins. Two seconds of source padding isolate upstream `u_audio`'s
+fixed in-flight request tail; the requested steady region is still compared
+byte-for-byte on a 192-byte packet boundary and by SHA-256. Capture without a
+gadget ALSA writer, cancellation, readiness-gate disconnect, re-enumeration and
+complete resource removal are separate bounded checks.
+
+Like the Stage 4 test, it stops only user audio units that were initially
+active and restores exactly those units during cleanup. It does not change
+PipeWire configuration, the immutable SteamOS image, `ds5bridge_probe` or a
+pre-existing `dummy_hcd`.
+
 ## Staged development loop
 
 Every test begins and ends from a known disconnected state:

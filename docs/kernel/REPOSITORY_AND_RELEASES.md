@@ -30,6 +30,7 @@ scripts/kernel/
   test-enumeration.sh          Stage 2 EP0 and lifecycle qualification
   test-hid.sh                  Stage 3 HID transport qualification
   test-iso-out.sh              Stage 4 ISO OUT transport qualification
+  test-iso-in.sh               Stage 5 ISO IN transport qualification
 docs/kernel/
   REPOSITORY_AND_RELEASES.md   this document
   MODULE_ARCHITECTURE.md       driver design and implementation gates
@@ -37,6 +38,7 @@ docs/kernel/
   STAGE2_ENUMERATION.md        fixed EP0 enumeration contract
   STAGE3_HID.md                fixed interrupt HID contract
   STAGE4_ISO_OUT.md            fixed four-channel ISO OUT contract
+  STAGE5_ISO_IN.md             fixed two-channel ISO IN contract
 .github/workflows/
   kernel-ci.yml                unprivileged compile/reproducibility CI
 ```
