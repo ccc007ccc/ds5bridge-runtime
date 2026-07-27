@@ -19,7 +19,7 @@ PipeWire publishes the current application-facing endpoints:
 | Endpoint | Channels | Purpose |
 |---|---|---|
 | `ds5bridge_output` | 4 | speaker/headphones plus the two haptic channels |
-| `ds5bridge_speaker` | 2 | ordinary audio without driving the actuators |
+| `ds5bridge_speaker` | 2 | stereo speaker/headphone audio without driving the actuators |
 | `ds5bridge_mic` | 1 | controller microphone |
 
 The discarded `snd-aloop` experiment is deliberately not part of the design.
@@ -130,10 +130,12 @@ in the haptic path.
 haptics left, haptics right. Channels 0 and 1 go to the Opus encoder; 2 and 3
 are decimated into the haptics block.
 
-**Mono versus stereo.** The controller's built-in speaker is mono — the ALSA
-UCM profile for real hardware calls it "Internal Mono Speaker" — and only the
-3.5 mm jack is stereo. Byte 53 bit 0 of every input report says which is
-attached, and the hot path already stores it.
+**Mono versus stereo.** Applications always receive a stable two-channel
+`FL, FR` output. The controller's built-in speaker is mono — the ALSA UCM
+profile for real hardware calls it "Internal Mono Speaker" — while the 3.5 mm
+jack is stereo. Byte 53 bit 0 of every input report says which is attached,
+and the hot path already stores it. Both paths zero-fill `RL, RR`, so ordinary
+audio never drives the two haptic actuators.
 
 Coding two channels into a mono speaker splits a fixed 200-byte budget between
 a channel that plays and one that does not. So the encoder follows the jack:

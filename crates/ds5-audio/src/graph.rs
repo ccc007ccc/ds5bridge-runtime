@@ -34,17 +34,19 @@ use crate::ring::{ByteRing, Waker};
 /// | real device | channels | here |
 /// |---|---|---|
 /// | `HiFi__SpeakerHaptic__sink` | 4, `FL FR RL RR` | `ds5bridge_output` |
-/// | `HiFi__Speaker__sink` | 1, `MONO` | `ds5bridge_speaker` |
+/// | speaker/headphones route | 2, `FL FR` | `ds5bridge_speaker` |
 /// | `HiFi__Mic__source` | 1, `MONO` | `ds5bridge_mic` |
 ///
 /// The haptic-capable sink carries the higher priority, as UCM gives it 200
 /// against 100, so a session manager picks it by default — which is what makes
 /// a real controller show the richer device as the default one.
 pub const SINK_NAME: &str = "ds5bridge_output";
-pub const MONO_SINK_NAME: &str = "ds5bridge_speaker";
+pub const STEREO_SINK_NAME: &str = "ds5bridge_speaker";
 pub const SOURCE_NAME: &str = "ds5bridge_mic";
 
-/// Descriptions and nicknames copied from a real controller on USB, verbatim.
+/// Descriptions follow the native terminology where the bridge exposes the
+/// same route. The stable stereo route names both destinations because it
+/// represents either the mono speaker or the stereo 3.5 mm output.
 ///
 /// An application choosing an output shows the description, and a user who has
 /// used a cabled DualSense should read the same words. The node *names* stay
@@ -52,8 +54,8 @@ pub const SOURCE_NAME: &str = "ds5bridge_mic";
 const SINK_DESCRIPTION: &str =
     "DualSense wireless controller (PS5) Internal Mono Speaker + Haptic Feedback";
 const SINK_NICK: &str = "Internal Mono Speaker + Haptic Feedback";
-const MONO_SINK_DESCRIPTION: &str = "DualSense wireless controller (PS5) Internal Mono Speaker";
-const MONO_SINK_NICK: &str = "Internal Mono Speaker";
+const STEREO_SINK_DESCRIPTION: &str = "DualSense wireless controller (PS5) Speaker / Headphones";
+const STEREO_SINK_NICK: &str = "Speaker / Headphones";
 const SOURCE_DESCRIPTION: &str = "DualSense wireless controller (PS5) Internal Microphone";
 const SOURCE_NICK: &str = "Internal Microphone";
 
@@ -196,8 +198,8 @@ fn run_loop(
         Ok(stream) => stream,
         Err(error) => return report(Err(format!("sink stream: {error}"))),
     };
-    let mono_pcm = Arc::clone(&speaker_pcm);
-    let mono_waker = Arc::clone(&waker);
+    let stereo_pcm = Arc::clone(&speaker_pcm);
+    let stereo_waker = Arc::clone(&waker);
     let sink_listener = sink_stream
         .add_local_listener_with_user_data((speaker_pcm, waker))
         .process(|stream, (ring, waker)| {
@@ -238,70 +240,63 @@ fn run_loop(
         return report(Err(format!("sink connect: {error}")));
     }
 
-    // ---- the mono sink: the speaker without the actuators ----
+    // ---- the stereo sink: speaker or headphones, without the actuators ----
     //
-    // A real controller offers this as a separate device, and an application
-    // that only wants sound should not have to know the haptic pair exists.
-    // It feeds the same ring: both callbacks run on this one PipeWire thread,
-    // so the ring stays single-producer, and each mono sample is widened into
-    // the four-channel frame the engine expects with the rear pair silent.
-    let mono_props = properties! {
+    // The 3.5 mm output is stereo, while the built-in speaker is mono. Keep a
+    // stable stereo application surface and let the encoder follow the live
+    // jack state: stereo for headphones, folded mono for the built-in speaker.
+    // The rear pair is zero-filled so ordinary audio never drives the haptics.
+    let stereo_props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_CLASS => "Audio/Sink",
-        *pw::keys::NODE_NAME => MONO_SINK_NAME,
-        *pw::keys::NODE_DESCRIPTION => MONO_SINK_DESCRIPTION,
+        *pw::keys::NODE_NAME => STEREO_SINK_NAME,
+        *pw::keys::NODE_DESCRIPTION => STEREO_SINK_DESCRIPTION,
         *pw::keys::NODE_VIRTUAL => "true",
-        *pw::keys::AUDIO_CHANNELS => "1",
-        *pw::keys::NODE_NICK => MONO_SINK_NICK,
+        *pw::keys::AUDIO_CHANNELS => "2",
+        *pw::keys::NODE_NICK => STEREO_SINK_NICK,
         *pw::keys::PRIORITY_SESSION => NODE_PRIORITY,
-        "audio.position" => "MONO",
+        "audio.position" => "FL,FR",
     };
-    let mono_stream = match pw::stream::StreamBox::new(&core, "ds5-speaker-mono", mono_props) {
+    let stereo_stream = match pw::stream::StreamBox::new(&core, "ds5-speaker-stereo", stereo_props)
+    {
         Ok(stream) => stream,
-        Err(error) => return report(Err(format!("mono sink stream: {error}"))),
+        Err(error) => return report(Err(format!("stereo sink stream: {error}"))),
     };
-    let mono_listener = mono_stream
-        .add_local_listener_with_user_data((mono_pcm, mono_waker))
+    let stereo_listener = stereo_stream
+        .add_local_listener_with_user_data((stereo_pcm, stereo_waker))
         .process(|stream, (ring, waker)| {
             if let Some(mut buffer) = stream.dequeue_buffer() {
                 let datas = buffer.datas_mut();
                 if let Some(data) = datas.first_mut() {
                     let valid = data.chunk().size() as usize;
                     if let Some(samples) = data.data() {
-                        let take = valid.min(samples.len()) / 2 * 2;
-                        // Widen mono into the four-channel frame: the speaker
-                        // pair carries the sample, the actuators stay silent.
-                        let mut frame = [0u8; 8];
-                        for pair in samples[..take].chunks_exact(2) {
-                            frame[0..2].copy_from_slice(pair);
-                            frame[2..4].copy_from_slice(pair);
-                            ring.push(&frame);
-                        }
+                        let take = valid.min(samples.len()) / 4 * 4;
+                        push_stereo_frames(ring, &samples[..take]);
                         waker.wake();
                     }
                 }
             }
         })
         .register();
-    let _mono_listener = match mono_listener {
+    let _stereo_listener = match stereo_listener {
         Ok(listener) => listener,
-        Err(error) => return report(Err(format!("mono sink listener: {error}"))),
+        Err(error) => return report(Err(format!("stereo sink listener: {error}"))),
     };
 
-    let mono_pod_bytes = format_pod(1);
-    let Some(mono_pod) = Pod::from_bytes(&mono_pod_bytes) else {
-        return report(Err("mono sink format pod".into()));
+    let stereo_pod_bytes = format_pod(2);
+    let Some(stereo_pod) = Pod::from_bytes(&stereo_pod_bytes) else {
+        return report(Err("stereo sink format pod".into()));
     };
-    if let Err(error) = mono_stream.connect(
+    if let Err(error) = stereo_stream.connect(
         spa::utils::Direction::Input,
         None,
         pw::stream::StreamFlags::AUTOCONNECT
             | pw::stream::StreamFlags::MAP_BUFFERS
             | pw::stream::StreamFlags::RT_PROCESS,
-        &mut [mono_pod],
+        &mut [stereo_pod],
     ) {
-        return report(Err(format!("mono sink connect: {error}")));
+        return report(Err(format!("stereo sink connect: {error}")));
     }
 
     // ---- the source: applications record from this ----
@@ -385,14 +380,20 @@ fn format_pod(channels: u32) -> Vec<u8> {
     info.set_rate(crate::codec::SAMPLE_RATE);
     info.set_channels(channels);
     let mut position = [0u32; 64];
-    if channels == 1 {
-        position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
-    } else {
-        position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
-        position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
-        // The haptic actuators are the rear pair on real hardware.
-        position[2] = spa::sys::SPA_AUDIO_CHANNEL_RL;
-        position[3] = spa::sys::SPA_AUDIO_CHANNEL_RR;
+    match channels {
+        1 => position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO,
+        2 => {
+            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+        }
+        4 => {
+            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+            // The haptic actuators are the rear pair on real hardware.
+            position[2] = spa::sys::SPA_AUDIO_CHANNEL_RL;
+            position[3] = spa::sys::SPA_AUDIO_CHANNEL_RR;
+        }
+        _ => unreachable!("the graph only publishes mono, stereo and four-channel audio"),
     }
     info.set_position(position);
 
@@ -407,4 +408,36 @@ fn format_pod(channels: u32) -> Vec<u8> {
     .expect("serialising a static format cannot fail")
     .0
     .into_inner()
+}
+
+/// Widen stereo S16 frames into the engine's FL, FR, RL, RR layout.
+fn push_stereo_frames(ring: &ByteRing, samples: &[u8]) {
+    let mut frame = [0u8; 8];
+    for stereo in samples.chunks_exact(4) {
+        frame[..4].copy_from_slice(stereo);
+        ring.push(&frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stereo_output_preserves_left_and_right_and_silences_haptics() {
+        let ring = ByteRing::new(32);
+        let stereo = [
+            0x34, 0x12, 0x78, 0x56, // first L/R frame
+            0xFE, 0xFF, 0x02, 0x00, // second L/R frame
+        ];
+
+        push_stereo_frames(&ring, &stereo);
+
+        let mut widened = [0u8; 16];
+        assert!(ring.pop(&mut widened));
+        assert_eq!(
+            widened,
+            [0x34, 0x12, 0x78, 0x56, 0, 0, 0, 0, 0xFE, 0xFF, 0x02, 0x00, 0, 0, 0, 0,]
+        );
+    }
 }

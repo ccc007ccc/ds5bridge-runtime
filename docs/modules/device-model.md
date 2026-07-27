@@ -61,8 +61,10 @@ Two things this settles that were previously argued from the UCM file alone:
 * the capture side is two channels at the hardware and **one** channel,
   `MONO`, at the device a user selects. Our mono source matches.
 
-What we do not publish, and the hardware does: the one-channel `Speaker` sink
-for an application that wants the speaker without driving the actuators.
+The bridge deliberately uses one stable two-channel ordinary-audio sink rather
+than replacing a mono `Speaker` node with a stereo `Headphones` node whenever
+the jack changes. With no headphones the encoder folds `FL, FR` to the built-in
+mono speaker; with headphones it preserves stereo. The haptic pair stays zero.
 
 The controller also registers a battery (`ps-controller-battery-<mac>`) and two
 LEDs (`rgb:indicator`, `white:player-1`), neither of which this project has
@@ -199,7 +201,7 @@ So the design is: **two sinks and one source, arbitrated by the bridge.**
 | Node | Channels | Positions | Fed by |
 |---|---|---|---|
 | audio + haptics | 4 | FL, FR, RL, RR | applications wanting haptics |
-| audio only | 2 | FL, FR | everything else |
+| audio only | 2 | FL, FR | speaker/headphones, with haptics zero-filled |
 | microphone | 1 | MONO | — |
 
 The 4-channel node takes the higher `priority.session`, mirroring UCM's 200
