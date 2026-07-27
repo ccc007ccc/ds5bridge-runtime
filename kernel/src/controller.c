@@ -24,8 +24,8 @@
  * Having this all in one kernel can help some stages of development,
  * bypassing some hardware (and driver) issues.  UML could help too.
  *
- * Stage 6 includes simultaneous high-speed periodic transfers and bandwidth
- * admission through usbcore's transactional HCD callbacks.
+ * Stage 7 includes simultaneous high-speed periodic transfers, transactional
+ * bandwidth admission and qualified teardown/reprobe and power recovery.
  */
 
 #include <linux/module.h>

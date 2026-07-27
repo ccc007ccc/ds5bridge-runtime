@@ -57,7 +57,7 @@ added behind isolated transfer and scheduler functions. This makes upstream
 security fixes reviewable as a diff instead of producing a new USB lifecycle
 from memory.
 
-Stage 6 is implemented. The renamed HCD and UDC retain the lifecycle and
+Stage 7 is implemented. The renamed HCD and UDC retain the lifecycle and
 failure injection contracts, while an absolute monotonic scheduler carries
 interrupt IN/OUT and high-speed ISO OUT/IN at each endpoint's requested
 interval. Unique fixed-number endpoint names prevent a composite function from
@@ -75,6 +75,11 @@ transport, followed by the combined UAC2 plus HID fixture fixed in
 topology: a later project-owned
 gadget function must reproduce the recorded native descriptors before Sony
 identity is enabled.
+
+The recovery contract is fixed in `docs/kernel/STAGE7_RECOVERY.md`. It keeps
+policy in userspace: the module guarantees bounded transport teardown and
+reprobe, while a later supervisor decides when a dead bridge process should
+close the connection gate or restart.
 
 ## Target host-visible topology
 
@@ -294,10 +299,11 @@ the current acceptance tests pass.
 | 8 | ds5bridge integration | native identity diff, ALSA/UCM, Proton and game compatibility matrix |
 | 9 | updater and stable release | signed exact-target install, quarantine, fallback and simulated bad-update recovery |
 
-Stage 6 is the latest implemented module stage. It proves generic HID plus
+Stage 7 is the latest implemented module stage. It retains the generic HID plus
 four-channel high-speed ISO OUT and two-channel high-speed ISO IN concurrently
 on one fixed non-Sony composite parent, with transactional bandwidth admission,
-timing histograms and bounded cancellation. Native Sony identity and the
+timing histograms and bounded cancellation, then qualifies userspace death,
+active unbind, controller reprobe and suspend/resume recovery. Native Sony identity and the
 project-owned UAC1 function remain gated by later stages.
 
 ## Test environments

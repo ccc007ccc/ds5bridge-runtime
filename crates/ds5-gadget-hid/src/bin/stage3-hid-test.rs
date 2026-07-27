@@ -22,6 +22,7 @@ fn usage() {
         "usage:\n  \
 stage3-hid-test preload --gadget PATH\n  \
 stage3-hid-test exercise --gadget PATH --host PATH [--reports N]\n  \
+stage3-hid-test drain-output --gadget PATH [--idle-milliseconds N]\n  \
 stage3-hid-test wait-disconnect --gadget PATH [--timeout-seconds N]"
     );
 }
@@ -302,6 +303,26 @@ fn wait_disconnect(gadget_path: &Path, timeout: Duration) -> Result<()> {
     bail!("gadget read did not exit within {timeout:?}");
 }
 
+fn drain_output(gadget_path: &Path, idle: Duration) -> Result<()> {
+    const MAX_DRAINED_REPORTS: usize = 4096;
+
+    let mut gadget = GadgetHid::open(gadget_path)?;
+    let mut buffer = [0u8; MAX_REPORT_LENGTH];
+    let mut drained = 0usize;
+
+    loop {
+        match gadget.read_output_within(&mut buffer, idle)? {
+            Some(_) if drained == MAX_DRAINED_REPORTS => {
+                bail!("HID output queue did not become idle after {MAX_DRAINED_REPORTS} reports")
+            }
+            Some(_) => drained += 1,
+            None => break,
+        }
+    }
+    println!("drained {drained} stale HID output reports");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
@@ -319,6 +340,11 @@ fn main() -> Result<()> {
             let host = PathBuf::from(value_after(&args, "--host")?);
             let reports = optional_usize(&args, "--reports", 512)?;
             exercise(&gadget, &host, reports)
+        }
+        "drain-output" => {
+            let gadget = PathBuf::from(value_after(&args, "--gadget")?);
+            let milliseconds = optional_usize(&args, "--idle-milliseconds", 100)?;
+            drain_output(&gadget, Duration::from_millis(milliseconds as u64))
         }
         "wait-disconnect" => {
             let gadget = PathBuf::from(value_after(&args, "--gadget")?);

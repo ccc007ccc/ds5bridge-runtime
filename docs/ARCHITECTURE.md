@@ -27,18 +27,20 @@ normalisation flattens the controller into an Xbox-shaped pad, losing adaptive
 triggers. Publishing a wired-looking device keeps the full feature set without
 asking anything of the game.
 
-## Optional native USB backend
+## Native USB backend
 
 UHID cannot create a shared USB parent or a host-side `snd-usb-audio` card. An
-optional kernel backend is therefore being developed as a separate, gated
-subproject. It is intended to supply only a virtual high-speed HCD/UDC
+kernel backend is therefore developed and released from the separate
+`ds5bridge-kernel` repository. It supplies only a virtual high-speed HCD/UDC
 transport, including isochronous support; Bluetooth, Opus and DualSense policy
-stay in userspace. The design and release safety model are in `docs/kernel/`.
-The current Stage 6 module proves generic EP0, bidirectional interrupt HID,
-four-channel high-speed ISO OUT and two-channel high-speed ISO IN concurrently
-on one non-Sony composite fixture, including USB bandwidth admission and timing
-histograms. It has no native Sony/UAC1 composition yet and is not an automatic
-runtime dependency.
+stay in this userspace repository. The repository boundary, safety model and
+delivery order are in `docs/kernel/REPOSITORY_AND_RELEASES.md` and
+`docs/ROADMAP.md`. The current Stage 7 module proves generic EP0, bidirectional
+interrupt HID, four-channel high-speed ISO OUT and two-channel high-speed ISO IN
+concurrently on one non-Sony composite fixture, including USB bandwidth,
+teardown and recovery gates. Native Sony/UAC1 composition is the next integration
+stage. The module is required for native USB compatibility but is never a
+boot-critical dependency.
 
 ## The firmware is a specification, not a template
 
@@ -252,7 +254,7 @@ five a second, from the shutdown bounds alone.
 | PipeWire unavailable | input, rumble and triggers still work; status says why |
 | encode or decode error | count, drop the frame, continue |
 | queue full | drop the oldest, count; never block a producer |
-| controller disconnects | release the claim, keep the rule, re-attach on return |
+| controller disconnects | destroy the virtual session, retain the address-scoped claim, wait for the controller to initiate its return, then re-assert and rebuild |
 | daemon killed | the kernel destroys the uhid device; `/run` is tmpfs |
 
 The first row is the important one. Audio is why this project exists, but a

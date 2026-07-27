@@ -39,7 +39,7 @@ the external build still uses Valve's exact headers and compiler.
 
 ## Maintained differences
 
-The maintained Stage 6 delta is deliberately bounded:
+The maintained Stage 7 delta is deliberately bounded:
 
 * all `dummy`/`DUMMY` identifiers are namespaced as `ds5bridge`/`DS5BRIDGE`;
 * platform driver, platform device, UDC and host-controller names are unique,
@@ -74,8 +74,11 @@ The maintained Stage 6 delta is deliberately bounded:
   configuration or alternate setting is accepted.
 * Stage 6 corrects the runtime high-speed payload budget to one microframe and
   qualifies ISO OUT, ISO IN and bidirectional HID on one composite parent.
+* Stage 7 qualifies inherited root-hub suspend/resume and platform reprobe,
+  active composite teardown and reopening gadget transports after userspace
+  death without adding a kernel-owned userspace watchdog.
 
-Only the fixed non-Sony Stage 2 through Stage 6 fixtures are permitted during
+Only the fixed non-Sony Stage 2 through Stage 7 fixtures are permitted during
 current tests. Native Sony identity and native UAC1 composition are still
 absent.
 

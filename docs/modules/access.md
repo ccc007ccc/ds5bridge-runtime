@@ -45,9 +45,11 @@ pub struct Claim;                       // engage(), release(), Drop releases
 pub fn readable_by(path, uid) -> bool;  // verification, not assumption
 ```
 
-`Claim::engage` writes the rule, then strips every node that already exists.
-`Claim::release` removes the rule and retriggers. `Drop` calls the same release
-path, so an early return or a panic cannot strand the user.
+`Claim::engage_for` scopes the rule to the selected controller address, writes
+it, then strips every node that already exists. `Claim::reassert` applies the
+same claim to fresh nodes after reconnect. `Claim::release` removes the rule and
+retriggers. `Drop` calls the same release path, so an early return or a panic
+cannot strand the user.
 
 ## Node discovery
 
@@ -71,7 +73,7 @@ The module refuses to act when it cannot act safely.
 | How the desktop user gets access | Handling |
 |---|---|
 | login ACL (systemd/elogind) | supported; revoking affects only this controller |
-| membership of a device group such as `input` | detected and **refused**, because revoking would hit every member of that group; the survey explains this and names the group |
+| membership of a device group such as `input` | supported by tightening only this controller's node modes; group membership is unchanged and the affected group is reported |
 | world readable node | supported; the mode bit is cleared alongside the ACL |
 | already root-only | nothing to do |
 
@@ -92,6 +94,27 @@ rather than by reading the rules.
 should not happen on a systemd system. Preferring `/run` is what makes the
 module leave nothing behind for an OS update to inherit.
 
+## Disconnect and reconnect contract
+
+The claim belongs to the user's requested bridge lifetime, not to one set of
+device nodes. When a connected controller disappears, the active virtual device
+is destroyed but the address-scoped rule stays installed. This matters because
+the reconnect creates new input and hidraw nodes and Steam opens hotplugged
+devices immediately; releasing the rule during the gap lets Steam keep a real
+Bluetooth descriptor even after permissions are revoked again.
+
+The daemon waits passively for udev to report the controller's return and then
+reasserts the existing claim before creating a fresh virtual session. It does
+not issue a BlueZ `Connect` request. In normal paired mode the DualSense must be
+turned on by the user and initiates its own connection; search mode is used for
+pairing, not for ordinary reconnect.
+
+An explicit bridge stop is different: it destroys the virtual device, releases
+the standing claim and suppresses automatic attachment until the next explicit
+start. Daemon exit also releases the claim. System suspend powers off the
+Bluetooth controller, so resume follows the same passive-return path only after
+the user turns the controller on.
+
 ## Verification
 
 `engage` does not assume it worked. After stripping, every node is re-checked
@@ -99,9 +122,8 @@ and the claim reports whether each one is actually hidden; if any is still
 reachable the caller is told to release rather than continue into a state where
 two programs drive the controller.
 
-## Open questions
+## Hotplug closure
 
-* Whether to also claim on hotplug while the bridge is running, or to rely on
-  the udev rule alone for controllers that connect later. The rule covers them,
-  but a controller that connects during the gap between rule install and udev
-  reload would need the direct strip. A hotplug watch would close that window.
+The standing rule covers nodes born after disconnect; the supervisor's
+`reassert` closes the remaining live-node race before it republishes a virtual
+controller. This is verified per node rather than inferred from the rule reload.

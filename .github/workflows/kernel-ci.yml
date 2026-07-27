@@ -65,7 +65,7 @@ jobs:
           ./scripts/kernel/validate-targets.sh
           test -z "$(git status --porcelain)"
 
-      - name: Validate Stage 6 HID helper
+      - name: Validate HID qualification helper
         shell: bash
         run: |
           set -euo pipefail

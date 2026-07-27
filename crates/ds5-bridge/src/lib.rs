@@ -341,11 +341,11 @@ impl InputPump {
     }
 }
 
-/// Services the virtual device's events, and owns the claim.
+/// Services the virtual device's events and owns the output/audio side.
 ///
-/// Holding the claim here rather than in the input pump means the controller is
-/// handed back when this half is dropped, which is also where the virtual
-/// device is destroyed. The two belong together: neither is useful alone.
+/// Dropping this half destroys the virtual device and stops its audio engine.
+/// The supervisor owns the longer-lived udev claim so it can stay active across
+/// a physical-controller disconnect and protect newly created reconnect nodes.
 pub struct EventPump {
     virtual_device: VirtualController,
     /// Owned here so dropping the pump stops the engine before the

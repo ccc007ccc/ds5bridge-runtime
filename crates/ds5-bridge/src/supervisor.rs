@@ -459,11 +459,12 @@ impl Supervisor {
         }
     }
 
-    /// Release the claim if either pump has ended on its own.
+    /// Tear down the session if either pump has ended on its own.
     ///
     /// The input pump returns when the controller stops answering; the event
-    /// pump returns if uhid fails. Either way the bridge is dead, and without
-    /// this the udev rule would outlive the controller it was hiding.
+    /// pump returns if uhid fails. Either way the virtual session is dead. The
+    /// address-scoped claim intentionally remains installed so a returning
+    /// controller is hidden before Steam can open its new nodes.
     pub fn reap(&self) -> bool {
         let mut phase = self.lock();
         Self::reap_locked(&mut phase)

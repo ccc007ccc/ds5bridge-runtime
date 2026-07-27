@@ -286,6 +286,46 @@ unbind removes every project-owned sound and HID node. As in Stages 4 and 5,
 raw ALSA access requires temporarily stopping the initially active user audio
 units. Cleanup restores exactly those units and never edits their configuration.
 
+## Testing Stage 7 recovery
+
+Stage 7 reuses the exact Stage 6 composite fixture and adds recovery cases:
+
+```sh
+./scripts/kernel/test-full-duplex.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 3 \
+  --cycles 2 \
+  --recovery
+```
+
+The acceptance run uses the Stage 6 duration and cycle count and includes an
+RTC-backed system suspend:
+
+```sh
+./scripts/kernel/test-full-duplex.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 60 \
+  --cycles 10 \
+  --recovery \
+  --system-suspend-seconds 10 \
+  --confirm-system-suspend
+```
+
+The recovery mode kills gadget-side PCM and HID workers while the host keeps
+streaming, reopens them, unbinds the composite while every path is active,
+removes and rebinds both project platform drivers without reloading the module,
+and optionally suspends the complete system with an RTC wake alarm. The fixed
+contract and required cleanup evidence are in `STAGE7_RECOVERY.md`.
+
+The confirmation flag is intentionally separate from the duration. Without
+both arguments the script exits before loading the project module or changing
+audio services. Run this case only on a dedicated test host after the person at
+the machine has agreed to a suspend. Never use it during an active desktop
+session. A DualSense connected over Bluetooth powers off when the host sleeps
+and cannot be reconnected by the computer in its normal mode; after resume the
+user must turn it on so it can initiate the connection. Search mode is for
+pairing, not reconnect automation.
+
 ## Staged development loop
 
 Every test begins and ends from a known disconnected state:

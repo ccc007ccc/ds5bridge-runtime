@@ -10,6 +10,10 @@ helper="$repo_dir/target/debug/stage3-hid-test"
 target_id=
 seconds=60
 cycles=10
+recovery=false
+system_suspend_seconds=0
+confirm_system_suspend=false
+test_stage=6
 fixture_name=ds5bridge_stage6_test
 rejection_fixture_name=ds5bridge_stage6_bandwidth_rejection
 gadget_root=/sys/kernel/config/usb_gadget
@@ -72,9 +76,11 @@ rejection_report_descriptor='\x06\x00\xff\x09\x01\xa1\x01\x75\x08\x96\x00\x0c\x0
 
 usage() {
     printf '%s\n' \
-        'usage: test-full-duplex.sh --target ID [--output-root DIR] [--helper FILE] [--seconds N] [--cycles N]' \
+        'usage: test-full-duplex.sh --target ID [--output-root DIR] [--helper FILE] [--seconds N] [--cycles N] [--recovery] [--system-suspend-seconds N --confirm-system-suspend]' \
         '' \
-        'Runs the fixed Stage 6 UAC2 full-duplex plus HID contract on the exact kernel.'
+        'Runs the fixed Stage 6 UAC2 full-duplex plus HID contract on the exact kernel.' \
+        'With --recovery, also runs the Stage 7 process-death and controller-recovery contract.' \
+        'System suspend is refused unless --confirm-system-suspend is also present.'
 }
 
 write_attr() {
@@ -304,11 +310,11 @@ cleanup() {
         if [[ $status -eq 0 && $cleanup_failed == false ]]; then
             rm -rf -- "$temp_dir"
         else
-            printf 'Stage 6 test data retained at %s\n' "$temp_dir" >&2
+            printf 'Stage %d test data retained at %s\n' "$test_stage" "$temp_dir" >&2
         fi
     fi
     if [[ $status -eq 0 && $cleanup_failed == true ]]; then
-        printf 'Stage 6 cleanup did not restore the initial module state\n' >&2
+        printf 'Stage %d cleanup did not restore the initial module state\n' "$test_stage" >&2
         status=1
     fi
     exit "$status"
@@ -340,6 +346,21 @@ while (($#)); do
             cycles=${2:-}
             shift 2
             ;;
+        --recovery)
+            recovery=true
+            test_stage=7
+            shift
+            ;;
+        --system-suspend-seconds)
+            system_suspend_seconds=${2:-}
+            recovery=true
+            test_stage=7
+            shift 2
+            ;;
+        --confirm-system-suspend)
+            confirm_system_suspend=true
+            shift
+            ;;
         --help|-h)
             usage
             exit 0
@@ -364,6 +385,18 @@ done
     printf -- '--cycles must be a positive integer\n' >&2
     exit 2
 }
+[[ $system_suspend_seconds =~ ^[0-9]+$ ]] || {
+    printf -- '--system-suspend-seconds must be a non-negative integer\n' >&2
+    exit 2
+}
+if ((system_suspend_seconds > 0)) && [[ $confirm_system_suspend != true ]]; then
+    printf -- 'refusing to suspend this system without --confirm-system-suspend\n' >&2
+    exit 2
+fi
+if ((system_suspend_seconds == 0)) && [[ $confirm_system_suspend == true ]]; then
+    printf -- '--confirm-system-suspend requires --system-suspend-seconds N with N > 0\n' >&2
+    exit 2
+fi
 [[ -x $helper ]] || {
     printf 'Stage 6 helper is missing or not executable: %s\n' "$helper" >&2
     printf 'build it in distrobox: cargo build -p ds5-gadget-hid --bin stage3-hid-test\n' >&2
@@ -377,6 +410,12 @@ for command in aplay arecord awk cmp date dd jq lsusb modinfo mountpoint \
         exit 2
     }
 done
+if ((system_suspend_seconds > 0)); then
+    command -v rtcwake >/dev/null || {
+        printf 'required command not found: rtcwake\n' >&2
+        exit 2
+    }
+fi
 
 target=$(jq --arg id "$target_id" -cS '.targets[] | select(.id == $id)' "$targets_file")
 [[ -n $target ]] || {
@@ -416,8 +455,9 @@ module="$output_root/$target_id/ds5bridge_vhci.ko"
     exit 1
 }
 module_stage=$(modinfo -F ds5bridge_stage "$module")
-if [[ ! $module_stage =~ ^[0-9]+$ ]] || ((module_stage < 6)); then
-    printf 'full-duplex test requires implementation Stage 6 or later\n' >&2
+if [[ ! $module_stage =~ ^[0-9]+$ ]] || ((module_stage < test_stage)); then
+    printf 'test requires implementation Stage %d or later, artifact is Stage %s\n' \
+        "$test_stage" "$module_stage" >&2
     exit 1
 fi
 
@@ -474,7 +514,7 @@ for card in /sys/class/sound/card[0-9]*; do
 done
 shopt -u nullglob
 
-temp_dir=$(mktemp -d -p "${TMPDIR:-/tmp}" ds5bridge-stage6.XXXXXX)
+temp_dir=$(mktemp -d -p "${TMPDIR:-/tmp}" "ds5bridge-stage${test_stage}.XXXXXX")
 
 sudo insmod "$module"
 module_loaded=true
@@ -482,22 +522,25 @@ wait_for 'project UDC registration' path_exists "$udc_class"
 wait_for 'unbound project UDC' udc_is_detached
 assert_attr "$connect_ready" 0 'initial connection gate'
 
-shopt -s nullglob
-usb_roots=("$hcd_device"/usb*)
-shopt -u nullglob
-valid_roots=()
-for candidate in "${usb_roots[@]}"; do
-    candidate_name=${candidate##*/}
-    if [[ -d $candidate && $candidate_name =~ ^usb[0-9]+$ ]]; then
-        valid_roots+=("$candidate")
-    fi
-done
-((${#valid_roots[@]} == 1)) || {
-    printf 'expected one project root bus, found %d\n' "${#valid_roots[@]}" >&2
-    exit 1
+find_project_root() {
+    local candidate
+    local candidate_name
+    local -a roots=()
+
+    shopt -s nullglob
+    for candidate in "$hcd_device"/usb*; do
+        candidate_name=${candidate##*/}
+        if [[ -d $candidate && $candidate_name =~ ^usb[0-9]+$ ]]; then
+            roots+=("$candidate")
+        fi
+    done
+    shopt -u nullglob
+    ((${#roots[@]} == 1)) || return 1
+    root_bus=${roots[0]##*/usb}
+    usb_device="/sys/bus/usb/devices/$root_bus-1"
 }
-root_bus=${valid_roots[0]##*/usb}
-usb_device="/sys/bus/usb/devices/$root_bus-1"
+
+wait_for 'project root bus' find_project_root
 
 run_bandwidth_rejection() {
     local after
@@ -1154,11 +1197,234 @@ run_disconnect() {
     run_short_smoke reconnect
 }
 
+wait_expected_process_exit() {
+    local pid=$1
+    local label=$2
+
+    wait_for "$label exit" process_stopped "$pid"
+    wait "$pid" 2>/dev/null || true
+}
+
+kill_process_abruptly() {
+    local pid=$1
+    local label=$2
+
+    kill -KILL "$pid"
+    wait_expected_process_exit "$pid" "$label"
+}
+
+run_userspace_death_recovery() {
+    local dead_gadget_capture
+    local dead_gadget_playback
+    local dead_hid
+
+    arecord -q --fatal-errors -D "hw:${host_card_number},0" -t raw \
+        -f S16_LE -c 2 -r 48000 -d 15 /dev/null \
+        >"$temp_dir/death-host-capture.log" 2>&1 &
+    host_capture_pid=$!
+    aplay -q --fatal-errors -D "hw:${host_card_number},0" -t raw \
+        -f S16_LE -c 4 -r 48000 -d 15 /dev/zero \
+        >"$temp_dir/death-host-playback.log" 2>&1 &
+    host_playback_pid=$!
+    arecord -q --fatal-errors -D "hw:${gadget_card_number},0" -t raw \
+        -f S16_LE -c 4 -r 48000 -d 15 /dev/null \
+        >"$temp_dir/death-gadget-capture.log" 2>&1 &
+    gadget_capture_pid=$!
+    aplay -q --fatal-errors -D "hw:${gadget_card_number},0" -t raw \
+        -f S16_LE -c 2 -r 48000 -d 15 /dev/zero \
+        >"$temp_dir/death-gadget-playback.log" 2>&1 &
+    gadget_playback_pid=$!
+    # timeout owns and kills the privileged HID helper process, not just sudo.
+    # The caller deliberately owns the log; sudo applies only to the HID node.
+    # shellcheck disable=SC2024
+    sudo timeout --foreground --signal=KILL 1s \
+        "$helper" exercise --gadget "$hidg_node" --host "$hidraw_node" \
+        --reports 30000 >"$temp_dir/death-hid.log" 2>&1 &
+    hid_pid=$!
+
+    wait_for 'process-death full-duplex ISO URBs' host_audio_urbs_present
+    wait_for 'process-death HID helper' process_running "$hid_pid"
+    start_urb_monitor
+    dead_gadget_capture=$gadget_capture_pid
+    dead_gadget_playback=$gadget_playback_pid
+    dead_hid=$hid_pid
+    kill_process_abruptly "$dead_gadget_capture" 'killed gadget capture'
+    kill_process_abruptly "$dead_gadget_playback" 'killed gadget playback'
+    gadget_capture_pid=
+    gadget_playback_pid=
+    wait_expected_process_exit "$dead_hid" 'timed-out HID helper'
+    hid_pid=
+
+    process_running "$host_capture_pid"
+    process_running "$host_playback_pid"
+    udc_is_configured
+    path_exists "$usb_device"
+    # The caller deliberately owns the log; sudo applies only to the HID node.
+    # shellcheck disable=SC2024
+    sudo "$helper" drain-output --gadget "$hidg_node" --idle-milliseconds 100 \
+        >"$temp_dir/drain-hid.log" 2>&1
+    cat "$temp_dir/drain-hid.log"
+
+    timeout --signal=TERM 5s \
+        arecord -q --fatal-errors -D "hw:${gadget_card_number},0" -t raw \
+        -f S16_LE -c 4 -r 48000 -d 1 /dev/null \
+        >"$temp_dir/restart-gadget-capture.log" 2>&1 &
+    gadget_capture_pid=$!
+    timeout --signal=TERM 5s \
+        aplay -q --fatal-errors -D "hw:${gadget_card_number},0" -t raw \
+        -f S16_LE -c 2 -r 48000 -d 1 /dev/zero \
+        >"$temp_dir/restart-gadget-playback.log" 2>&1 &
+    gadget_playback_pid=$!
+    # The caller deliberately owns the log; sudo applies only to the HID node.
+    # shellcheck disable=SC2024
+    sudo "$helper" exercise --gadget "$hidg_node" --host "$hidraw_node" \
+        --reports 256 >"$temp_dir/restart-hid.log" 2>&1 &
+    hid_pid=$!
+
+    wait_logged_process "$gadget_capture_pid" 'restarted gadget capture' \
+        "$temp_dir/restart-gadget-capture.log"
+    gadget_capture_pid=
+    wait_logged_process "$gadget_playback_pid" 'restarted gadget playback' \
+        "$temp_dir/restart-gadget-playback.log"
+    gadget_playback_pid=
+    wait_logged_process "$hid_pid" 'restarted HID transport' \
+        "$temp_dir/restart-hid.log"
+    hid_pid=
+    process_running "$host_capture_pid"
+    process_running "$host_playback_pid"
+    stop_urb_monitor
+    stop_process "$host_capture_pid"
+    stop_process "$host_playback_pid"
+    host_capture_pid=
+    host_playback_pid=
+    wait_for 'audio URB retirement after process recovery' host_audio_urbs_absent
+    printf 'gadget PCM and HID processes recovered after forced death\n'
+}
+
+run_active_unbind_recovery() {
+    local old_gadget_card=$gadget_card
+    local old_hidg_class=$hidg_class
+    local old_host_card=$host_card
+    local old_host_capture
+    local old_host_playback
+    local old_gadget_capture
+    local old_gadget_playback
+    local old_hid
+
+    arecord -q --fatal-errors -D "hw:${host_card_number},0" -t raw \
+        -f S16_LE -c 2 -r 48000 -d 15 /dev/null \
+        >"$temp_dir/unbind-host-capture.log" 2>&1 &
+    host_capture_pid=$!
+    old_host_capture=$host_capture_pid
+    aplay -q --fatal-errors -D "hw:${host_card_number},0" -t raw \
+        -f S16_LE -c 4 -r 48000 -d 15 /dev/zero \
+        >"$temp_dir/unbind-host-playback.log" 2>&1 &
+    host_playback_pid=$!
+    old_host_playback=$host_playback_pid
+    arecord -q --fatal-errors -D "hw:${gadget_card_number},0" -t raw \
+        -f S16_LE -c 4 -r 48000 -d 15 /dev/null \
+        >"$temp_dir/unbind-gadget-capture.log" 2>&1 &
+    gadget_capture_pid=$!
+    old_gadget_capture=$gadget_capture_pid
+    aplay -q --fatal-errors -D "hw:${gadget_card_number},0" -t raw \
+        -f S16_LE -c 2 -r 48000 -d 15 /dev/zero \
+        >"$temp_dir/unbind-gadget-playback.log" 2>&1 &
+    gadget_playback_pid=$!
+    old_gadget_playback=$gadget_playback_pid
+    # The caller deliberately owns the log; sudo applies only to the HID node.
+    # shellcheck disable=SC2024
+    sudo "$helper" exercise --gadget "$hidg_node" --host "$hidraw_node" \
+        --reports 30000 >"$temp_dir/unbind-hid.log" 2>&1 &
+    hid_pid=$!
+    old_hid=$hid_pid
+
+    wait_for 'active-unbind full-duplex ISO URBs' host_audio_urbs_present
+    write_attr "$gadget/UDC" ''
+    assert_attr "$connect_ready" 0 'connection gate after active unbind'
+    wait_for 'host USB removal after active unbind' path_absent "$usb_device"
+    wait_for 'host ALSA removal after active unbind' path_absent "$old_host_card"
+    wait_for 'gadget ALSA removal after active unbind' path_absent "$old_gadget_card"
+    wait_for 'gadget HID removal after active unbind' path_absent "$old_hidg_class"
+    wait_for 'detached UDC after active unbind' udc_is_detached
+    wait_expected_process_exit "$old_host_capture" 'host capture after active unbind'
+    wait_expected_process_exit "$old_host_playback" 'host playback after active unbind'
+    wait_expected_process_exit "$old_gadget_capture" 'gadget capture after active unbind'
+    wait_expected_process_exit "$old_gadget_playback" 'gadget playback after active unbind'
+    wait_expected_process_exit "$old_hid" 'HID helper after active unbind'
+    host_capture_pid=
+    host_playback_pid=
+    gadget_capture_pid=
+    gadget_playback_pid=
+    hid_pid=
+    gadget_card=
+    gadget_card_number=
+    host_card=
+    host_card_number=
+    hid_device=
+    hidraw_node=
+    hidg_node=
+    hidg_class=
+
+    bind_fixture active-unbind
+    run_short_smoke active-unbind-recovery
+    printf 'active composite unbind completed every blocked process and rebound cleanly\n'
+}
+
+run_system_suspend_recovery() {
+    ((system_suspend_seconds > 0)) || return 0
+
+    run_short_smoke pre-suspend
+    sudo rtcwake -m mem -s "$system_suspend_seconds"
+    wait_for 'project root bus after system resume' find_project_root
+    wait_for 'project UDC after system resume' path_exists "$udc_class"
+    assert_attr "$connect_ready" 1 'connection gate after system resume'
+    wait_for 'host USB device after system resume' path_exists "$usb_device"
+    wait_for 'configured project UDC after system resume' udc_is_configured
+    udevadm settle --timeout=5
+    verify_enumerated_device system-resume
+    run_short_smoke post-suspend
+    printf 'system suspend/resume preserved and resumed the composite device\n'
+}
+
+run_controller_rebind_recovery() {
+    local old_root="/sys/bus/usb/devices/usb$root_bus"
+
+    write_attr "$udc_driver/unbind" "$udc_name"
+    wait_for 'project UDC removal during driver recovery' path_absent "$udc_class"
+    wait_for 'UDC control removal during driver recovery' path_absent "$connect_ready"
+    [[ -z $(< "$gadget/UDC") ]]
+    write_attr "$hcd_driver/unbind" ds5bridge-vhci-hcd.0
+    wait_for 'project root removal during driver recovery' path_absent "$old_root"
+    path_absent "$hcd_device/driver"
+
+    write_attr "$hcd_driver/bind" ds5bridge-vhci-hcd.0
+    wait_for 'project HCD rebind' path_exists "$hcd_device/driver"
+    wait_for 'project root recreation' find_project_root
+    write_attr "$udc_driver/bind" "$udc_name"
+    wait_for 'project UDC rebind' path_exists "$udc_class"
+    wait_for 'UDC control recreation' path_exists "$connect_ready"
+    wait_for 'detached rebound project UDC' udc_is_detached
+    assert_attr "$connect_ready" 0 'rebound connection gate'
+
+    bind_fixture controller-rebind
+    run_short_smoke controller-rebind
+    unbind_fixture
+    printf 'HCD and UDC drivers removed and reprobed without reloading the module\n'
+}
+
 bind_fixture 1
 run_full_duplex
 run_cancellation_isolation
 run_disconnect
-unbind_fixture
+if [[ $recovery == true ]]; then
+    run_userspace_death_recovery
+    run_active_unbind_recovery
+    run_system_suspend_recovery
+    unbind_fixture
+    run_controller_rebind_recovery
+else
+    unbind_fixture
+fi
 
 for ((cycle = 2; cycle <= cycles; cycle++)); do
     bind_fixture "$cycle"
@@ -1175,7 +1441,8 @@ for resource in \
     "$hcd_driver" "$udc_driver" "$udc_class" \
     "/sys/bus/usb/devices/usb$root_bus" "$gadget" "$rejection_gadget"; do
     [[ ! -e $resource && ! -L $resource ]] || {
-        printf 'owned resource remained after Stage 6 teardown: %s\n' "$resource" >&2
+        printf 'owned resource remained after Stage %d teardown: %s\n' \
+            "$test_stage" "$resource" >&2
         exit 1
     }
 done
@@ -1202,5 +1469,10 @@ else
     }
 fi
 
-printf 'Stage 6 full duplex passed: %d seconds exact PCM+HID and %d bind/stream/unbind cycles on %s\n' \
-    "$seconds" "$cycles" "$running_release"
+if [[ $recovery == true ]]; then
+    printf 'Stage 7 recovery passed after Stage 6 exact transport: %d seconds, %d cycles on %s\n' \
+        "$seconds" "$cycles" "$running_release"
+else
+    printf 'Stage 6 full duplex passed: %d seconds exact PCM+HID and %d bind/stream/unbind cycles on %s\n' \
+        "$seconds" "$cycles" "$running_release"
+fi
