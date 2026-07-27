@@ -132,8 +132,7 @@ gadgets, including `ds5bridge_probe`, are not bound, edited or removed.
 
 The fixture's `1d6b:0104` identity is intentional. Do not substitute
 `054c:0ce6`: this test does not supply valid per-controller DualSense feature
-data. UAC1 is also excluded because the current module has no isochronous
-transport.
+data. UAC1 is excluded because audio is outside the Stage 2 contract.
 
 ## Testing Stage 3 HID
 
@@ -171,6 +170,42 @@ The script writes the gadget's `UDC` first so `usb_f_hid` creates
 to zero and remove the host USB, HID, hidraw and gadget HID nodes. The fixture
 uses `1d6b:0105`; passing it proves generic HID transport, not native Sony
 identity.
+
+## Testing Stage 4 ISO OUT
+
+The Stage 4 fixture is an adaptive UAC2 playback device used only to qualify
+the class-independent ISO transport. It is not the final DualSense UAC1
+function. A short smoke test is:
+
+```sh
+./scripts/kernel/test-iso-out.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 2 \
+  --cycles 1
+```
+
+The mandatory development acceptance run uses 60 seconds of exact PCM and ten
+bind/stream/unbind cycles:
+
+```sh
+./scripts/kernel/test-iso-out.sh \
+  --target steamos-3.8-neptune-616-drm-exec-x86_64 \
+  --seconds 60 \
+  --cycles 10
+```
+
+The script identifies both ALSA cards through owned sysfs ancestry, starts host
+playback before gadget capture has a clock, and compares a continuous captured
+region against deterministic four-channel `S16_LE` source bytes. It temporarily
+stops only the user audio units that were active and restores exactly those
+units during cleanup. It does not change PipeWire configuration, the immutable
+SteamOS image, `ds5bridge_probe` or a pre-existing `dummy_hcd`.
+
+Deliberately closing the readiness gate during active playback can make
+`snd-usb-audio` log `Unable to submit urb ... -19` and
+`usb_set_interface failed (-19)` while it observes the forced unplug. Those
+two `-ENODEV` teardown diagnostics are expected only beside that test's USB
+disconnect. Any other transfer, ALSA or enumeration error fails the log audit.
 
 ## Staged development loop
 

@@ -24,7 +24,8 @@
  * Having this all in one kernel can help some stages of development,
  * bypassing some hardware (and driver) issues.  UML could help too.
  *
- * Note: The emulation does not include isochronous transfers!
+ * Stage 4 includes high-speed isochronous OUT transfers.  Isochronous IN is
+ * deliberately withheld until its packet semantics are implemented.
  */
 
 #include <linux/module.h>
@@ -190,8 +191,8 @@ static const struct {
 		.caps = _caps, \
 	}
 
-/* we don't provide isochronous endpoints since we don't support them */
 #define TYPE_BULK_OR_INT	(USB_EP_CAPS_TYPE_BULK | USB_EP_CAPS_TYPE_INT)
+#define TYPE_BULK_INT_OR_ISO	(TYPE_BULK_OR_INT | USB_EP_CAPS_TYPE_ISO)
 
 	/* everyone has ep0 */
 	EP_INFO(ep0name,
@@ -242,7 +243,7 @@ static const struct {
 
 	/* and now some generic EPs so we have enough in multi config */
 	EP_INFO("ep-aout",
-		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_OUT)),
+		USB_EP_CAPS(TYPE_BULK_INT_OR_ISO, USB_EP_CAPS_DIR_OUT)),
 	EP_INFO("ep-bin",
 		USB_EP_CAPS(TYPE_BULK_OR_INT, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep-cout",
@@ -282,6 +283,7 @@ struct urbp {
 	struct list_head	urbp_list;
 	struct sg_mapping_iter	miter;
 	u64			next_uframe;
+	u32			iso_packet;
 	u32			miter_started;
 };
 
@@ -681,6 +683,10 @@ static int ds5bridge_enable(struct usb_ep *_ep,
 		if (strstr(ep->ep.name, "-bulk")
 				|| strstr(ep->ep.name, "-int"))
 			goto done;
+		if (!desc->bInterval || desc->bInterval > 16)
+			goto done;
+		if (usb_endpoint_maxp_mult(desc) != 1)
+			goto done;
 		/* real hardware might not handle all packet sizes */
 		switch (dum->gadget.speed) {
 		case USB_SPEED_SUPER:
@@ -893,6 +899,8 @@ ds5bridge_set_halt_and_wedge(struct usb_ep *_ep, int value, int wedged)
 	dum = ep_to_ds5bridge(ep);
 	if (!dum->driver)
 		return -ESHUTDOWN;
+	if (ep->desc && usb_endpoint_xfer_isoc(ep->desc))
+		return -EOPNOTSUPP;
 	if (!value)
 		ep->halted = ep->wedged = 0;
 	else if (ep->desc && (ep->desc->bEndpointAddress & USB_DIR_IN) &&
@@ -991,16 +999,20 @@ static int ds5bridge_pullup(struct usb_gadget *_gadget, int value)
 	struct ds5bridge_hcd *dum_hcd;
 	struct ds5bridge	*dum;
 	unsigned long	flags;
+	bool disconnect;
 
 	dum = gadget_dev_to_ds5bridge(&_gadget->dev);
 	dum_hcd = gadget_to_ds5bridge_hcd(_gadget);
 
 	spin_lock_irqsave(&dum->lock, flags);
+	disconnect = !value && dum->pullup;
 	dum->pullup_requested = (value != 0);
 	if (!value)
 		dum->connect_ready = 0;
 	dum->pullup = dum->pullup_requested && dum->connect_ready;
 	set_link_state(dum_hcd);
+	if (disconnect)
+		stop_activity(dum);
 	if (value == 0) {
 		/*
 		 * Emulate synchronize_irq(): wait for callbacks to finish.
@@ -1095,6 +1107,7 @@ static ssize_t connect_ready_store(struct device *dev,
 	struct ds5bridge_hcd *dum_hcd;
 	unsigned long flags;
 	bool ready;
+	bool disconnect;
 	int rc;
 
 	rc = kstrtobool(buf, &ready);
@@ -1107,9 +1120,12 @@ static ssize_t connect_ready_store(struct device *dev,
 		spin_unlock_irqrestore(&dum->lock, flags);
 		return -ENODEV;
 	}
+	disconnect = !ready && dum->pullup;
 	dum->connect_ready = ready;
 	dum->pullup = dum->pullup_requested && dum->connect_ready;
 	set_link_state(dum_hcd);
+	if (disconnect)
+		stop_activity(dum);
 	spin_unlock_irqrestore(&dum->lock, flags);
 
 	if (!ready)
@@ -1427,7 +1443,22 @@ static int ds5bridge_validate_stream(struct ds5bridge_hcd *dum_hcd, struct urb *
 	return 0;
 }
 
-static u32 ds5bridge_interrupt_interval_uframes(const struct urb *urb)
+static u32 ds5bridge_urb_ep_index(struct urb *urb)
+{
+	u32 index = usb_pipeendpoint(urb->pipe) << 1;
+
+	if (usb_urb_dir_in(urb))
+		index |= 1;
+	return index;
+}
+
+static bool ds5bridge_is_periodic_urb(const struct urb *urb)
+{
+	return usb_pipetype(urb->pipe) == PIPE_INTERRUPT ||
+	       usb_pipetype(urb->pipe) == PIPE_ISOCHRONOUS;
+}
+
+static u32 ds5bridge_periodic_interval_uframes(const struct urb *urb)
 {
 	switch (urb->dev->speed) {
 	case USB_SPEED_SUPER_PLUS:
@@ -1435,62 +1466,130 @@ static u32 ds5bridge_interrupt_interval_uframes(const struct urb *urb)
 	case USB_SPEED_HIGH:
 		return urb->interval;
 	case USB_SPEED_FULL:
-	case USB_SPEED_LOW:
 		return urb->interval * 8;
+	case USB_SPEED_LOW:
+		if (usb_pipetype(urb->pipe) == PIPE_INTERRUPT)
+			return urb->interval * 8;
+		return 0;
 	default:
 		return 0;
 	}
 }
 
+static void ds5bridge_set_iso_start_frame(struct urb *urb, u64 uframe)
+{
+	if (urb->dev->speed == USB_SPEED_FULL)
+		urb->start_frame = (uframe >> 3) & 0x7ff;
+	else
+		urb->start_frame = uframe & 0x3fff;
+}
+
 /* Caller holds dum->lock. */
-static int ds5bridge_prepare_interrupt_urb(struct ds5bridge_hcd *dum_hcd,
+static bool ds5bridge_periodic_ep_active(struct ds5bridge_hcd *dum_hcd,
+		u32 index)
+{
+	struct urbp *iter;
+
+	list_for_each_entry(iter, &dum_hcd->urbp_list, urbp_list) {
+		if (ds5bridge_is_periodic_urb(iter->urb) &&
+		    ds5bridge_urb_ep_index(iter->urb) == index)
+			return true;
+	}
+	return false;
+}
+
+static int ds5bridge_validate_iso_urb(struct urb *urb)
+{
+	u32 max_packet;
+	int i;
+
+	if (usb_urb_dir_in(urb))
+		return -EOPNOTSUPP;
+	if (urb->number_of_packets <= 0 || urb->num_sgs)
+		return -EINVAL;
+
+	max_packet = usb_endpoint_maxp(&urb->ep->desc);
+	max_packet *= usb_endpoint_maxp_mult(&urb->ep->desc);
+	if (!max_packet)
+		return -EINVAL;
+
+	urb->actual_length = 0;
+	urb->error_count = 0;
+	for (i = 0; i < urb->number_of_packets; i++) {
+		struct usb_iso_packet_descriptor *packet;
+
+		packet = &urb->iso_frame_desc[i];
+		if (packet->length > max_packet ||
+		    packet->offset > urb->transfer_buffer_length ||
+		    packet->length > urb->transfer_buffer_length - packet->offset)
+			return -EINVAL;
+		packet->actual_length = 0;
+		packet->status = -EXDEV;
+	}
+
+	return 0;
+}
+
+/* Caller holds dum->lock. */
+static int ds5bridge_prepare_periodic_urb(struct ds5bridge_hcd *dum_hcd,
 		struct urbp *urbp)
 {
 	struct urb *urb = urbp->urb;
 	struct ds5bridge_periodic_ep *periodic_ep;
+	bool active;
 	u32 index, interval;
 	u64 now;
+	int rc;
 
-	if (usb_pipetype(urb->pipe) != PIPE_INTERRUPT)
+	if (!ds5bridge_is_periodic_urb(urb))
 		return 0;
 
-	interval = ds5bridge_interrupt_interval_uframes(urb);
-	if (!interval)
+	interval = ds5bridge_periodic_interval_uframes(urb);
+	if (!interval || !is_power_of_2(interval))
 		return -EINVAL;
 
-	index = usb_pipeendpoint(urb->pipe) << 1;
-	if (usb_urb_dir_in(urb))
-		index |= 1;
+	if (usb_pipetype(urb->pipe) == PIPE_ISOCHRONOUS) {
+		rc = ds5bridge_validate_iso_urb(urb);
+		if (rc)
+			return rc;
+	}
+
+	index = ds5bridge_urb_ep_index(urb);
 	if (WARN_ON_ONCE(index >= DS5BRIDGE_PERIODIC_EP_COUNT))
 		return -EINVAL;
 
 	now = ds5bridge_now_uframe();
 	periodic_ep = &dum_hcd->periodic_ep[index];
+	active = ds5bridge_periodic_ep_active(dum_hcd, index);
 	if (periodic_ep->interval_uframes != interval) {
+		if (active)
+			return -EINVAL;
 		periodic_ep->interval_uframes = interval;
 		periodic_ep->next_uframe = now + interval;
-	} else {
+	} else if (!active) {
 		periodic_ep->next_uframe = ds5bridge_next_periodic_uframe(
 				periodic_ep->next_uframe, interval, now);
 	}
 
 	urbp->next_uframe = periodic_ep->next_uframe;
+	if (usb_pipetype(urb->pipe) == PIPE_ISOCHRONOUS)
+		ds5bridge_set_iso_start_frame(urb, urbp->next_uframe);
 	return 0;
 }
 
 /* Caller holds dum->lock. */
-static u64 ds5bridge_interrupt_deadline(struct ds5bridge_hcd *dum_hcd,
+static u64 ds5bridge_periodic_deadline(struct ds5bridge_hcd *dum_hcd,
 		struct urbp *urbp)
 {
 	struct urb *urb = urbp->urb;
 	struct ds5bridge_periodic_ep *periodic_ep;
-	u32 index = usb_pipeendpoint(urb->pipe) << 1;
+	u32 index = ds5bridge_urb_ep_index(urb);
 
-	if (usb_urb_dir_in(urb))
-		index |= 1;
 	periodic_ep = &dum_hcd->periodic_ep[index];
 	urbp->next_uframe = max(urbp->next_uframe,
 				  periodic_ep->next_uframe);
+	if (usb_pipetype(urb->pipe) == PIPE_ISOCHRONOUS && !urbp->iso_packet)
+		ds5bridge_set_iso_start_frame(urb, urbp->next_uframe);
 	return urbp->next_uframe;
 }
 
@@ -1500,12 +1599,10 @@ static void ds5bridge_advance_interrupt(struct ds5bridge_hcd *dum_hcd,
 {
 	struct urb *urb = urbp->urb;
 	struct ds5bridge_periodic_ep *periodic_ep;
-	u32 index = usb_pipeendpoint(urb->pipe) << 1;
+	u32 index = ds5bridge_urb_ep_index(urb);
 	u32 interval;
 	u64 next;
 
-	if (usb_urb_dir_in(urb))
-		index |= 1;
 	periodic_ep = &dum_hcd->periodic_ep[index];
 	interval = periodic_ep->interval_uframes;
 	next = max(urbp->next_uframe, periodic_ep->next_uframe) + interval;
@@ -1530,6 +1627,7 @@ static int ds5bridge_urb_enqueue(
 	urbp->urb = urb;
 	urbp->miter_started = 0;
 	urbp->next_uframe = 0;
+	urbp->iso_packet = 0;
 
 	dum_hcd = hcd_to_ds5bridge_hcd(hcd);
 	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
@@ -1539,7 +1637,7 @@ static int ds5bridge_urb_enqueue(
 		kfree(urbp);
 		goto done;
 	}
-	rc = ds5bridge_prepare_interrupt_urb(dum_hcd, urbp);
+	rc = ds5bridge_prepare_periodic_urb(dum_hcd, urbp);
 	if (rc) {
 		kfree(urbp);
 		goto done;
@@ -1564,8 +1662,8 @@ static int ds5bridge_urb_enqueue(
 	if (usb_pipetype(urb->pipe) == PIPE_CONTROL)
 		urb->error_count = 1;		/* mark as a new urb */
 
-	/* Kick the scheduler; interrupt URBs wait for their reserved poll slot. */
-	if (usb_pipetype(urb->pipe) == PIPE_INTERRUPT)
+	/* Periodic URBs wait for their reserved service slot. */
+	if (ds5bridge_is_periodic_urb(urb))
 		ds5bridge_schedule_timer(dum_hcd,
 			ds5bridge_uframe_deadline_ns(urbp->next_uframe));
 	else
@@ -1795,6 +1893,109 @@ top:
 			goto top;
 	}
 	return sent;
+}
+
+/* Caller holds dum->lock. */
+static void ds5bridge_advance_iso(struct ds5bridge_hcd *dum_hcd,
+		struct urbp *urbp, u32 packets)
+{
+	struct ds5bridge_periodic_ep *periodic_ep;
+	u32 index = ds5bridge_urb_ep_index(urbp->urb);
+	u32 interval;
+	u64 next;
+
+	periodic_ep = &dum_hcd->periodic_ep[index];
+	interval = periodic_ep->interval_uframes;
+	next = max(urbp->next_uframe, periodic_ep->next_uframe);
+	next += (u64)packets * interval;
+	periodic_ep->next_uframe = next;
+	urbp->next_uframe = next;
+}
+
+/*
+ * Consume expired descriptors without replaying old audio in a burst, then
+ * transfer at most the newest due packet.  Caller holds dum->lock.
+ */
+static int ds5bridge_transfer_iso_out(struct ds5bridge_hcd *dum_hcd,
+		struct urbp *urbp, struct ds5bridge_ep *ep, u64 now_uframe,
+		int *status)
+{
+	struct ds5bridge *dum = dum_hcd->dum;
+	struct ds5bridge_periodic_ep *periodic_ep;
+	struct ds5bridge_request *req = NULL;
+	struct usb_iso_packet_descriptor *packet;
+	struct urb *urb = urbp->urb;
+	u32 index = ds5bridge_urb_ep_index(urb);
+	u32 copied = 0;
+	u32 missed;
+	u32 remaining;
+	u64 late_slots;
+
+	periodic_ep = &dum_hcd->periodic_ep[index];
+	late_slots = div64_u64(now_uframe - urbp->next_uframe,
+				 periodic_ep->interval_uframes);
+	remaining = urb->number_of_packets - urbp->iso_packet;
+	missed = min_t(u64, late_slots, remaining);
+	while (missed--) {
+		packet = &urb->iso_frame_desc[urbp->iso_packet++];
+		packet->actual_length = 0;
+		packet->status = -EXDEV;
+		urb->error_count++;
+		ds5bridge_advance_iso(dum_hcd, urbp, 1);
+	}
+
+	if (urbp->iso_packet == urb->number_of_packets) {
+		*status = 0;
+		return 0;
+	}
+
+	packet = &urb->iso_frame_desc[urbp->iso_packet++];
+	packet->actual_length = 0;
+	if (!packet->length) {
+		packet->status = 0;
+	} else if (list_empty(&ep->queue)) {
+		packet->status = -EXDEV;
+		urb->error_count++;
+	} else {
+		u32 request_remaining;
+
+		req = list_first_entry(&ep->queue, struct ds5bridge_request,
+				       queue);
+		if (WARN_ON_ONCE(req->req.actual > req->req.length))
+			request_remaining = 0;
+		else
+			request_remaining = req->req.length - req->req.actual;
+		copied = min(packet->length, request_remaining);
+		if (copied)
+			memcpy(req->req.buf + req->req.actual,
+			       urb->transfer_buffer + packet->offset, copied);
+
+		req->req.actual += copied;
+		packet->actual_length = copied;
+		urb->actual_length += copied;
+		if (copied == packet->length) {
+			packet->status = 0;
+			req->req.status = 0;
+		} else {
+			packet->status = -EOVERFLOW;
+			req->req.status = -EOVERFLOW;
+			urb->error_count++;
+		}
+		list_del_init(&req->queue);
+		ep->last_io = jiffies;
+	}
+
+	ds5bridge_advance_iso(dum_hcd, urbp, 1);
+	if (urbp->iso_packet == urb->number_of_packets)
+		*status = 0;
+
+	if (req) {
+		spin_unlock(&dum->lock);
+		usb_gadget_giveback_request(&ep->ep, &req->req);
+		spin_lock(&dum->lock);
+	}
+
+	return copied;
 }
 
 static int periodic_bytes(struct ds5bridge *dum, struct ds5bridge_ep *ep)
@@ -2103,9 +2304,9 @@ restart:
 		u8			address;
 		struct ds5bridge_ep		*ep = NULL;
 		int			status = -EINPROGRESS;
-		bool			interrupt;
+		bool			periodic;
 		u64			now_uframe;
-		u64			interrupt_uframe;
+		u64			periodic_uframe;
 
 		/* stop when we reach URBs queued after the timer interrupt */
 		if (urbp == dum_hcd->next_frame_urbp)
@@ -2141,14 +2342,14 @@ restart:
 		if (ep->already_seen)
 			continue;
 		ep->already_seen = 1;
-		interrupt = usb_pipetype(urb->pipe) == PIPE_INTERRUPT;
-		if (interrupt) {
+		periodic = ds5bridge_is_periodic_urb(urb);
+		if (periodic) {
 			now_uframe = ds5bridge_now_uframe();
-			interrupt_uframe = ds5bridge_interrupt_deadline(
+			periodic_uframe = ds5bridge_periodic_deadline(
 					dum_hcd, urbp);
-			if (now_uframe < interrupt_uframe) {
+			if (now_uframe < periodic_uframe) {
 				next_deadline_ns = min(next_deadline_ns,
-					ds5bridge_uframe_deadline_ns(interrupt_uframe));
+					ds5bridge_uframe_deadline_ns(periodic_uframe));
 				continue;
 			}
 		}
@@ -2231,17 +2432,13 @@ restart:
 		limit = total;
 		switch (usb_pipetype(urb->pipe)) {
 		case PIPE_ISOCHRONOUS:
-			/*
-			 * We don't support isochronous.  But if we did,
-			 * here are some of the issues we'd have to face:
-			 *
-			 * Is it urb->interval since the last xfer?
-			 * Use urb->iso_frame_desc[i].
-			 * Complete whether or not ep has requests queued.
-			 * Report random errors, to debug drivers.
-			 */
 			limit = max(limit, periodic_bytes(dum, ep));
-			status = -EINVAL;	/* fail all xfers */
+			ep->last_io = jiffies;
+			total -= ds5bridge_transfer_iso_out(dum_hcd, urbp, ep,
+					now_uframe, &status);
+			if (status == -EINPROGRESS)
+				next_deadline_ns = min(next_deadline_ns,
+					ds5bridge_uframe_deadline_ns(urbp->next_uframe));
 			break;
 
 		case PIPE_INTERRUPT:

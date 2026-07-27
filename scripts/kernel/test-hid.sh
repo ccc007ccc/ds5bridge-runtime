@@ -275,10 +275,11 @@ module="$output_root/$target_id/ds5bridge_vhci.ko"
     printf 'HID test requires module ABI 1\n' >&2
     exit 1
 }
-[[ $(modinfo -F ds5bridge_stage "$module") == 3 ]] || {
-    printf 'HID test requires implementation Stage 3\n' >&2
+module_stage=$(modinfo -F ds5bridge_stage "$module")
+if [[ ! $module_stage =~ ^[0-9]+$ ]] || ((module_stage < 3)); then
+    printf 'HID test requires implementation Stage 3 or later\n' >&2
     exit 1
-}
+fi
 
 sudo -v
 if [[ ! -d /sys/module/udc_core ]]; then

@@ -6,20 +6,21 @@ has its own build, review and release gates while the userspace protocol code
 can evolve atomically with it.
 
 The first module is a GPL module named `ds5bridge_vhci`. It registers a paired
-virtual USB host/device controller and will eventually add high-speed
-isochronous support. The Bluetooth protocol, Opus codec and DualSense policy
-remain in userspace.
+virtual USB host/device controller and supports high-speed isochronous OUT.
+Isochronous IN remains a later stage. The Bluetooth protocol, Opus codec and
+DualSense policy remain in userspace.
 
-The current source is Stage 3. It registers one high-speed HCD and UDC under
-project-specific names, carries EP0 plus scheduled interrupt IN/OUT traffic,
-and exposes a connection-readiness gate so userspace can prime synchronous HID
-feature reports before host enumeration. The fixed non-Sony contracts are
-documented in `docs/kernel/STAGE2_ENUMERATION.md` and
-`docs/kernel/STAGE3_HID.md`. Stage 3 proves generic HID transport; it does not
-yet claim native Sony identity or USB audio compatibility. The controller
-derives from the exact Linux v6.16.12 `dummy_hcd` source recorded in
-`UPSTREAM.md`. Every transport feature is added only after the preceding
-lifecycle and race tests pass.
+The current source is Stage 4. It registers one high-speed HCD and UDC under
+project-specific names, carries EP0 plus scheduled interrupt IN/OUT and ISO OUT
+traffic, and exposes a connection-readiness gate so userspace can prime
+synchronous HID feature reports before host enumeration. The fixed non-Sony
+contracts are documented in `docs/kernel/STAGE2_ENUMERATION.md`,
+`docs/kernel/STAGE3_HID.md` and `docs/kernel/STAGE4_ISO_OUT.md`. Stage 4 proves
+generic HID and four-channel audio transport; it does not yet claim native Sony
+identity, native UAC1 descriptors or ISO IN. The controller derives from the
+exact Linux v6.16.12 `dummy_hcd` source recorded in `UPSTREAM.md`. Every
+transport feature is added only after the preceding lifecycle and race tests
+pass.
 
 ## Build entry points
 
@@ -50,5 +51,7 @@ the integration gates described in `docs/kernel/MODULE_ARCHITECTURE.md`.
   descriptor hashes, EP0 trace and cleanup acceptance contract.
 * `docs/kernel/STAGE3_HID.md` fixes interrupt scheduling, feature-report,
   full-duplex HID and cancellation acceptance contracts.
+* `docs/kernel/STAGE4_ISO_OUT.md` fixes four-channel ISO OUT scheduling, ALSA
+  round-trip and missed-packet acceptance contracts.
 * `kernel/UPSTREAM.md` fixes the inherited Linux source identity, licensing,
   SteamOS cross-check and maintained project delta.

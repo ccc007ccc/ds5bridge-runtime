@@ -39,7 +39,7 @@ the external build still uses Valve's exact headers and compiler.
 
 ## Maintained differences
 
-The maintained Stage 3 delta is deliberately bounded:
+The maintained Stage 4 delta is deliberately bounded:
 
 * all `dummy`/`DUMMY` identifiers are namespaced as `ds5bridge`/`DS5BRIDGE`;
 * platform driver, platform device, UDC and host-controller names are unique,
@@ -58,11 +58,15 @@ The maintained Stage 3 delta is deliberately bounded:
   create `/dev/hidgN` before the virtual root-hub connection becomes visible;
 * disconnect explicitly returns the UDC state to `not attached`, correcting
   the inherited stale `configured` sysfs state after gadget unbind, and resets
-  the connection gate for the next bind.
+  the connection gate for the next bind;
+* closing an active connection completes queued gadget requests with
+  `-ESHUTDOWN` before removing the virtual device;
+* Stage 4 generalizes the absolute periodic scheduler and implements bounded
+  high-speed ISO OUT packet transfer, missed-slot reporting and cancellation.
 
-Only the fixed non-Sony Stage 2 and Stage 3 fixtures are permitted during
-current tests. Native Sony identity and isochronous endpoint advertisement and
-transfer support are still absent.
+Only the fixed non-Sony Stage 2, Stage 3 and Stage 4 fixtures are permitted
+during current tests. Native Sony identity, native UAC1 composition and
+isochronous IN support are still absent.
 
 ## Updating the baseline
 

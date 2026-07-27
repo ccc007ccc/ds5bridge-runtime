@@ -29,12 +29,14 @@ scripts/kernel/
   test-load.sh                 explicit matching-host smoke test
   test-enumeration.sh          Stage 2 EP0 and lifecycle qualification
   test-hid.sh                  Stage 3 HID transport qualification
+  test-iso-out.sh              Stage 4 ISO OUT transport qualification
 docs/kernel/
   REPOSITORY_AND_RELEASES.md   this document
   MODULE_ARCHITECTURE.md       driver design and implementation gates
   LOCAL_DEVELOPMENT.md         local build and test procedure
   STAGE2_ENUMERATION.md        fixed EP0 enumeration contract
   STAGE3_HID.md                fixed interrupt HID contract
+  STAGE4_ISO_OUT.md            fixed four-channel ISO OUT contract
 .github/workflows/
   kernel-ci.yml                unprivileged compile/reproducibility CI
 ```

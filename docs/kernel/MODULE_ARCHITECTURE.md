@@ -57,16 +57,24 @@ added behind isolated transfer and scheduler functions. This makes upstream
 security fixes reviewable as a diff instead of producing a new USB lifecycle
 from memory.
 
-Stage 3 is implemented. The renamed HCD and UDC retain the lifecycle and
+Stage 4 is implemented. The renamed HCD and UDC retain the lifecycle and
 failure injection contracts, while an absolute monotonic scheduler carries
-interrupt IN and OUT at the endpoint's requested interval. The Stage 2
-descriptor/EP0 contract and Stage 3 HID contract are fixed in
+interrupt IN/OUT and high-speed ISO OUT at each endpoint's requested interval.
+The Stage 2 descriptor/EP0 and Stage 3 HID contracts are fixed in
 `docs/kernel/STAGE2_ENUMERATION.md` and `docs/kernel/STAGE3_HID.md`.
+
+Stage 4's controller contract is fixed in
+`docs/kernel/STAGE4_ISO_OUT.md`. The in-tree v6.16 UAC1 gadget function has a
+fixed 200-byte endpoint limit and cannot carry the native 392-byte
+four-channel endpoint. Stage 4 therefore uses an adaptive UAC2 OUT fixture to
+prove the class-independent 4-channel ISO transport. This does not change the
+final UAC1 topology: a later project-owned gadget function must reproduce the
+recorded native descriptors before Sony identity is enabled.
 
 ## Target host-visible topology
 
-The following is the final topology, not the Stage 3 fixture. Sony identity and
-the UAC1 interfaces remain gated behind later HID and isochronous stages.
+The following is the final topology, not the Stage 4 fixture. Sony identity,
+the native UAC1 composition and ISO IN remain gated behind later stages.
 
 ```text
 Linux USB host core
@@ -179,7 +187,9 @@ requests before returning. A gadget pullup request records that composite bind
 is complete but does not connect the virtual root hub until userspace writes
 `1` to the UDC platform device's `connect_ready` attribute. Writing `0`, or
 clearing the ConfigFS gadget's `UDC`, disconnects the host side; clearing `UDC`
-also resets readiness so every later bind requires a fresh confirmation.
+also resets readiness so every later bind requires a fresh confirmation. Both
+paths complete queued gadget requests with `-ESHUTDOWN` before dropping the
+connection, so a function cannot retain requests across a disconnect.
 
 ## EP0
 
@@ -271,17 +281,17 @@ the current acceptance tests pass.
 | 1 | renamed upstream HCD/UDC baseline, disconnected | register/unregister loop, fault injection at every allocation, no leaked devices |
 | 2 | root hub and EP0 enumeration | fixed descriptor/control trace comparison, 100 bind/disconnect cycles, no owned resources after stop |
 | 3 | interrupt IN/OUT | HID enumeration, feature reports, sustained input/output, cancellation races |
-| 4 | ISO OUT | 4-channel 48 kHz playback, underrun behavior, one-hour stress |
+| 4 | ISO OUT | 4-channel 48 kHz playback, missed-slot behavior, one-hour stress |
 | 5 | ISO IN | 2-channel 48 kHz capture, overrun behavior, one-hour stress |
 | 6 | full duplex and bandwidth | playback+capture+HID together, timing histogram, no unbounded queues |
 | 7 | suspend/resume and fault recovery | process death, gadget unbind, controller disconnect, sleep/wake, repeated teardown |
 | 8 | ds5bridge integration | native identity diff, ALSA/UCM, Proton and game compatibility matrix |
 | 9 | updater and stable release | signed exact-target install, quarantine, fallback and simulated bad-update recovery |
 
-Stage 3 is the latest implemented module stage. It proves generic HID feature,
-interrupt IN/OUT and disconnect behavior with a fixed non-Sony identity. Native
-Sony identity with real per-controller feature data, USB audio and
-isochronous transfer remain gated by later stages.
+Stage 4 is the latest implemented module stage. It proves generic HID plus
+four-channel high-speed ISO OUT and disconnect behavior with fixed non-Sony
+fixtures. Native Sony identity, the project-owned UAC1 function, ISO IN and
+full-duplex bandwidth remain gated by later stages.
 
 ## Test environments
 
