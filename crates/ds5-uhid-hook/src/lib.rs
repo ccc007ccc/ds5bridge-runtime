@@ -82,12 +82,6 @@ const OFF_GET_REPORT_ERROR: usize = 8;
 const OFF_GET_REPORT_SIZE: usize = 10;
 const OFF_GET_REPORT_DATA: usize = 12;
 
-const FEATURE_CALIBRATION_ID: u8 = 0x05;
-const FEATURE_CALIBRATION_LEN: usize = 41;
-const FEATURE_PAIRING_ID: u8 = 0x09;
-const FEATURE_PAIRING_LEN: usize = 20;
-const FEATURE_FIRMWARE_ID: u8 = 0x20;
-const FEATURE_FIRMWARE_LEN: usize = 64;
 const FEATURE_CRC_SEED: u8 = 0xA3;
 
 /// Bit 1 of the Bluetooth sequence byte marks a microphone audio frame.
@@ -115,6 +109,8 @@ const OFF_RD_SIZE: usize = 260;
 const OFF_BUS: usize = 262;
 const OFF_VENDOR: usize = 264;
 const OFF_PRODUCT: usize = 268;
+const OFF_VERSION: usize = 272;
+const OFF_COUNTRY: usize = 276;
 const OFF_RD_DATA: usize = 280;
 /// Enough of the event to hold every field above plus the descriptor.
 const MIN_CREATE2_LEN: usize = OFF_RD_DATA;
@@ -122,6 +118,8 @@ const MIN_CREATE2_LEN: usize = OFF_RD_DATA;
 const BUS_USB: u16 = 0x03;
 const SONY: u32 = 0x054C;
 const DUALSENSE: u32 = 0x0CE6;
+const NATIVE_HID_VERSION: u32 = 0x0111;
+const NATIVE_COUNTRY: u32 = 0;
 const NATIVE_NAME: &[u8] = b"Sony Interactive Entertainment DualSense Wireless Controller";
 
 type Writev = unsafe extern "C" fn(libc::c_int, *const libc::iovec, libc::c_int) -> libc::ssize_t;
@@ -187,9 +185,9 @@ fn translate_input(event: &mut [u8]) -> Option<usize> {
 
     // Some stacks prefix the HIDP transaction byte; accept both framings for
     // the same reason the parser does.
-    let body = match data.first()? {
-        &BT_HIDP_INPUT_PREFIX if data.get(1) == Some(&BT_INPUT_REPORT_ID) => &data[1..],
-        &BT_INPUT_REPORT_ID => data,
+    let body = match *data.first()? {
+        BT_HIDP_INPUT_PREFIX if data.get(1) == Some(&BT_INPUT_REPORT_ID) => &data[1..],
+        BT_INPUT_REPORT_ID => data,
         _ => return None,
     };
     let sequence = *body.get(1)?;
@@ -212,12 +210,37 @@ fn feature_crc(body: &[u8]) -> u32 {
     !crc::update(seeded, body)
 }
 
+/// Lengths, including the report id, declared by the native USB descriptor.
+fn wired_feature_len(id: u8) -> Option<usize> {
+    match id {
+        0x05 => Some(41),
+        0x08 => Some(48),
+        0x09 => Some(20),
+        0x0A => Some(27),
+        0x0B | 0x0C => Some(42),
+        0x20 => Some(64),
+        0x21 => Some(5),
+        0x22 => Some(64),
+        0x80 | 0x81 => Some(64),
+        0x82 => Some(10),
+        0x83 | 0x84 => Some(64),
+        0x85 => Some(3),
+        0xA0 => Some(2),
+        0xE0 | 0xF0 | 0xF1 => Some(64),
+        0xF2 => Some(16),
+        0xF4 => Some(64),
+        0xF5 => Some(4),
+        _ => None,
+    }
+}
+
 /// Preserve the controller's feature data while changing its transport form.
 ///
-/// DualSense reports 0x05, 0x09 and 0x20 have the same length and field layout
-/// on USB and Bluetooth. Bluetooth uses the final four bytes for a CRC seeded
-/// with 0xA3; native USB returns zeroes there. Validate before changing them so
-/// corrupt or unfamiliar replies pass through untouched.
+/// Bluetooth feature replies that correspond exactly to a report in the
+/// native USB descriptor use their final four bytes for a CRC seeded with
+/// 0xA3; native USB returns zeroes there. The body is controller-specific, so
+/// validate the id, declared length and CRC before changing only that trailer.
+/// Anything unfamiliar passes through untouched.
 fn translate_feature_reply(event: &mut [u8]) -> bool {
     if event.len() < OFF_GET_REPORT_DATA {
         return false;
@@ -238,13 +261,10 @@ fn translate_feature_reply(event: &mut [u8]) -> bool {
     let Some(report) = event.get_mut(OFF_GET_REPORT_DATA..OFF_GET_REPORT_DATA + size) else {
         return false;
     };
-    let expected_len = match report.first().copied() {
-        Some(FEATURE_CALIBRATION_ID) => FEATURE_CALIBRATION_LEN,
-        Some(FEATURE_PAIRING_ID) => FEATURE_PAIRING_LEN,
-        Some(FEATURE_FIRMWARE_ID) => FEATURE_FIRMWARE_LEN,
-        _ => return false,
+    let Some(expected_len) = report.first().copied().and_then(wired_feature_len) else {
+        return false;
     };
-    if size != expected_len {
+    if size != expected_len || size <= 4 {
         return false;
     }
 
@@ -422,6 +442,8 @@ fn rewrite(buffer: &mut [u8]) -> bool {
     buffer[OFF_NAME..OFF_NAME + NAME_LEN].fill(0);
     buffer[OFF_NAME..OFF_NAME + NATIVE_NAME.len()].copy_from_slice(NATIVE_NAME);
     buffer[OFF_BUS..OFF_BUS + 2].copy_from_slice(&BUS_USB.to_ne_bytes());
+    buffer[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&NATIVE_HID_VERSION.to_ne_bytes());
+    buffer[OFF_COUNTRY..OFF_COUNTRY + 4].copy_from_slice(&NATIVE_COUNTRY.to_ne_bytes());
     buffer[OFF_RD_SIZE..OFF_RD_SIZE + 2]
         .copy_from_slice(&(WIRED_REPORT_DESCRIPTOR.len() as u16).to_ne_bytes());
     buffer[OFF_RD_DATA..OFF_RD_DATA + WIRED_REPORT_DESCRIPTOR.len()]
@@ -588,6 +610,12 @@ fn real_close() -> Close {
 
 /// Forget a rewritten device before its descriptor can be reused for an
 /// unrelated file. Every untracked descriptor still goes straight through.
+///
+/// # Safety
+///
+/// Called by the dynamic linker in place of libc's `close`, with the same
+/// contract. The hook only removes bookkeeping keyed by the numeric file
+/// descriptor before forwarding the call unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: libc::c_int) -> libc::c_int {
     if translating(fd) {
@@ -640,6 +668,8 @@ mod tests {
         event[OFF_BUS..OFF_BUS + 2].copy_from_slice(&5u16.to_ne_bytes());
         event[OFF_VENDOR..OFF_VENDOR + 4].copy_from_slice(&SONY.to_ne_bytes());
         event[OFF_PRODUCT..OFF_PRODUCT + 4].copy_from_slice(&DUALSENSE.to_ne_bytes());
+        event[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&0x0100u32.to_ne_bytes());
+        event[OFF_COUNTRY..OFF_COUNTRY + 4].copy_from_slice(&33u32.to_ne_bytes());
 
         assert!(rewrite(&mut event));
         assert_eq!(&event[OFF_NAME..OFF_NAME + NATIVE_NAME.len()], NATIVE_NAME);
@@ -647,6 +677,14 @@ mod tests {
         assert_eq!(
             u16::from_ne_bytes(event[OFF_BUS..OFF_BUS + 2].try_into().unwrap()),
             BUS_USB
+        );
+        assert_eq!(
+            u32::from_ne_bytes(event[OFF_VERSION..OFF_VERSION + 4].try_into().unwrap()),
+            NATIVE_HID_VERSION
+        );
+        assert_eq!(
+            u32::from_ne_bytes(event[OFF_COUNTRY..OFF_COUNTRY + 4].try_into().unwrap()),
+            NATIVE_COUNTRY
         );
         assert_eq!(
             u16::from_ne_bytes(event[OFF_RD_SIZE..OFF_RD_SIZE + 2].try_into().unwrap()) as usize,
@@ -688,6 +726,111 @@ mod tests {
             0x0110_002A
         );
         assert_eq!(u16::from_le_bytes(usb[44..46].try_into().unwrap()), 0x0630);
+    }
+
+    fn bluetooth_feature(id: u8, len: usize) -> Vec<u8> {
+        assert!(len > 4);
+        let mut report: Vec<u8> = (0..len)
+            .map(|index| id.wrapping_add((index as u8).wrapping_mul(17)))
+            .collect();
+        report[0] = id;
+        let crc_at = len - 4;
+        let checksum = feature_crc(&report[..crc_at]);
+        report[crc_at..].copy_from_slice(&checksum.to_le_bytes());
+        report
+    }
+
+    #[test]
+    fn every_crc_bearing_native_feature_can_take_usb_framing() {
+        let reports = [
+            (0x05, 41),
+            (0x08, 48),
+            (0x09, 20),
+            (0x0A, 27),
+            (0x0B, 42),
+            (0x0C, 42),
+            (0x20, 64),
+            (0x21, 5),
+            (0x22, 64),
+            (0x80, 64),
+            (0x81, 64),
+            (0x82, 10),
+            (0x83, 64),
+            (0x84, 64),
+            (0xE0, 64),
+            (0xF0, 64),
+            (0xF1, 64),
+            (0xF2, 16),
+            (0xF4, 64),
+        ];
+
+        for (id, len) in reports {
+            let bluetooth = bluetooth_feature(id, len);
+            let mut event = reply(&bluetooth);
+            assert!(translate_feature_reply(&mut event), "report 0x{id:02X}");
+            let usb = &event[OFF_GET_REPORT_DATA..];
+            assert_eq!(&usb[..len - 4], &bluetooth[..len - 4]);
+            assert_eq!(&usb[len - 4..], &[0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn captured_extended_features_have_bluetooth_crc_trailers() {
+        let reports = [
+            "0b97624cef667c082500015a002bcf0eb4009661f28c4cec00000000000000000000000000001af53199",
+            "220200140400002a00100100000000000097624cef667c0a0002000600000019000000a60a11aa0100080000006645d09425b5a24a2a000100000000a0ea9d23",
+            "810000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ee7ac678",
+            "83ffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000eef32a0f",
+            "f1ffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010d81700",
+            "f2000010ff00000000000000b2709783",
+        ];
+
+        for encoded in reports {
+            let bluetooth = decode(encoded);
+            let crc_at = bluetooth.len() - 4;
+            assert_eq!(
+                feature_crc(&bluetooth[..crc_at]),
+                u32::from_le_bytes(bluetooth[crc_at..].try_into().unwrap()),
+                "report 0x{:02X}",
+                bluetooth[0]
+            );
+
+            let mut event = reply(&bluetooth);
+            assert!(translate_feature_reply(&mut event));
+            let usb = &event[OFF_GET_REPORT_DATA..];
+            assert_eq!(&usb[..crc_at], &bluetooth[..crc_at]);
+            assert_eq!(&usb[crc_at..], &[0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn feature_translation_rejects_unknown_ids_lengths_and_usb_trailers() {
+        let unknown = bluetooth_feature(0x7F, 64);
+        let mut event = reply(&unknown);
+        let before = event.clone();
+        assert!(!translate_feature_reply(&mut event));
+        assert_eq!(event, before);
+
+        let wrong_length = bluetooth_feature(0x22, 63);
+        let mut event = reply(&wrong_length);
+        let before = event.clone();
+        assert!(!translate_feature_reply(&mut event));
+        assert_eq!(event, before);
+
+        let mut usb = bluetooth_feature(0x81, 64);
+        usb[60..].fill(0);
+        assert_ne!(feature_crc(&usb[..60]), 0);
+        let mut event = reply(&usb);
+        let before = event.clone();
+        assert!(!translate_feature_reply(&mut event));
+        assert_eq!(event, before);
+
+        for short in [[0x85, 0, 0].as_slice(), [0xF5, 0, 0, 0].as_slice()] {
+            let mut event = reply(short);
+            let before = event.clone();
+            assert!(!translate_feature_reply(&mut event));
+            assert_eq!(event, before);
+        }
     }
 
     #[test]

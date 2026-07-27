@@ -52,12 +52,14 @@ with feature reports `0xF6` through `0xF9`.
 controller. Reusing those bytes rather than changing only the advertised bus
 means the virtual device declares the same HID capabilities as native USB.
 
-The BlueZ hook also converts feature reports `0x05`, `0x09` and `0x20` at the
-UHID boundary. Their calibration, MAC, hardware, firmware and capability fields
-come live from the connected controller. Only the transport trailer changes:
-the validated Bluetooth CRC is replaced with the four zero bytes returned by
-native USB. This keeps different controller revisions distinct instead of
-publishing one captured sample for every device.
+The BlueZ hook also converts feature reports at the UHID boundary. A reply is
+converted only when its report id is declared by the native USB descriptor,
+its length exactly matches that declaration, and its final four bytes pass the
+Bluetooth `0xA3` CRC check. The hook then replaces only that CRC with the four
+zero bytes returned by native USB. Calibration, MAC, hardware, firmware,
+capability and all other controller-specific fields come live from the
+connected controller. This keeps different controller revisions distinct
+instead of publishing one captured sample for every device.
 
 ## Output from the host
 
@@ -76,6 +78,13 @@ Steam identifies controllers partly by the strings the device reports. The
 virtual device should present the same manufacturer, product and serial the
 firmware used, so a game or a Steam configuration that already recognises a
 DualSense continues to.
+
+For the BlueZ hook, `UHID_CREATE2` publishes the native Sony name, `BUS_USB`,
+VID/PID, HID 1.11 version, country 0 and the exact 289-byte USB report
+descriptor. `hid-playstation` then exposes input version `0x8111`, matching a
+native USB DualSense. UHID cannot create a USB parent or a real port path, so
+the hook deliberately does not invent USB sysfs ancestry, `ID_PATH` or audio
+interfaces.
 
 This was posed here as an open question — reuse the firmware's serial verbatim,
 or derive one from the controller's Bluetooth address? — but it is not open,

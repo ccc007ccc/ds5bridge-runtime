@@ -115,13 +115,22 @@ build and capability/update fields always come from the currently connected
 physical Bluetooth controller; the bridge neither synthesizes nor hard-codes
 them.
 
+The same rule is applied to other feature reports only when their id is
+declared by the captured native USB HID descriptor and their returned length
+matches it exactly. Unknown ids, wrong lengths, failed CRCs and reports too
+short to carry a CRC pass through unchanged. Captured hooked replies `0x0B`,
+`0x22`, `0x81`, `0x83`, `0xF1` and `0xF2` all had valid Bluetooth `0xA3` CRC
+trailers; converting them changes no body bytes.
+
 ## What the hook reproduces
 
 For the generation `0x04` controller, switching from native USB to Bluetooth
 through the hook preserves its own `0x00000414` hardware info,
 `0x0110002a` firmware and `0x0630` update version. The hooked device also has
-the native Sony name, `BUS_USB`, VID/PID, the exact 289-byte descriptor, and the
-same four input devices, battery and LEDs.
+the native Sony name, `BUS_USB`, VID/PID, HID 1.11 identity, country 0, the exact
+289-byte descriptor, and the same four input devices, battery and LEDs. HID
+1.11 makes the resulting input version `0x8111`, matching native USB rather
+than the former hooked value `0x8100`.
 
 UHID cannot create a physical USB parent, USB Audio interfaces, isochronous
 endpoints, or an `snd-usb-audio` card. Those remain explicit compatibility gaps;
