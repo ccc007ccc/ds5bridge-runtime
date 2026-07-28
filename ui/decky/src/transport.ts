@@ -9,19 +9,28 @@ import { addEventListener, call, removeEventListener } from "@decky/api";
 
 import type { Transport } from "@ds5bridge/core";
 
+let nextConnectionId = 1;
+
 class DeckyTransport implements Transport {
+  private readonly connectionId = `decky-${nextConnectionId++}`;
   private lineHandler: ((line: string) => void) | null = null;
   private closeHandler: ((reason: string) => void) | null = null;
 
-  private readonly onLineEvent = (line: string) => this.lineHandler?.(line);
-  private readonly onClosedEvent = (reason: string) =>
-    this.closeHandler?.(reason);
+  private readonly onLineEvent = (connectionId: string, line: string) => {
+    if (connectionId === this.connectionId) this.lineHandler?.(line);
+  };
+  private readonly onClosedEvent = (connectionId: string, reason: string) => {
+    if (connectionId === this.connectionId) this.closeHandler?.(reason);
+  };
 
   async attach(): Promise<void> {
-    addEventListener<[string]>("control-line", this.onLineEvent);
-    addEventListener<[string]>("control-closed", this.onClosedEvent);
+    addEventListener<[string, string]>("control-line", this.onLineEvent);
+    addEventListener<[string, string]>("control-closed", this.onClosedEvent);
     // Listeners first, so nothing the daemon says on connect is missed.
-    const result = await call<[], { ok: boolean; error?: string }>("connect");
+    const result = await call<[string], { ok: boolean; error?: string }>(
+      "connect",
+      this.connectionId,
+    );
     if (!result.ok) {
       this.close();
       throw new Error(result.error ?? "cannot reach the bridge daemon");
@@ -29,8 +38,9 @@ class DeckyTransport implements Transport {
   }
 
   async send(line: string): Promise<void> {
-    const result = await call<[string], { ok: boolean; error?: string }>(
+    const result = await call<[string, string], { ok: boolean; error?: string }>(
       "send",
+      this.connectionId,
       line,
     );
     if (!result.ok) throw new Error(result.error ?? "send failed");
@@ -47,7 +57,7 @@ class DeckyTransport implements Transport {
   close(): void {
     removeEventListener("control-line", this.onLineEvent);
     removeEventListener("control-closed", this.onClosedEvent);
-    void call<[], unknown>("close").catch(() => {});
+    void call<[string], unknown>("close", this.connectionId).catch(() => {});
   }
 }
 

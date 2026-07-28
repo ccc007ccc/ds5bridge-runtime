@@ -63,8 +63,8 @@ fn hidiocgfeature(len: usize) -> libc::c_ulong {
 ///
 /// Polling first rather than making the descriptor non-blocking is deliberate.
 /// `O_NONBLOCK` lives on the open file description, so it would be shared with
-/// every `try_clone` of the same descriptor, including the uhid write half,
-/// where a short write would silently truncate an event. Keeping the
+/// every `try_clone` of the same descriptor, including the controller-output
+/// writer. Keeping the
 /// descriptors blocking and asking first costs one extra syscall per report —
 /// about 0.03% of a core at the 650 Hz this controller actually delivers — and
 /// removes that hazard entirely.

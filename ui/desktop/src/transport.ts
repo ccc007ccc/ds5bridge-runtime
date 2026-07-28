@@ -11,29 +11,46 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { Transport } from "@ds5bridge/core";
 
+let nextConnectionId = 1;
+
+interface ControlLine {
+  connection_id: string;
+  line: string;
+}
+
+interface ControlClosed {
+  connection_id: string;
+  reason: string;
+}
+
 class TauriTransport implements Transport {
+  private readonly connectionId = `desktop-${nextConnectionId++}`;
   private lineHandler: ((line: string) => void) | null = null;
   private closeHandler: ((reason: string) => void) | null = null;
   private unlisten: UnlistenFn[] = [];
 
   async attach(): Promise<void> {
     this.unlisten.push(
-      await listen<string>("control-line", (event) => {
-        this.lineHandler?.(event.payload);
+      await listen<ControlLine>("control-line", (event) => {
+        if (event.payload.connection_id === this.connectionId) {
+          this.lineHandler?.(event.payload.line);
+        }
       }),
     );
     this.unlisten.push(
-      await listen<string>("control-closed", (event) => {
-        this.closeHandler?.(event.payload);
+      await listen<ControlClosed>("control-closed", (event) => {
+        if (event.payload.connection_id === this.connectionId) {
+          this.closeHandler?.(event.payload.reason);
+        }
       }),
     );
     // Connecting after the listeners are attached, so nothing the daemon says
     // immediately on connect can be missed.
-    await invoke("control_connect");
+    await invoke("control_connect", { connectionId: this.connectionId });
   }
 
   async send(line: string): Promise<void> {
-    await invoke("control_send", { line });
+    await invoke("control_send", { connectionId: this.connectionId, line });
   }
 
   onLine(handler: (line: string) => void): void {
@@ -47,7 +64,7 @@ class TauriTransport implements Transport {
   close(): void {
     for (const off of this.unlisten) off();
     this.unlisten = [];
-    void invoke("control_close").catch(() => {});
+    void invoke("control_close", { connectionId: this.connectionId }).catch(() => {});
   }
 }
 
@@ -60,6 +77,11 @@ class TauriTransport implements Transport {
  */
 export async function connect(): Promise<Transport> {
   const transport = new TauriTransport();
-  await transport.attach();
-  return transport;
+  try {
+    await transport.attach();
+    return transport;
+  } catch (error) {
+    transport.close();
+    throw error;
+  }
 }

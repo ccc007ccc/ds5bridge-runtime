@@ -37,26 +37,22 @@ slots, which the kernel now owns).
 | handshake | `0x32`, microphone active flag | edge, plus a keepalive |
 
 **Audio is worthless late.** A pair that missed its moment should be dropped,
-not played behind. The queue *targets* one pair — 20 ms — and the pacing below
-holds it there.
+not played behind. The queue targets three pairs — about 64 ms — and the
+pacing below holds it there.
 
-The hard bound is twelve pairs, 240 ms, and it is a burst allowance rather
-than a latency target. PipeWire may deliver a whole maximum quantum in one
-callback: 8192 frames is 170 ms of audio arriving at once and then nothing for
-170 ms. A bound below that throws away the tail of every burst, which is
-exactly what a two-pair bound did — measured at a forced 8192 quantum, 35
-speaker frames a second reached the controller of the 100 produced, with 33
-pairs a second dropped, and the haptics that ride in the same report stuttered
-with them.
+The hard bound is twelve pairs, 256 ms, and it is a burst allowance rather
+than a latency target. A delayed producer can catch up with several 512-frame
+epochs at once; a bound of two previously discarded most of such bursts and
+made the haptics that share `0x39` stutter with the speaker.
 
 The firmware chose 2 because of SRAM. Copying that number looked like taking
-its reasoning and was really taking its constraint: on a host, the producer's
-callback can be larger than the whole queue.
+its reasoning and was really taking its constraint: a desktop producer burst
+can be larger than the firmware's whole queue.
 
 | | pairs | audio held | why |
 |---|---|---|---|
-| target | 1 | 20 ms | latency the player feels between action and sound |
-| bound | 12 | 240 ms | one maximum-quantum callback, plus margin |
+| target | 3 | about 64 ms | scheduling and radio slack at ordinary quantum |
+| bound | 12 | about 256 ms | finite catch-up burst, plus margin |
 
 **State is a level.** `hid-playstation` re-sends its output report on every
 change, which during a rumble effect is continuous. Only the newest merged
@@ -92,23 +88,17 @@ Retry-until-answered keeps the property and drops the cost. Measured under
 full load — audio, microphone and rumble together — `0x32` runs at **0/s**
 once the stream is up, against 2/s for the unconditional version.
 
-## Fairness
+## Interactive priority
 
-The rule, from `m61_bt_tx_scheduler.c`, and the one part of the scheduler that
-is entirely platform-independent:
+The firmware allowed a three-report realtime burst before state pre-emption.
+That is the wrong trade-off for a host bridge whose first requirement is low
+latency for USB output commands: when trigger or classic-rumble state and audio
+are both ready, state goes first.
 
-> At most **three** consecutive realtime sends before a pending, eligible
-> state report pre-empts. The burst counter is charged even on a dropped send,
-> and cleared only by a *successful* state transmission.
-
-Charging on drop is what stops a failing audio path from starving state
-forever; clearing only on success is what stops a failing state path from
-being starved by audio.
-
-Stated as an invariant a test can check:
-
-> If a state report is pending and eligible, no more than three audio reports
-> may be transmitted before it.
+The 20 ms state gate still coalesces repeated driver updates and prevents a
+rumble effect from flooding Bluetooth. Sending state does not move the audio
+deadline, so the already-ready audio pair leaves on the immediately following
+dispatch. Tests assert both halves of this rule directly.
 
 ## What the kernel does that the firmware had to
 
@@ -121,9 +111,9 @@ the retries. So:
 * we **do** care about packet *size*, because it decides slot cost — see
   `protocol.md` on why `0x39` is worth 552 bytes exactly.
 
-The practical consequence: our equivalent of the scheduler's burst limit is a
-send-ordering decision, not a timing one. Getting it wrong shows up as a
-rumble that lags rather than as a missed slot.
+The practical consequence: our scheduler policy is a send-ordering decision,
+not baseband arithmetic. Getting it wrong shows up as a rumble that lags rather
+than as a missed slot.
 
 ## Waiting
 
@@ -146,12 +136,14 @@ is a shutdown guarantee rather than a poll interval.
 
 ## Pacing
 
-Audio leaves at the rate the controller consumes it: one `0x39` per 20 ms,
-carrying two 10 ms frames. Two clocks are involved and they are not the same
-clock — ours is `CLOCK_MONOTONIC`, PipeWire's is the graph's — so a fixed
-interval lets them drift. Measured at about 1.9 frames per second on this
-machine, which fills the queue in ten seconds and then drops a frame every few
-seconds thereafter: an audible click on a timer.
+Audio leaves at the rate its host epochs produce it: one `0x39` per 21.333 ms,
+carrying two Opus frames built from two 512-frame epochs. That is 46.875
+reports, or 93.75 encoded frames, per second. Sending at 20 ms overfeeds the
+controller by about 6.67%, eventually filling and flushing a buffer that is
+invisible to the host. The host playback producer and controller playout use
+independent clocks, so even the correct fixed interval lets them drift. A prior
+host path measured about 1.9 frames per second of difference, enough to fill the
+queue in ten seconds and then produce an audible periodic drop.
 
 The interval therefore bends slightly toward whatever holds the queue at its
 target depth. The correction is bounded at 2%, far more than the drift and far
@@ -172,11 +164,8 @@ noticed by the input pump, which is already waiting on it.
 
 ## Open questions
 
-* The `0x36` fallback path exists for links whose negotiated MTU cannot carry
-  a `0x39`, but nothing currently reads the MTU. The firmware checked it
-  explicitly and returned `-EMSGSIZE`. What a Linux hidraw write does with an
-  oversized report on a small-MTU link is untested.
-* Whether the burst limit is observable at all now that the kernel owns
-  scheduling. It costs almost nothing to implement and the firmware's reason
-  for it is sound, but a measurement showing it matters would be better than
-  an argument.
+* How to report a negotiated MTU too small for `0x39`. There is intentionally
+  no `0x36` fallback builder: both known implementations use `0x39`, and the
+  smaller report costs the same three baseband slots while carrying half the
+  audio. What Linux hidraw returns for this failure still needs a controlled
+  small-MTU test.

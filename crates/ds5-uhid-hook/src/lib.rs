@@ -37,13 +37,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use ds5_protocol::output::{
-    self, AUDIO_RT_ID, AUDIO_STATUS_ID, SET_STATE_BLOCK_LEN, SET_STATE_ID, SET_STATE_LEN,
+    self, AUDIO_RT_ID, AUDIO_RT_LEN, AUDIO_STATUS_ID, AUDIO_STATUS_LEN, SET_STATE_BLOCK_LEN,
+    SET_STATE_ID, SET_STATE_LEN,
 };
 use ds5_protocol::{
     crc, mic_frame, microphone_socket_path, write_wired, BT_HIDP_INPUT_PREFIX, BT_INPUT_REPORT_ID,
     INPUT_PAYLOAD_LEN, MIC_OPUS_FRAME_LEN, WIRED_INPUT_REPORT_LEN,
 };
-use ds5_virtual::descriptor::WIRED_REPORT_DESCRIPTOR;
+use ds5_usb::WIRED_REPORT_DESCRIPTOR;
 
 /// Events used from `enum uhid_event_type`.
 const UHID_DESTROY: u32 = 1;
@@ -71,6 +72,7 @@ const OFF_OUTPUT_SIZE: usize = OFF_OUTPUT_DATA + UHID_DATA_MAX;
 /// The wired output report id the driver now sends, since it believes it is
 /// driving a USB controller.
 const WIRED_OUTPUT_ID: u8 = 0x02;
+const WIRED_OUTPUT_LEN: usize = 48;
 
 /// `struct uhid_input2_req` within the packed event: a `u16` length at 4 and
 /// the report itself from 6.
@@ -278,30 +280,6 @@ fn feature_crc(body: &[u8]) -> u32 {
     !crc::update(seeded, body)
 }
 
-/// Lengths, including the report id, declared by the native USB descriptor.
-fn wired_feature_len(id: u8) -> Option<usize> {
-    match id {
-        0x05 => Some(41),
-        0x08 => Some(48),
-        0x09 => Some(20),
-        0x0A => Some(27),
-        0x0B | 0x0C => Some(42),
-        0x20 => Some(64),
-        0x21 => Some(5),
-        0x22 => Some(64),
-        0x80 | 0x81 => Some(64),
-        0x82 => Some(10),
-        0x83 | 0x84 => Some(64),
-        0x85 => Some(3),
-        0xA0 => Some(2),
-        0xE0 | 0xF0 | 0xF1 => Some(64),
-        0xF2 => Some(16),
-        0xF4 => Some(64),
-        0xF5 => Some(4),
-        _ => None,
-    }
-}
-
 /// Preserve the controller's feature data while changing its transport form.
 ///
 /// Bluetooth feature replies that correspond exactly to a report in the
@@ -329,7 +307,11 @@ fn translate_feature_reply(event: &mut [u8]) -> bool {
     let Some(report) = event.get_mut(OFF_GET_REPORT_DATA..OFF_GET_REPORT_DATA + size) else {
         return false;
     };
-    let Some(expected_len) = report.first().copied().and_then(wired_feature_len) else {
+    let Some(expected_len) = report
+        .first()
+        .copied()
+        .and_then(ds5_usb::native_feature_length)
+    else {
         return false;
     };
     if size != expected_len || size <= 4 {
@@ -376,6 +358,16 @@ impl Outgoing {
         report[1] = (self.sequence & 0x0F) << 4;
         self.sequence = self.sequence.wrapping_add(1);
         crc::seal(report);
+    }
+
+    fn adopt_set_state(&mut self, report: &[u8]) -> bool {
+        if report.len() != SET_STATE_LEN || report.get(2) != Some(&(output::Block::SetState as u8))
+        {
+            return false;
+        }
+        self.state
+            .copy_from_slice(&report[3..3 + SET_STATE_BLOCK_LEN]);
+        true
     }
 }
 
@@ -451,6 +443,9 @@ fn translate_output(event: &mut [u8], outgoing: &mut Outgoing) -> Option<usize> 
         // send the Bluetooth form; the merge decides which fields the driver
         // is actually allowed to set.
         WIRED_OUTPUT_ID => {
+            if size != WIRED_OUTPUT_LEN {
+                return Some(DROPPED);
+            }
             let changed = output::merge_wired_output(&mut outgoing.state, &data[1..]);
             if !changed {
                 // Nothing moved, so there is nothing worth an airtime slot.
@@ -471,13 +466,32 @@ fn translate_output(event: &mut [u8], outgoing: &mut Outgoing) -> Option<usize> 
             count_output();
             Some(SET_STATE_LEN)
         }
-        // Already a Bluetooth report, from this project's own daemon. Only the
-        // sequence is ours to decide.
-        SET_STATE_ID | AUDIO_STATUS_ID | AUDIO_RT_ID => {
+        // A complete set-state report from the daemon is the newest level for
+        // every field. Adopt it before stamping so a later partial report from
+        // hid-playstation merges onto this state rather than an old default.
+        SET_STATE_ID => {
+            if !outgoing.adopt_set_state(data) {
+                return Some(DROPPED);
+            }
             let report = event.get_mut(OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + size)?;
             outgoing.stamp(report);
             Some(size)
         }
+        // Audio reports carry no persistent set-state block. Their exact
+        // lengths are part of the private Bluetooth protocol; rejecting a
+        // malformed known id keeps this preload hook from ever indexing or
+        // sealing an undersized report inside bluetoothd.
+        AUDIO_STATUS_ID if size == AUDIO_STATUS_LEN => {
+            let report = event.get_mut(OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + size)?;
+            outgoing.stamp(report);
+            Some(size)
+        }
+        AUDIO_RT_ID if size == AUDIO_RT_LEN => {
+            let report = event.get_mut(OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + size)?;
+            outgoing.stamp(report);
+            Some(size)
+        }
+        AUDIO_STATUS_ID | AUDIO_RT_ID => Some(DROPPED),
         // Anything else the driver invents is not something the controller
         // speaks over this transport, so it does not go out.
         _ => Some(DROPPED),
@@ -746,6 +760,15 @@ mod tests {
         event
     }
 
+    fn output_event(report: &[u8]) -> Vec<u8> {
+        let mut event = vec![0u8; OFF_OUTPUT_SIZE + 2];
+        event[0..4].copy_from_slice(&UHID_OUTPUT.to_ne_bytes());
+        event[OFF_OUTPUT_SIZE..OFF_OUTPUT_SIZE + 2]
+            .copy_from_slice(&(report.len() as u16).to_ne_bytes());
+        event[OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + report.len()].copy_from_slice(report);
+        event
+    }
+
     #[test]
     fn microphone_input_is_extracted_instead_of_entering_usb_hid() {
         let mut report = vec![0u8; 2 + 1 + MIC_OPUS_FRAME_LEN];
@@ -980,5 +1003,51 @@ mod tests {
         devices.unregister(10);
         assert!(!devices.contains(10));
         assert!(devices.contains(11));
+    }
+
+    #[test]
+    fn malformed_known_output_lengths_are_dropped_without_sealing() {
+        let mut outgoing = Outgoing::new(None);
+        for id in [SET_STATE_ID, AUDIO_STATUS_ID, AUDIO_RT_ID] {
+            let mut event = output_event(&[id]);
+            assert_eq!(
+                translate_output(&mut event, &mut outgoing),
+                Some(DROPPED),
+                "report 0x{id:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_set_state_becomes_the_base_for_later_driver_merges() {
+        let mut outgoing = Outgoing::new(None);
+        let mut state = output::DEFAULT_SET_STATE;
+        // RGB occupies bytes 44..47 of the persistent set-state block.
+        state[44..47].copy_from_slice(&[0x5a, 0x6b, 0x7c]);
+        let mut daemon = [0u8; SET_STATE_LEN];
+        output::build_set_state(&state, 0, &mut daemon);
+        let mut event = output_event(&daemon);
+
+        assert_eq!(
+            translate_output(&mut event, &mut outgoing),
+            Some(SET_STATE_LEN)
+        );
+        assert_eq!(outgoing.state, state);
+
+        let mut wired = [0u8; WIRED_OUTPUT_LEN];
+        wired[0] = WIRED_OUTPUT_ID;
+        wired[1 + output::FLAGS0] =
+            output::ENABLE_RUMBLE_EMULATION | output::USE_RUMBLE_NOT_HAPTICS;
+        wired[1 + output::RUMBLE_RIGHT] = 0x22;
+        wired[1 + output::RUMBLE_LEFT] = 0x33;
+        let mut event = output_event(&wired);
+
+        assert_eq!(
+            translate_output(&mut event, &mut outgoing),
+            Some(SET_STATE_LEN)
+        );
+        assert_eq!(&outgoing.state[44..47], &[0x5a, 0x6b, 0x7c]);
+        assert_eq!(outgoing.state[output::RUMBLE_RIGHT], 0x22);
+        assert_eq!(outgoing.state[output::RUMBLE_LEFT], 0x33);
     }
 }

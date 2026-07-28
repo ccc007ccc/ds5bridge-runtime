@@ -4,8 +4,8 @@ One component set, two shells: a Decky plugin panel and a Tauri desktop
 application. The whole point is that a feature is written once.
 
 Status: implemented as `ui/core`, `ui/components`, `ui/decky` and `ui/desktop`.
-Builds, typechecks and 58 tests pass (28 in `core`, 30 in `components`); the Decky zip and the desktop binary both
-build. Neither shell has been run against a daemon on this machine -- see
+Both bundles build and typecheck, all UI tests pass, and the Decky zip is
+produced. Neither shell has been run against a daemon on this machine -- see
 "Where each shell can actually run" below.
 
 ## Why the shapes are what they are
@@ -62,11 +62,11 @@ cases that need different actions:
 | no controller | pair or turn on the controller |
 | available | ready; the switch will take it over |
 | bridged | working; this is the normal state |
-| blocked | this system grants access by group membership, so the bridge will not act; here is the group |
+| blocked | the bridge cannot proceed safely; show the daemon's exact reason |
 
-`blocked` exists because the access module refuses to act rather than breaking
-something. The UI has to explain that instead of showing a switch that silently
-does nothing.
+`blocked` covers access policy, ambiguous controller selection, foreign-owned
+runtime objects and failed teardown. The UI has to explain the exact reason
+instead of showing a switch that silently does nothing.
 
 **Live** — the numbers that say whether the link is healthy:
 
@@ -75,9 +75,11 @@ does nothing.
 * signal strength in dBm with a coarse bar;
 * battery percent and charging state.
 
-**Audio** — speaker and microphone switches, output level, and a microphone
-level meter. The meter is also the proof that the Opus path is alive, which is
-worth more than a status line.
+**Audio** — speaker and microphone switches, buffer tuning, a microphone level
+meter, and an advanced five-channel calibration panel. The calibration is named
+as bridge-side trim rather than native volume: each channel defaults to 0 dB /
+1.0x and reset restores all five to unity. The meter is also the proof that the
+Opus path is alive, which is worth more than a status line.
 
 **Diagnostics**, collapsed — dropped reports, CRC failures, audio underruns,
 bridge latency percentiles, claimed node paths, daemon and protocol versions.

@@ -76,11 +76,13 @@ Status distinguishes states that need different actions from the user:
 | `no_controller` | nothing paired or connected |
 | `available` | controller present, bridge not running |
 | `bridged` | virtual device published, translation running |
-| `blocked` | cannot claim on this system, with the reason |
+| `blocked` | cannot proceed safely, with the exact reason |
 
-`blocked` exists because the access module refuses to act on systems that grant
-access through group membership. The UI must be able to explain that rather than
-showing a switch that silently does nothing.
+`blocked` covers any condition where guessing would be unsafe: ambiguous
+controller selection, an access policy the bridge will not override, a foreign
+owned object, or cleanup that could not prove the previous USB/audio objects
+were removed. The UI shows the daemon's exact reason instead of offering a
+switch that silently fails.
 
 ## Concurrency
 

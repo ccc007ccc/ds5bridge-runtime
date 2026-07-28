@@ -7,10 +7,13 @@ rust-version.workspace = true
 
 [dependencies]
 libc.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
 thiserror.workspace = true
 ds5-access = { path = "../ds5-access" }
 ds5-audio = { path = "../ds5-audio" }
+ds5-gadget-hid = { path = "../ds5-gadget-hid" }
 ds5-hidraw = { path = "../ds5-hidraw" }
 ds5-protocol = { path = "../ds5-protocol" }
 ds5-telemetry = { path = "../ds5-telemetry" }
-ds5-virtual = { path = "../ds5-virtual" }
+ds5-usb = { path = "../ds5-usb" }

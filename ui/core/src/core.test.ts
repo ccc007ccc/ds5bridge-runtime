@@ -6,7 +6,12 @@ import { duration, percentile, stateAdvice, uptime } from "./format.js";
 import { detectLocale, setLocale, t } from "./i18n.js";
 import enUS from "./locales/en-US.json" with { type: "json" };
 import zhCN from "./locales/zh-CN.json" with { type: "json" };
-import { PROTOCOL_VERSION, type Status, type Telemetry } from "./types.js";
+import {
+  DEFAULT_AUDIO_STATUS,
+  PROTOCOL_VERSION,
+  type Status,
+  type Telemetry,
+} from "./types.js";
 
 /** A transport backed by an array, so the client can be driven without a socket. */
 class FakeTransport implements Transport {
@@ -45,6 +50,12 @@ class FakeTransport implements Transport {
   }
   methodOf(index: number): string {
     return JSON.parse(this.sent[index] ?? "{}").method;
+  }
+}
+
+class FailingSendTransport extends FakeTransport {
+  override send(): void {
+    throw new Error("send failed");
   }
 }
 
@@ -121,6 +132,24 @@ describe("client", () => {
     expect(seen).toHaveLength(1);
   });
 
+  it("sends integer per-channel trim without confusing it with native volume", async () => {
+    const { client, transport } = await started();
+    const asked = client.setAudioTrim({ speaker_left_mb: 350, haptics_right_mb: -600 });
+    await Promise.resolve();
+    const request = JSON.parse(transport.sent[2] ?? "{}") as {
+      method?: string;
+      params?: Record<string, number>;
+    };
+    expect(request.method).toBe("audio.trim");
+    expect(request.params).toEqual({ speaker_left_mb: 350, haptics_right_mb: -600 });
+    transport.deliver({
+      version: PROTOCOL_VERSION,
+      id: transport.idOf(2),
+      result: { state: "available" },
+    });
+    await expect(asked).resolves.toMatchObject({ state: "available" });
+  });
+
   it("routes events by whether they carry an id", async () => {
     const rates: number[] = [];
     const statuses: Status[] = [];
@@ -174,6 +203,15 @@ describe("client", () => {
 
     expect(client.state.kind).toBe("incompatible");
     expect(connections).toContain("incompatible");
+    expect(transport.closed).toBe(true);
+    client.stop();
+  });
+
+  it("drops a message that omits the protocol version", async () => {
+    const { client, transport } = await started();
+    transport.deliver({ event: "status", data: { state: "bridged" } });
+    expect(client.state.kind).toBe("unreachable");
+    expect(transport.closed).toBe(true);
     client.stop();
   });
 
@@ -215,6 +253,17 @@ describe("client", () => {
     await Promise.resolve();
     transport.hangUp("daemon exited");
     await expect(asked).rejects.toThrow("daemon exited");
+    client.stop();
+  });
+
+  it("does not retain a request whose send failed", async () => {
+    const transport = new FailingSendTransport();
+    const client = new BridgeClient(async () => transport);
+    const starting = client.start();
+    await expect(starting).resolves.toBeUndefined();
+    expect(
+      (client as unknown as { pending: Map<number, unknown> }).pending.size,
+    ).toBe(0);
     client.stop();
   });
 
@@ -322,6 +371,7 @@ describe("format", () => {
     const advice = stateAdvice({
       state: "blocked",
       reason: "access is granted by membership of input",
+      audio: DEFAULT_AUDIO_STATUS,
     });
     expect(advice).toContain("input");
   });
@@ -371,6 +421,51 @@ describe("reconnection", () => {
     expect(opened.length).toBeGreaterThan(1);
     expect(opened.slice(0, -1).every((t) => t.closed)).toBe(true);
     client.stop();
+  });
+
+  it("ignores a replaced transport closing after the new one is healthy", async () => {
+    const opened: FakeTransport[] = [];
+    const client = new BridgeClient(
+      async () => {
+        const transport = new FakeTransport();
+        opened.push(transport);
+        return transport;
+      },
+      {},
+      { setTimer: () => 0, clearTimer: () => {} },
+    );
+
+    const firstStart = client.start();
+    for (let spin = 0; spin < 20 && opened.length < 1; spin += 1) await Promise.resolve();
+    await answerAll(opened[0]!, {}, { state: "available" });
+    await firstStart;
+
+    const replacing = (client as unknown as { open(): Promise<void> }).open();
+    for (let spin = 0; spin < 20 && opened.length < 2; spin += 1) await Promise.resolve();
+    await answerAll(opened[1]!, {}, { state: "bridged" });
+    await replacing;
+
+    opened[0]!.hangUp("old reader finally exited");
+    expect(client.state.kind).toBe("connected");
+    expect(opened[1]!.closed).toBe(false);
+    client.stop();
+  });
+
+  it("closes a connection that finishes opening after the client stopped", async () => {
+    let finish: ((transport: FakeTransport) => void) | undefined;
+    const transport = new FakeTransport();
+    const client = new BridgeClient(
+      () => new Promise<FakeTransport>((resolve) => (finish = resolve)),
+    );
+
+    const starting = client.start();
+    await Promise.resolve();
+    client.stop();
+    finish?.(transport);
+    await starting;
+
+    expect(transport.closed).toBe(true);
+    expect((client as unknown as { transport: Transport | null }).transport).toBeNull();
   });
 });
 

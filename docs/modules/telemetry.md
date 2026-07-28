@@ -33,12 +33,12 @@ Two links both averaging 2 ms are not equivalent if one has a p99 of 2.1 ms and
 the other 18 ms. The module keeps a histogram of inter-arrival times and reports
 p50 and p99.
 
-**Bridge latency.** A timestamp when the report is read, another after the uhid
-write, and the difference into a second histogram. This is the number that says
+**Bridge latency.** A timestamp when the report is read, another after the
+FunctionFS USB input write, and the difference into a second histogram. This is the number that says
 whether the bridge itself is cheap, and it is the one to watch when changing
 anything on the hot path.
 
-**Counters.** Reports translated, CRC failures, malformed reports, uhid write
+**Counters.** Reports translated, CRC failures, malformed reports, USB write
 errors, microphone frames received, output reports forwarded, stalls, speaker
 frames sent, microphone frames decoded, audio errors, and the last decoded
 microphone peak. There is no separate underrun or dropped-item counter: a

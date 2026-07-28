@@ -11,11 +11,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BridgeClient,
+  DEFAULT_AUDIO_STATUS,
   Smoothed,
   type Connection,
   type Status,
   type Telemetry,
   type TransportFactory,
+  type AudioTrimChannel,
 } from "@ds5bridge/core";
 
 export interface Bridge {
@@ -33,13 +35,16 @@ export interface Bridge {
   setMic: (on: boolean) => void;
   /** Controller-side buffer depth, applied without interrupting playback. */
   setBuffer: (len: number) => void;
+  /** Optional per-channel DS5Bridge calibration, expressed in millibels. */
+  setTrim: (channel: AudioTrimChannel, millibels: number) => void;
+  resetTrim: () => void;
   /** A tone and/or rumble generated inside the daemon. */
   selfTest: (what: { tone: boolean; rumble: boolean }) => void;
   /** True until a self-test would have finished, so the buttons can rest. */
   testing: boolean;
 }
 
-const UNKNOWN: Status = { state: "no_controller" };
+const UNKNOWN: Status = { state: "no_controller", audio: DEFAULT_AUDIO_STATUS };
 
 export function useBridge(
   connect: TransportFactory,
@@ -116,6 +121,37 @@ export function useBridge(
     });
   }, []);
 
+  const setTrim = useCallback(
+    (channel: AudioTrimChannel, millibels: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      const value = Math.round(millibels);
+      setStatus((current) =>
+        current.audio
+          ? {
+              ...current,
+              audio: {
+                ...current.audio,
+                trim: { ...current.audio.trim, [channel]: value },
+              },
+            }
+          : current,
+      );
+      client.setAudioTrim({ [channel]: value }).then(setStatus, (error: unknown) => {
+        setLastError(error instanceof Error ? error.message : String(error));
+      });
+    },
+    [],
+  );
+
+  const resetTrim = useCallback(() => {
+    const client = clientRef.current;
+    if (!client) return;
+    client.setAudioTrim({ reset: true }).then(setStatus, (error: unknown) => {
+      setLastError(error instanceof Error ? error.message : String(error));
+    });
+  }, []);
+
   const [testing, setTesting] = useState(false);
   const selfTest = useCallback((what: { tone: boolean; rumble: boolean }) => {
     const client = clientRef.current;
@@ -167,6 +203,8 @@ export function useBridge(
 
   return {
     setBuffer,
+    setTrim,
+    resetTrim,
     selfTest,
     testing,
     status,

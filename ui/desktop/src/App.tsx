@@ -72,6 +72,8 @@ export function App() {
         onSpeaker={bridge.setSpeaker}
         onMic={bridge.setMic}
         onBuffer={bridge.setBuffer}
+        onTrim={bridge.setTrim}
+        onResetTrim={bridge.resetTrim}
         onSelfTest={bridge.selfTest}
         testing={bridge.testing}
         tokens={tokens}

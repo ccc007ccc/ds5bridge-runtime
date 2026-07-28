@@ -24,25 +24,28 @@
 //!   therefore has to strip live nodes directly, while releasing can just drop
 //!   the rule and retrigger.
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use rustix::fs::{flock, linkat, openat, AtFlags, FlockOperation, Mode, OFlags, CWD};
 
 /// Sorts after the rules that add the `uaccess` tag and before 73-seat-late,
 /// which is the only window where dropping the tag has any effect. One file
 /// per claimed controller, so two bridged controllers do not fight over one
 /// path and releasing either leaves the other claimed.
 const RULE_PREFIX: &str = "72-ds5bridge-claim";
-const RULE_DIRS: [&str; 2] = ["/run/udev/rules.d", "/etc/udev/rules.d"];
+const RULE_DIRS: [&str; 1] = ["/run/udev/rules.d"];
 
 const SONY_VENDOR: &str = "054c";
 const DUALSENSE_PRODUCT: &str = "0ce6";
-/// `BUS_BLUETOOTH`; a cabled controller reports 0003 and is left alone.
-const BUS_BLUETOOTH: &str = "0005";
+/// The hook changes the UHID identity to `BUS_USB`; requiring UHID ancestry is
+/// what distinguishes it from a cabled or native-gadget controller.
+const BUS_HOOKED_USB: &str = "0003";
 
 const UHID_ROOT: &str = "/sys/devices/virtual/misc/uhid";
 /// `hid-playstation`'s sysfs bind interface.
@@ -56,30 +59,27 @@ pub enum Error {
     NoRulesDir,
     #[error("{0} is missing; install acl or run on a filesystem with ACL support")]
     MissingTool(&'static str),
+    #[error("refusing to remove an unrecognized ds5bridge rule at {0}")]
+    ForeignRule(PathBuf),
+    #[error("refusing an unsafe ds5bridge claim lock at {0}")]
+    ForeignLock(PathBuf),
+    #[error("controller {0} is already claimed by another ds5bridge process")]
+    ActiveClaim(String),
+    #[error("invalid Bluetooth controller address {0}")]
+    InvalidAddress(String),
+    #[error("controller claim cleanup failed: {0}")]
+    Cleanup(String),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-type Result<T> = std::result::Result<T, Error>;
-
-/// How this system hands the controller to the desktop user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AccessModel {
-    /// systemd/elogind `uaccess` ACLs.  The common desktop case, and the only
-    /// one this module can revoke without affecting anybody else.
-    LoginAcl,
-    /// A device group such as `input` has access to the node.
-    ///
-    /// Still supported. Tightening the mode affects only this controller's own
-    /// nodes, which is exactly the intent; it changes no group membership and
-    /// no shared resource, and release restores the original mode. The group is
-    /// reported so a user who relies on it can see what changed.
-    DeviceGroup { group: String },
-    /// World readable node.  Also revocable, but worth reporting separately.
-    WorldReadable,
-    /// Nothing but root can reach it already.
-    RootOnly,
+impl Error {
+    pub fn is_cleanup_failure(&self) -> bool {
+        matches!(self, Self::Cleanup(_))
+    }
 }
+
+type Result<T> = std::result::Result<T, Error>;
 
 /// A controller node the bridge wants to claim.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,42 +94,6 @@ pub enum NodeKind {
     Hidraw,
     /// evdev and joydev nodes that games would otherwise see.
     Input,
-}
-
-/// Everything discovered about the current system, so callers can explain
-/// themselves rather than failing silently.
-#[derive(Debug, Clone)]
-pub struct Survey {
-    pub nodes: Vec<Node>,
-    pub models: Vec<(PathBuf, AccessModel)>,
-}
-
-impl Survey {
-    /// Whether the bridge can make every node unreachable to unprivileged
-    /// programs.
-    ///
-    /// Every model this enumerates can be revoked: named ACLs are removed, and
-    /// group or world permission bits are cleared. The original mode is
-    /// recorded and restored on release, and only this controller's own nodes
-    /// are ever touched, so nothing outside the controller is affected.
-    pub fn is_supported(&self) -> bool {
-        !self.nodes.is_empty()
-    }
-
-    /// Groups that lose access to this controller while the bridge is running.
-    ///
-    /// Not an obstacle, but worth surfacing: a user who reaches the controller
-    /// through one of these will see it disappear, and should be told why
-    /// rather than left guessing.
-    pub fn affected_groups(&self) -> BTreeSet<String> {
-        self.models
-            .iter()
-            .filter_map(|(_, model)| match model {
-                AccessModel::DeviceGroup { group } => Some(group.clone()),
-                _ => None,
-            })
-            .collect()
-    }
 }
 
 fn is_root() -> bool {
@@ -152,8 +116,7 @@ fn read_uniq(hid_dir: &Path) -> Option<String> {
     let inputs = fs::read_dir(hid_dir.join("input")).ok()?;
     for input in inputs.flatten() {
         if let Ok(uniq) = fs::read_to_string(input.path().join("uniq")) {
-            let uniq = uniq.trim().to_ascii_lowercase();
-            if !uniq.is_empty() {
+            if let Ok(uniq) = normalize_address(uniq.trim()) {
                 return Some(uniq);
             }
         }
@@ -161,10 +124,10 @@ fn read_uniq(hid_dir: &Path) -> Option<String> {
     None
 }
 
-fn bluetooth_dualsense_dirs() -> Vec<PathBuf> {
+fn hooked_dualsense_dirs() -> Vec<PathBuf> {
     let prefix = format!(
         "{}:{}:{}.",
-        BUS_BLUETOOTH,
+        BUS_HOOKED_USB,
         SONY_VENDOR.to_ascii_uppercase(),
         DUALSENSE_PRODUCT.to_ascii_uppercase()
     );
@@ -180,6 +143,22 @@ fn bluetooth_dualsense_dirs() -> Vec<PathBuf> {
                 .is_some_and(|name| name.starts_with(&prefix))
         })
         .collect()
+}
+
+/// Nodes for a hooked Bluetooth controller. A physical USB device never lives
+/// below the UHID root and therefore cannot enter this set.
+pub fn discover_hooked_for(uniq: &str) -> Vec<Node> {
+    let Ok(wanted) = normalize_address(uniq) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<Node> = hooked_dualsense_dirs()
+        .iter()
+        .filter(|dir| read_uniq(dir).as_deref() == Some(wanted.as_str()))
+        .flat_map(|dir| collect_nodes(dir))
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes
 }
 
 fn collect_nodes(hid_dir: &Path) -> Vec<Node> {
@@ -205,7 +184,8 @@ fn collect_nodes(hid_dir: &Path) -> Vec<Node> {
                 let Some(name) = child.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if name.starts_with("event") || name.starts_with("js") {
+                if name.starts_with("event") || name.starts_with("js") || name.starts_with("mouse")
+                {
                     nodes.push(Node {
                         path: PathBuf::from("/dev/input").join(name),
                         kind: NodeKind::Input,
@@ -220,182 +200,199 @@ fn collect_nodes(hid_dir: &Path) -> Vec<Node> {
     nodes
 }
 
-/// The address of the first Bluetooth DualSense present.
-///
-/// Read from sysfs rather than from a feature report, so a caller can scope a
-/// claim to one controller before opening anything.
-pub fn first_address() -> Option<String> {
-    bluetooth_dualsense_dirs()
-        .iter()
-        .find_map(|dir| read_uniq(dir))
-}
-
-/// Every Bluetooth DualSense node currently present.
-pub fn discover() -> Vec<Node> {
-    let mut nodes: Vec<Node> = bluetooth_dualsense_dirs()
-        .iter()
-        .flat_map(|dir| collect_nodes(dir))
-        .collect();
-    nodes.sort();
-    nodes.dedup();
-    nodes
-}
-
-/// The nodes belonging to one controller, identified by its address.
-pub fn discover_for(uniq: &str) -> Vec<Node> {
-    let wanted = uniq.to_ascii_lowercase();
-    let mut nodes: Vec<Node> = bluetooth_dualsense_dirs()
-        .iter()
-        .filter(|dir| read_uniq(dir).as_deref() == Some(wanted.as_str()))
-        .flat_map(|dir| collect_nodes(dir))
-        .collect();
-    nodes.sort();
-    nodes.dedup();
-    nodes
-}
-
-fn group_name(gid: u32) -> String {
-    // Safety: getgrgid returns a pointer into a static buffer or null.
-    unsafe {
-        let entry = libc::getgrgid(gid);
-        if entry.is_null() {
-            return gid.to_string();
-        }
-        std::ffi::CStr::from_ptr((*entry).gr_name)
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-fn has_named_acl(path: &Path) -> bool {
-    // `getfacl -p` keeps the path verbatim; named entries look like "user:foo:rw-".
-    let Ok(output) = Command::new("getfacl").arg("-p").arg(path).output() else {
-        return false;
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.starts_with("user:") && !line.starts_with("user::"))
-}
-
-fn access_model(path: &Path) -> AccessModel {
-    if has_named_acl(path) {
-        return AccessModel::LoginAcl;
-    }
-    let Ok(meta) = fs::metadata(path) else {
-        return AccessModel::RootOnly;
-    };
-    let mode = meta.mode() & 0o777;
-    if mode & 0o006 != 0 {
-        return AccessModel::WorldReadable;
-    }
-    if mode & 0o060 != 0 && meta.gid() != 0 {
-        return AccessModel::DeviceGroup {
-            group: group_name(meta.gid()),
-        };
-    }
-    AccessModel::RootOnly
-}
-
-/// Inspect the machine without changing anything.
-pub fn survey() -> Survey {
-    let nodes = discover();
-    let models = nodes
-        .iter()
-        .map(|node| (node.path.clone(), access_model(&node.path)))
-        .collect();
-    Survey { nodes, models }
-}
-
 fn rules_dir() -> Option<PathBuf> {
-    RULE_DIRS
-        .iter()
-        .map(PathBuf::from)
-        .find(|dir| fs::create_dir_all(dir).is_ok() && dir.is_dir())
+    RULE_DIRS.iter().map(PathBuf::from).find(|dir| {
+        if fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        fs::symlink_metadata(dir).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == 0
+                && metadata.mode() & 0o022 == 0
+        })
+    })
 }
 
-fn rule_text(uniq: Option<&str>) -> String {
-    // The INPUT line is scoped to one controller's address when one is given:
-    // input devices carry a `uniq` attribute, and those nodes are what games
-    // and the desktop read, so a second un-bridged DualSense keeps working.
-    //
-    // It clears `ID_INPUT*` as well as dropping the tag, and that part is not
-    // belt and braces — it is the only thing that works. Revoking the ACL
-    // does not take the device away from the desktop, because logind opens
-    // seat devices as root and hands the descriptor to the compositor; `lsof`
-    // showed kwin holding the real touchpad the whole time it was supposedly
-    // hidden. libinput decides what a device *is* from these properties, so
-    // clearing them is how a device stops being a touchpad, a joystick and a
-    // pointer to everything above evdev.
-    //
-    // The visible symptom this fixes: two DualSense touchpads registered on
-    // seat0 at once, both with tap-to-click, both fed by the same finger.
-    // One touch moved the cursor twice and tapped twice — reported as the
-    // pointer jittering and clicking by itself.
-    //
-    // The HIDRAW line is deliberately NOT scoped. The uhid HID device exposes
-    // no `uniq` attribute on this kernel, so an ATTRS{uniq} match there
-    // silently never fires — verified with `udevadm test`, which showed the
-    // supposedly-hidden node sailing through to the uaccess grant. Hiding
-    // every Bluetooth DualSense's raw protocol channel is the acceptable
-    // cost: raw hidraw is the bridge's own channel, not something a second
-    // controller needs for ordinary play.
-    let input_scope = uniq
-        .map(|mac| format!("ATTRS{{uniq}}==\"{mac}\", "))
-        .unwrap_or_default();
+fn hooked_rule_text(uniq: &str) -> String {
+    let input_scope = format!("ATTRS{{uniq}}==\"{}\", ", uniq.to_ascii_lowercase());
     format!(
-        "# ds5bridge: hand the Bluetooth DualSense to the bridge alone.\n\
-         #\n\
-         # The number matters. 60-steam-input.rules and 70-uaccess.rules add the\n\
-         # uaccess tag; 73-seat-late.rules is what turns it into an ACL. Dropping\n\
-         # the tag any later than 72 is too late, because 73 has already queued\n\
-         # the action by then.\n\
-         #\n\
-         # Only the Bluetooth transport is matched, so a cabled controller keeps\n\
-         # working normally. Written under /run, so a reboot clears it.\n\
-         KERNEL==\"hidraw*\", KERNELS==\"{bus}:{vendor}:{product}*\", \
-         TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\"\n\
-         SUBSYSTEM==\"input\", ATTRS{{id/bustype}}==\"{bus}\", \
-         ATTRS{{id/vendor}}==\"{lower_vendor}\", ATTRS{{id/product}}==\"{lower_product}\", {scope}\
-         TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\", \
-         ENV{{ID_INPUT}}=\"\", ENV{{ID_INPUT_JOYSTICK}}=\"\", \
-         ENV{{ID_INPUT_TOUCHPAD}}=\"\", ENV{{ID_INPUT_POINTINGSTICK}}=\"\", \
-         ENV{{ID_INPUT_MOUSE}}=\"\", ENV{{ID_INPUT_KEY}}=\"\", \
-         ENV{{ID_INPUT_ACCELEROMETER}}=\"\", ENV{{LIBINPUT_IGNORE_DEVICE}}=\"1\"\n",
-        bus = BUS_BLUETOOTH,
+        concat!(
+            "# ds5bridge: hand one hooked Bluetooth DualSense to the native bridge.\n",
+            "#\n",
+            "# BUS_USB is safe here only because DEVPATH requires BlueZ's UHID\n",
+            "# ancestry. A cabled controller and the native USB gadget live under\n",
+            "# physical/platform USB paths and cannot match either rule.\n",
+            "SUBSYSTEM==\"hidraw\", ",
+            "DEVPATH==\"/devices/virtual/misc/uhid/{bus}:{vendor}:{product}.*/hidraw/hidraw*\", \\\n",
+            "TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\"\n",
+            "SUBSYSTEM==\"input\", ",
+            "KERNEL==\"event*|js*|mouse*\", ",
+            "DEVPATH==\"/devices/virtual/misc/uhid/{bus}:{vendor}:{product}.*/input/input*/*\", \\\n",
+            "{scope}TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\", \\\n",
+            "ENV{{ID_INPUT}}=\"\", ENV{{ID_INPUT_JOYSTICK}}=\"\", \\\n",
+            "ENV{{ID_INPUT_TOUCHPAD}}=\"\", ",
+            "ENV{{ID_INPUT_POINTINGSTICK}}=\"\", \\\n",
+            "ENV{{ID_INPUT_MOUSE}}=\"\", ENV{{ID_INPUT_KEY}}=\"\", \\\n",
+            "ENV{{ID_INPUT_ACCELEROMETER}}=\"\", ",
+            "ENV{{LIBINPUT_IGNORE_DEVICE}}=\"1\"\n",
+        ),
+        bus = BUS_HOOKED_USB,
         vendor = SONY_VENDOR.to_ascii_uppercase(),
         product = DUALSENSE_PRODUCT.to_ascii_uppercase(),
-        lower_vendor = SONY_VENDOR,
-        lower_product = DUALSENSE_PRODUCT,
         scope = input_scope,
     )
 }
 
-/// The rule file for one claim: per controller, so claims are independent.
-fn rule_file_name(uniq: Option<&str>) -> String {
-    match uniq {
-        Some(mac) => format!("{RULE_PREFIX}-{}.rules", mac.replace(':', "")),
-        None => format!("{RULE_PREFIX}.rules"),
+fn hooked_rule_file_name(uniq: &str) -> String {
+    format!("{RULE_PREFIX}-hooked-{}.rules", uniq.replace(':', ""))
+}
+
+fn address_from_compact(compact: &str) -> Option<String> {
+    if compact.len() != 12 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        compact
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| std::str::from_utf8(pair).expect("ASCII hex was validated"))
+            .collect::<Vec<_>>()
+            .join(":")
+            .to_ascii_lowercase(),
+    )
+}
+
+fn normalize_address(uniq: &str) -> Result<String> {
+    let parts: Vec<_> = uniq.split(':').collect();
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|part| part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(Error::InvalidAddress(uniq.to_owned()));
+    }
+    Ok(parts.join(":").to_ascii_lowercase())
+}
+
+fn claim_lock_path(rule_path: &Path) -> Result<PathBuf> {
+    let parent = rule_path
+        .parent()
+        .ok_or_else(|| Error::ForeignLock(rule_path.to_owned()))?;
+    let name = rule_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| Error::ForeignLock(rule_path.to_owned()))?;
+    Ok(parent.join(format!(".{name}.lock")))
+}
+
+fn acquire_claim_lock(rule_path: &Path, address: &str) -> Result<File> {
+    acquire_claim_lock_inner(rule_path, address, true)
+}
+
+fn acquire_claim_lock_inner(
+    rule_path: &Path,
+    address: &str,
+    require_root_owner: bool,
+) -> Result<File> {
+    let path = claim_lock_path(rule_path)?;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options
+        .open(&path)
+        .map_err(|error| Error::Io(io::Error::other(format!("{}: {error}", path.display()))))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+        || (require_root_owner && metadata.uid() != 0)
+    {
+        return Err(Error::ForeignLock(path));
+    }
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::ActiveClaim(address.to_owned())),
+        Err(error) => Err(Error::Io(error.into())),
     }
 }
 
-fn udevadm<S: AsRef<std::ffi::OsStr>>(args: &[S]) {
-    // Best effort throughout: a missing udevadm must not strand the caller with
-    // a rule installed and no way to report it.
+/// Publish a complete rule without ever exposing a partially written `.rules`
+/// file to udev. `O_TMPFILE` also means SIGKILL cannot leave a staging name
+/// behind. The proc-fd fallback avoids requiring `CAP_DAC_READ_SEARCH` when
+/// this helper is exercised outside the root-only claim path in tests.
+fn create_rule_atomically(path: &Path, text: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rule path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rule path has no filename"))?;
+    let directory = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let temporary = openat(
+        &directory,
+        ".",
+        OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )
+    .map_err(io::Error::from)?;
+    let mut temporary = File::from(temporary);
+    temporary.write_all(text.as_bytes())?;
+    temporary.sync_all()?;
+
+    match linkat(&temporary, "", &directory, name, AtFlags::EMPTY_PATH) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::PERM | rustix::io::Errno::NOENT) => {
+            let proc_fd = format!("/proc/self/fd/{}", temporary.as_raw_fd());
+            linkat(CWD, proc_fd, &directory, name, AtFlags::SYMLINK_FOLLOW).map_err(io::Error::from)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn udevadm_best_effort<S: AsRef<std::ffi::OsStr>>(args: &[S]) {
+    // Used only after a best-effort driver recycle. Claim installation,
+    // reassertion and release all use the checked path below.
     let _ = Command::new("udevadm").args(args).status();
 }
 
-fn reload_rules() {
-    udevadm(&["control", "--reload"]);
+fn udevadm_checked<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<()> {
+    let output = Command::new("udevadm").args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "udevadm failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+    .into())
 }
 
-fn retrigger() {
-    udevadm(&[
+fn reload_rules_checked() -> Result<()> {
+    udevadm_checked(&["control", "--reload"])
+}
+
+fn restore_access_checked() -> Result<()> {
+    reload_rules_checked()?;
+    udevadm_checked(&[
         "trigger",
         "--subsystem-match=hidraw",
         "--subsystem-match=input",
         "--action=change",
-    ]);
-    udevadm(&["settle"]);
+    ])?;
+    udevadm_checked(&["settle"])
 }
 
 /// Re-run the rules over exactly these input nodes, and nothing else.
@@ -411,7 +408,7 @@ fn retrigger() {
 /// which hands back the very ACL the strip just removed — measured, not
 /// feared. Input nodes have no such re-tagging rule, so they are safe to
 /// refresh and the raw channel is left alone.
-fn refresh_input_nodes(nodes: &[Node]) {
+fn refresh_input_nodes(nodes: &[Node]) -> Result<()> {
     let mut touched = false;
     for node in nodes {
         if node.kind != NodeKind::Input {
@@ -420,15 +417,167 @@ fn refresh_input_nodes(nodes: &[Node]) {
         let Some(name) = node.path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        udevadm(&[
+        udevadm_checked(&[
             "trigger",
             "--action=change",
             &format!("--sysname-match={name}"),
-        ]);
+        ])?;
         touched = true;
     }
     if touched {
-        udevadm(&["settle"]);
+        udevadm_checked(&["settle"])?;
+    }
+    Ok(())
+}
+
+fn rollback_error(primary: Error, rollback: Result<()>) -> Error {
+    match rollback {
+        Ok(()) => primary,
+        Err(rollback) => {
+            Error::Cleanup(format!("{primary}; claim rollback also failed: {rollback}"))
+        }
+    }
+}
+
+/// Remove validated ownership markers, perform the udev restoration, and put
+/// the exact markers back if any part of that transaction fails.
+///
+/// The files are not just rules: after a crash they are the durable evidence
+/// under /run that access may still need restoring. Removing them before a
+/// failed udevadm command used to lose that evidence and made the next startup
+/// unable to retry. Re-creating only the already validated contents, then
+/// reloading them into udev, preserves both the live security boundary and a
+/// deterministic recovery path.
+fn remove_rules_then_restore<F>(rules: &[(PathBuf, String)], restore: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    remove_rules_then_restore_inner(rules, restore, || reactivate_claim_rules(rules))
+}
+
+fn remove_rules_then_restore_inner<F, R>(
+    rules: &[(PathBuf, String)],
+    restore: F,
+    reactivate_claim: R,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+    R: FnOnce() -> Result<()>,
+{
+    let mut removed = Vec::with_capacity(rules.len());
+    for (path, text) in rules {
+        if let Err(error) = fs::remove_file(path) {
+            let rollback = recreate_rule_markers(&removed).and_then(|()| {
+                if removed.is_empty() {
+                    Ok(())
+                } else {
+                    reactivate_claim()
+                }
+            });
+            return Err(rule_restore_error(Error::Io(error), rollback));
+        }
+        removed.push((path.clone(), text.clone()));
+    }
+
+    match restore() {
+        Ok(()) => Ok(()),
+        Err(primary) => {
+            let rollback = recreate_rule_markers(&removed).and_then(|()| {
+                if removed.is_empty() {
+                    Ok(())
+                } else {
+                    reactivate_claim()
+                }
+            });
+            Err(rule_restore_error(primary, rollback))
+        }
+    }
+}
+
+fn recreate_rule_markers(rules: &[(PathBuf, String)]) -> Result<()> {
+    let mut failures = Vec::new();
+    for (path, text) in rules {
+        match create_rule_atomically(path, text) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                match validate_rule_contents(path, text) {
+                    Ok(true) => {}
+                    Ok(false) => failures.push(format!("{} disappeared", path.display())),
+                    Err(error) => failures.push(error.to_string()),
+                }
+            }
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Io(io::Error::other(format!(
+            "could not recreate removed udev ownership markers: {}",
+            failures.join("; ")
+        ))))
+    }
+}
+
+/// Put a failed release transaction back into the fully claimed live state.
+///
+/// Reloading the recreated files is not enough. The failed restoration may
+/// already have retriggered some nodes and granted their login ACLs before a
+/// later `udevadm settle` failed. Re-evaluate the scoped input nodes under the
+/// restored rules, then revoke every live node again so retrying the release
+/// cannot leave a controller exposed in the meantime.
+fn reactivate_claim_rules(rules: &[(PathBuf, String)]) -> Result<()> {
+    let mut nodes = Vec::new();
+    for (path, _) in rules {
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| Error::ForeignRule(path.clone()))?;
+        let address =
+            hooked_address_from_rule_name(name).ok_or_else(|| Error::ForeignRule(path.clone()))?;
+        nodes.extend(discover_hooked_for(&address));
+    }
+    nodes.sort();
+    nodes.dedup();
+
+    reactivate_live_claim(&nodes, reload_rules_checked, refresh_input_nodes, |node| {
+        strip_live_node(&node.path)
+    })
+}
+
+fn reactivate_live_claim<R, F, S>(nodes: &[Node], reload: R, refresh: F, mut strip: S) -> Result<()>
+where
+    R: FnOnce() -> Result<()>,
+    F: FnOnce(&[Node]) -> Result<()>,
+    S: FnMut(&Node) -> Result<()>,
+{
+    let mut failures = Vec::new();
+    if let Err(error) = reload() {
+        failures.push(format!("reload recreated claim rules: {error}"));
+    }
+    if let Err(error) = refresh(nodes) {
+        failures.push(format!("refresh claimed input nodes: {error}"));
+    }
+    // Revocation is the final safety boundary. Attempt every node even when
+    // the rule reload or an earlier node failed, then report the whole result.
+    for node in nodes {
+        if let Err(error) = strip(node) {
+            failures.push(format!("revoke {}: {error}", node.path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Io(io::Error::other(failures.join("; "))))
+    }
+}
+
+fn rule_restore_error(primary: Error, rollback: Result<()>) -> Error {
+    match rollback {
+        Ok(()) => primary,
+        Err(rollback) => Error::Cleanup(format!(
+            "{primary}; restoring the udev ownership markers also failed: {rollback}"
+        )),
     }
 }
 
@@ -444,37 +593,89 @@ fn strip_live_node(path: &Path) -> Result<()> {
     // joydev nodes are world readable, so clearing ACLs alone leaves them open.
     let mode = fs::metadata(path)?.mode() & 0o777;
     if mode & 0o007 != 0 || mode & 0o070 != 0 {
-        let _ = Command::new("chmod").arg("0600").arg(path).status();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
 
-/// Remove any rule left behind by an earlier run that did not shut down
-/// cleanly, and give the affected devices their ACLs back.
-///
-/// Safe to call at startup even when nothing is stale.
-pub fn clear_stale() -> Result<bool> {
-    if !is_root() {
-        return Err(Error::NeedRoot("clearing a stale udev rule"));
+fn validate_hooked_rule(path: &Path, address: &str) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(Error::ForeignRule(path.to_owned()));
     }
-    let mut removed = false;
-    for dir in RULE_DIRS {
-        let Ok(entries) = fs::read_dir(dir) else {
+    if fs::read_to_string(path)? != hooked_rule_text(address) {
+        return Err(Error::ForeignRule(path.to_owned()));
+    }
+    Ok(true)
+}
+
+/// Remove only the stale native-hook claim for one controller.
+///
+/// The exact filename and complete generated contents must both match. An
+/// address lock prevents crash recovery from taking a live supervisor's
+/// reconnect claim.
+pub fn clear_stale_hooked_for(uniq: &str) -> Result<bool> {
+    if !is_root() {
+        return Err(Error::NeedRoot("clearing a stale hooked udev rule"));
+    }
+    let address = normalize_address(uniq)?;
+    let name = hooked_rule_file_name(&address);
+    let path = rules_dir().ok_or(Error::NoRulesDir)?.join(&name);
+    let _lock = acquire_claim_lock(&path, &address)?;
+    if !validate_hooked_rule(&path, &address)? {
+        return Ok(false);
+    }
+    remove_rules_then_restore(
+        &[(path, hooked_rule_text(&address))],
+        restore_access_checked,
+    )?;
+    Ok(true)
+}
+
+fn hooked_address_from_rule_name(name: &str) -> Option<String> {
+    let compact = name
+        .strip_prefix(&format!("{RULE_PREFIX}-hooked-"))?
+        .strip_suffix(".rules")?;
+    address_from_compact(compact)
+}
+
+/// Remove all well-formed stale rules owned by the native hooked backend.
+///
+/// Used by explicit crash recovery when the controller itself is no longer
+/// present, so its address cannot be rediscovered from sysfs.
+pub fn clear_stale_hooked() -> Result<bool> {
+    if !is_root() {
+        return Err(Error::NeedRoot("clearing stale hooked udev rules"));
+    }
+    let mut owned = Vec::new();
+    let mut locks = Vec::new();
+    let directory = rules_dir().ok_or(Error::NoRulesDir)?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            // Every claim file, scoped or not: stale means stale.
-            if name.starts_with(RULE_PREFIX) && name.ends_with(".rules") {
-                fs::remove_file(entry.path())?;
-                removed = true;
-            }
+        if !name.starts_with(&format!("{RULE_PREFIX}-hooked-")) {
+            continue;
+        }
+        let address =
+            hooked_address_from_rule_name(&name).ok_or_else(|| Error::ForeignRule(entry.path()))?;
+        locks.push(acquire_claim_lock(&entry.path(), &address)?);
+        if validate_hooked_rule(&entry.path(), &address)? {
+            owned.push((entry.path(), hooked_rule_text(&address)));
         }
     }
+    let removed = !owned.is_empty();
     if removed {
-        reload_rules();
-        retrigger();
+        remove_rules_then_restore(&owned, restore_access_checked)?;
     }
     Ok(removed)
 }
@@ -484,49 +685,55 @@ pub fn clear_stale() -> Result<bool> {
 #[derive(Debug)]
 pub struct Claim {
     rule_path: PathBuf,
+    rule_text: String,
+    address: String,
     released: bool,
+    _lock: File,
 }
 
 impl Claim {
-    /// Install the rule and take the nodes that are already present.
-    ///
-    /// The rule covers controllers that connect later; live nodes have to be
-    /// stripped directly, because the `uaccess` builtin never revokes.
-    ///
-    /// Claims every Bluetooth DualSense. Prefer [`Claim::engage_for`], which
-    /// takes only the controller actually being bridged.
-    pub fn engage() -> Result<Self> {
-        Self::engage_inner(None)
-    }
-
-    /// Claim one controller, identified by its Bluetooth address as sysfs
-    /// reports it (lowercase, colon separated).
-    ///
-    /// A second DualSense someone else is using at the same machine stays
-    /// untouched: the rule and the live-node strip are both scoped to this
-    /// address.
-    pub fn engage_for(uniq: &str) -> Result<Self> {
-        Self::engage_inner(Some(&uniq.to_ascii_lowercase()))
-    }
-
-    fn engage_inner(uniq: Option<&str>) -> Result<Self> {
+    /// Claim a Bluetooth controller after the UHID hook has changed its bus to
+    /// USB. The generated rule is path-scoped to UHID so real USB devices are
+    /// never affected.
+    pub fn engage_hooked_for(uniq: &str) -> Result<Self> {
+        let address = normalize_address(uniq)?;
         if !is_root() {
             return Err(Error::NeedRoot("claiming the controller"));
         }
         let dir = rules_dir().ok_or(Error::NoRulesDir)?;
-        let rule_path = dir.join(rule_file_name(uniq));
-        fs::write(&rule_path, rule_text(uniq))?;
-        reload_rules();
+        let rule_path = dir.join(hooked_rule_file_name(&address));
+        let text = hooked_rule_text(&address);
+        let claim_lock = acquire_claim_lock(&rule_path, &address)?;
+        let adopted = validate_hooked_rule(&rule_path, &address)?;
+        if !adopted {
+            create_rule_atomically(&rule_path, &text)?;
+        }
+        if let Err(error) = reload_rules_checked() {
+            if !adopted {
+                if let Err(rollback) = fs::remove_file(&rule_path) {
+                    return Err(Error::Io(io::Error::other(format!(
+                        "{error}; remove failed claim rule {}: {rollback}",
+                        rule_path.display()
+                    ))));
+                }
+                if let Err(rollback) = reload_rules_checked() {
+                    return Err(Error::Io(io::Error::other(format!(
+                        "{error}; reload after removing failed claim rule: {rollback}"
+                    ))));
+                }
+            }
+            return Err(error);
+        }
 
-        let claim = Claim {
+        let mut claim = Claim {
             rule_path,
+            rule_text: text,
+            address,
             released: false,
+            _lock: claim_lock,
         };
 
-        let nodes = match uniq {
-            Some(mac) => discover_for(mac),
-            None => discover(),
-        };
+        let nodes = discover_hooked_for(&claim.address);
         // Refresh BEFORE stripping, and the order is the whole trick.
         //
         // The refresh is a udev `change`, and a change re-runs
@@ -541,9 +748,15 @@ impl Claim {
         // strip. Nothing triggers another event afterwards, and the refresh
         // has by then cleared `ID_INPUT_JOYSTICK`, so even a later event
         // would no longer match the rule that re-grants.
-        refresh_input_nodes(&nodes);
+        if let Err(error) = refresh_input_nodes(&nodes) {
+            let rollback = claim.try_release();
+            return Err(rollback_error(error, rollback));
+        }
         for node in &nodes {
-            strip_live_node(&node.path)?;
+            if let Err(error) = strip_live_node(&node.path) {
+                let rollback = claim.try_release();
+                return Err(rollback_error(error, rollback));
+            }
         }
         Ok(claim)
     }
@@ -559,12 +772,9 @@ impl Claim {
     /// rule catches them as they are created, but this closes the gap for
     /// anything the rule cannot reach — and costs nothing when there is
     /// nothing to do.
-    pub fn reassert(&self, uniq: Option<&str>) -> Result<()> {
-        let nodes = match uniq {
-            Some(mac) => discover_for(mac),
-            None => discover(),
-        };
-        refresh_input_nodes(&nodes);
+    pub fn reassert(&self) -> Result<()> {
+        let nodes = discover_hooked_for(&self.address);
+        refresh_input_nodes(&nodes)?;
         for node in &nodes {
             strip_live_node(&node.path)?;
         }
@@ -576,20 +786,45 @@ impl Claim {
         self.release_inner()
     }
 
+    /// Try to release while retaining this handle if a transient udev step
+    /// fails. A supervisor can retry without reconstructing ownership state.
+    pub fn try_release(&mut self) -> Result<()> {
+        self.release_inner()
+    }
+
     fn release_inner(&mut self) -> Result<()> {
         if self.released {
             return Ok(());
         }
-        self.released = true;
-        if self.rule_path.exists() {
-            fs::remove_file(&self.rule_path)?;
-        }
-        reload_rules();
+        let owned = validate_rule_contents(&self.rule_path, &self.rule_text)?
+            .then(|| vec![(self.rule_path.clone(), self.rule_text.clone())]);
         // Retriggering is what restores access: the uaccess builtin runs again
         // now that the tag survives, and re-adds the ACL for the live session.
-        retrigger();
+        // Keep this strict on the explicit release path. If one command fails,
+        // `Drop` retries because `released` remains false.
+        remove_rules_then_restore(owned.as_deref().unwrap_or(&[]), restore_access_checked)?;
+        self.released = true;
         Ok(())
     }
+}
+
+fn validate_rule_contents(path: &Path, expected: &str) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(Error::ForeignRule(path.to_owned()));
+    }
+    if fs::read_to_string(path)? != expected {
+        return Err(Error::ForeignRule(path.to_owned()));
+    }
+    Ok(true)
 }
 
 impl Drop for Claim {
@@ -617,19 +852,22 @@ impl Drop for Claim {
 /// actually disconnected goes dark and has to be woken by hand.
 ///
 /// Best effort by design. If the driver interface is missing or the rebind
-/// fails, the caller still has a working claim for everything that opens the
-/// controller from now on.
-pub fn recycle_nodes(uniq: Option<&str>) -> bool {
+/// fails, the caller reports startup failure instead of falling back to a
+/// second device backend.
+pub fn recycle_hooked_nodes(uniq: &str) -> bool {
+    recycle_dirs(hooked_dualsense_dirs(), uniq)
+}
+
+fn recycle_dirs(dirs: Vec<PathBuf>, uniq: &str) -> bool {
     let driver = Path::new(PLAYSTATION_DRIVER);
     if !driver.is_dir() {
         return false;
     }
+    let wanted = uniq.to_ascii_lowercase();
     let mut recycled = false;
-    for dir in bluetooth_dualsense_dirs() {
-        if let (Some(wanted), Some(found)) = (uniq, read_uniq(&dir)) {
-            if wanted.to_ascii_lowercase() != found {
-                continue;
-            }
+    for dir in dirs {
+        if read_uniq(&dir).as_deref() != Some(wanted.as_str()) {
+            continue;
         }
         let Some(id) = dir.file_name().and_then(OsStr::to_str) else {
             continue;
@@ -645,26 +883,241 @@ pub fn recycle_nodes(uniq: Option<&str>) -> bool {
     if recycled {
         // The nodes are brand new; give udev a moment to have finished with
         // them before anything tries to open them.
-        udevadm(&["settle"]);
+        udevadm_best_effort(&["settle"]);
     }
     recycled
 }
 
-/// Whether an unprivileged user can still open a node, used to verify a claim
-/// rather than assume it worked.
-pub fn readable_by(path: &Path, uid: u32) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if uid == 0 {
-        return true;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooked_claim_is_scoped_to_uhid_and_not_generic_usb() {
+        let rule = hooked_rule_text("7c:66:ef:4c:62:97");
+        assert!(rule
+            .contains("DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/hidraw/hidraw*\""));
+        assert!(rule.contains("ATTRS{uniq}==\"7c:66:ef:4c:62:97\""));
+        assert!(rule.contains("KERNEL==\"event*|js*|mouse*\""));
+        assert!(rule
+            .contains("DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/input/input*/*\""));
+        assert!(!rule.contains("ATTRS{id/bustype}==\"0003\""));
+        assert!(!rule.contains("/sys/bus/usb"));
+        assert!(rule.lines().all(|line| !line.trim_start().starts_with('+')));
+        assert!(rule
+            .lines()
+            .any(|line| line.trim_start().starts_with("TAG-=\"uaccess\"")));
+        assert!(rule
+            .lines()
+            .any(|line| line.trim_start().starts_with("ENV{ID_INPUT}=\"\"")));
     }
-    if has_named_acl(path) {
-        return true;
+
+    #[test]
+    fn collect_nodes_includes_every_private_input_character_device() {
+        let temporary = tempfile::tempdir().unwrap();
+        let hid = temporary.path().join("hid");
+        fs::create_dir_all(hid.join("hidraw/hidraw7")).unwrap();
+        for name in ["event9", "js2", "mouse4", "power"] {
+            fs::create_dir_all(hid.join("input/input3").join(name)).unwrap();
+        }
+
+        let nodes = collect_nodes(&hid);
+        assert!(nodes.contains(&Node {
+            path: PathBuf::from("/dev/hidraw7"),
+            kind: NodeKind::Hidraw,
+        }));
+        for path in ["/dev/input/event9", "/dev/input/js2", "/dev/input/mouse4"] {
+            assert!(nodes.contains(&Node {
+                path: PathBuf::from(path),
+                kind: NodeKind::Input,
+            }));
+        }
+        assert_eq!(nodes.len(), 4, "non-device input children stay excluded");
     }
-    let mode = meta.mode() & 0o777;
-    if meta.uid() == uid {
-        return mode & 0o400 != 0;
+
+    #[test]
+    fn failed_access_restore_recreates_exact_retry_markers() {
+        use std::cell::Cell;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("first.rules");
+        let second = temporary.path().join("second.rules");
+        fs::write(&first, "first\n").unwrap();
+        fs::write(&second, "second\n").unwrap();
+        let rules = vec![
+            (first.clone(), "first\n".to_string()),
+            (second.clone(), "second\n".to_string()),
+        ];
+        let reactivated = Cell::new(false);
+
+        let error = remove_rules_then_restore_inner(
+            &rules,
+            || Err(Error::Io(io::Error::other("injected udev failure"))),
+            || {
+                reactivated.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("injected udev failure"));
+        assert!(reactivated.get(), "restored claim rules must be reloaded");
+        assert_eq!(fs::read_to_string(first).unwrap(), "first\n");
+        assert_eq!(fs::read_to_string(second).unwrap(), "second\n");
     }
-    mode & 0o004 != 0
+
+    #[test]
+    fn failed_claim_reactivation_is_reported_without_losing_markers() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("claim.rules");
+        fs::write(&path, "claim\n").unwrap();
+
+        let error = remove_rules_then_restore_inner(
+            &[(path.clone(), "claim\n".to_string())],
+            || Err(Error::Io(io::Error::other("restore failed"))),
+            || Err(Error::Io(io::Error::other("claim reload failed"))),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("restore failed"));
+        assert!(message.contains("claim reload failed"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "claim\n");
+    }
+
+    #[test]
+    fn failed_cleanup_rollback_is_classified_for_the_supervisor() {
+        let error = rollback_error(
+            Error::Io(io::Error::other("claim setup failed")),
+            Err(Error::Io(io::Error::other("claim rollback failed"))),
+        );
+        assert!(error.is_cleanup_failure());
+    }
+
+    #[test]
+    fn successful_access_restore_consumes_retry_markers() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("claim.rules");
+        fs::write(&path, "claim\n").unwrap();
+
+        remove_rules_then_restore(&[(path.clone(), "claim\n".to_string())], || Ok(())).unwrap();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_reactivation_still_revokes_every_live_node() {
+        use std::cell::RefCell;
+
+        let nodes = vec![
+            Node {
+                path: PathBuf::from("/dev/hidraw1"),
+                kind: NodeKind::Hidraw,
+            },
+            Node {
+                path: PathBuf::from("/dev/input/event2"),
+                kind: NodeKind::Input,
+            },
+        ];
+        let stripped = RefCell::new(Vec::new());
+
+        let error = reactivate_live_claim(
+            &nodes,
+            || Err(Error::Io(io::Error::other("reload failed"))),
+            |_| Err(Error::Io(io::Error::other("refresh failed"))),
+            |node| {
+                stripped.borrow_mut().push(node.path.clone());
+                if node.path == Path::new("/dev/hidraw1") {
+                    Err(Error::Io(io::Error::other("strip failed")))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            *stripped.borrow(),
+            vec![nodes[0].path.clone(), nodes[1].path.clone()]
+        );
+        let message = error.to_string();
+        assert!(message.contains("reload failed"));
+        assert!(message.contains("refresh failed"));
+        assert!(message.contains("strip failed"));
+    }
+
+    #[test]
+    fn hooked_claim_name_is_address_scoped() {
+        assert_eq!(
+            hooked_rule_file_name("7c:66:ef:4c:62:97"),
+            "72-ds5bridge-claim-hooked-7c66ef4c6297.rules"
+        );
+    }
+
+    #[test]
+    fn only_exact_controller_addresses_are_accepted() {
+        assert_eq!(RULE_DIRS, ["/run/udev/rules.d"]);
+        assert_eq!(
+            normalize_address("7C:66:EF:4C:62:97").unwrap(),
+            "7c:66:ef:4c:62:97"
+        );
+        assert!(matches!(
+            normalize_address("../../etc/passwd"),
+            Err(Error::InvalidAddress(_))
+        ));
+    }
+
+    #[test]
+    fn a_live_address_lock_prevents_claim_takeover() {
+        let temporary = tempfile::tempdir().unwrap();
+        let rule = temporary
+            .path()
+            .join(hooked_rule_file_name("7c:66:ef:4c:62:97"));
+        let first = acquire_claim_lock_inner(&rule, "7c:66:ef:4c:62:97", false).unwrap();
+        assert!(matches!(
+            acquire_claim_lock_inner(&rule, "7c:66:ef:4c:62:97", false),
+            Err(Error::ActiveClaim(address)) if address == "7c:66:ef:4c:62:97"
+        ));
+        drop(first);
+        acquire_claim_lock_inner(&rule, "7c:66:ef:4c:62:97", false).unwrap();
+    }
+
+    #[test]
+    fn hooked_rollback_names_round_trip_only_exact_addresses() {
+        let name = hooked_rule_file_name("7c:66:ef:4c:62:97");
+        assert_eq!(
+            hooked_address_from_rule_name(&name).as_deref(),
+            Some("7c:66:ef:4c:62:97")
+        );
+        assert!(hooked_address_from_rule_name("72-ds5bridge-claim.rules").is_none());
+        assert!(
+            hooked_address_from_rule_name("72-ds5bridge-claim-hooked-7c66ef4c62.rules").is_none()
+        );
+        assert!(
+            hooked_address_from_rule_name("72-ds5bridge-claim-hooked-7c66ef4c62zz.rules").is_none()
+        );
+    }
+
+    #[test]
+    fn hooked_claim_rule_is_accepted_by_udev_when_available() {
+        let path = std::env::temp_dir().join(format!(
+            "72-ds5bridge-hooked-rule-test-{}.rules",
+            std::process::id()
+        ));
+        fs::write(&path, hooked_rule_text("7c:66:ef:4c:62:97")).unwrap();
+        let output = Command::new("udevadm")
+            .args(["verify", "--no-summary", "--no-style"])
+            .arg(&path)
+            .output();
+        let _ = fs::remove_file(&path);
+
+        let Ok(output) = output else {
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "udevadm rejected generated rule: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

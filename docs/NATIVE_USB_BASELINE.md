@@ -55,9 +55,16 @@ Both controllers expose identical USB and HID descriptors:
 | Raw USB descriptor bytes | 245 bytes, SHA-256 `8575effbce04e66d452ef0219fce7f9eee96fc8d6dc554b5199c1676f8eeb935` |
 | HID report descriptor | 289 bytes, SHA-256 `4f48767516627510521512af13c20a064877465122b7bcc7cac1f3b608d37994` |
 
-The sysfs `descriptors` pseudo-file reports a misleading `stat` size of 65553
-bytes on this kernel but reaches EOF after 245 bytes. The collector records the
-bytes actually read and cross-checks them with `lsusb -v`.
+The sysfs `descriptors` pseudo-file reports a fixed `stat` size of 65553 bytes
+on this kernel but a sequential read reaches EOF after 245 bytes. Tools such as
+GNU `wc -c` may trust `st_size` and therefore print 65553 without reading the
+file. The collector uses `dd` to record the bytes actually read and
+cross-checks them with `lsusb -v`.
+
+`crates/ds5-usb` keeps those bytes as an executable userspace contract. Its
+tests verify both capture hashes, descriptor boundaries, interface order,
+endpoint parameters and the native short capture Feature Unit before any code
+is allowed to select Sony identity.
 
 The configuration has four interfaces:
 
@@ -70,6 +77,31 @@ The configuration has four interfaces:
 
 The playback channel map is `FL, FR, RL, RR`; capture is `FL, FR`. Detailed UCM
 splits and channel routing are documented in `docs/modules/device-model.md`.
+
+## Native audio controls
+
+The host-side ALSA capture records both raw UAC ranges and the controls that
+Linux exposes to applications:
+
+| Feature Unit | Host control | Raw range (1/256 dB) | ALSA range |
+|---:|---|---:|---:|
+| 2 | playback volume | `-25600..0` | `0..100`, `-100..0 dB` |
+| 2 | playback mute | inverted boolean switch | off/on |
+| 5 | headset capture volume | `0..12288` | `0..101`, `0..48 dB` |
+| 5 | headset capture mute | inverted boolean switch | off/on |
+
+Linux v6.16.12 exposes a UAC1 volume maximum as
+`DIV_ROUND_UP(max - min, res)`. The playback surface is consistent with a
+resolution of `256`; the only integer resolution that maps the captured
+capture range to `0..101` is `122`. The Stage 8 candidate uses those values to
+match the native ALSA surface.
+
+This is a derivation from recorded ALSA state, not a direct observation of the
+raw capture `GET_RES` response. `tools/read-dualsense-uac1.c` can read standard
+descriptors without changing the device, but Linux correctly returns `EBUSY`
+when it attempts to claim an audio interface already owned by
+`snd-usb-audio`. The driver was not unbound for data collection. A raw usbmon
+`GET_RES` payload remains to be retained during a future natural enumeration.
 
 ## Native HID surface
 
@@ -122,7 +154,7 @@ short to carry a CRC pass through unchanged. Captured hooked replies `0x0B`,
 `0x22`, `0x81`, `0x83`, `0xF1` and `0xF2` all had valid Bluetooth `0xA3` CRC
 trailers; converting them changes no body bytes.
 
-## What the hook reproduces
+## What the hook and native backend reproduce
 
 For the generation `0x04` controller, switching from native USB to Bluetooth
 through the hook preserves its own `0x00000414` hardware info,
@@ -132,10 +164,19 @@ the native Sony name, `BUS_USB`, VID/PID, HID 1.11 identity, country 0, the exac
 1.11 makes the resulting input version `0x8111`, matching native USB rather
 than the former hooked value `0x8100`.
 
-UHID cannot create a physical USB parent, USB Audio interfaces, isochronous
-endpoints, or an `snd-usb-audio` card. Those remain explicit compatibility gaps;
-the Bluetooth-private audio transport and PipeWire nodes are separate from HID
-identity emulation.
+UHID by itself cannot create a USB parent, USB Audio interfaces, isochronous
+endpoints or an `snd-usb-audio` card. The Stage 8 candidate closes that gap by
+placing the measured UAC1 function and FunctionFS HID interface under the
+project HCD/UDC. On 2026-07-28 its token-gated Sony session reproduced the exact
+USB and HID hashes, `iSerial=0`, normal `hid-playstation` feature probing, the
+four input children, battery, six LEDs, one host USB audio card and the Sony UCM
+profile's two playback choices plus microphone. The hooked controller's
+`0x00000414` hardware, `0x0110002a` firmware and derived virtual MAC were visible
+through that USB parent.
+
+This is qualification evidence, not a release claim. Games, Proton and
+community tools, physical headset insertion and human listening/haptics checks
+remain separate acceptance gates.
 
 ## Protocol references
 

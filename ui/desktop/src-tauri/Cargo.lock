@@ -643,6 +643,7 @@ dependencies = [
 name = "ds5bridge-desktop"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tauri",
  "tauri-build",
 ]

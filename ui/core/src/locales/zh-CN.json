@@ -13,7 +13,7 @@
       "no_controller": "请打开手柄，或先通过蓝牙配对。",
       "available": "已就绪。打开后手柄会对其他程序隐藏，并发布一个有线设备。",
       "bridged": "正常工作中。游戏看到的是一只有线 DualSense。",
-      "blocked": "本机以桥接不会覆盖的方式授予手柄访问权限。"
+      "blocked": "桥接当前无法安全继续，请查看具体原因。"
     }
   },
   "link": {
@@ -97,13 +97,20 @@
     "mic": "麦克风",
     "micHint": "开启后手柄会持续回传音频流",
     "level": "麦克风电平",
-    "unavailable": "无法连接 PipeWire，音频已关闭。输入与振动不受影响。",
     "idle": "桥接运行后音频设备才会出现。",
     "buffer": "音频缓冲",
     "bufferHint": "手柄预留多少缓冲。越大越稳，但延迟也越大。",
     "bufferUnit": "{value} 帧",
+    "trim": "分声道调校增益",
+    "trimHint": "这是可选的桥接侧调校。0.00 dB 精确等于 1.00×，不会修改采样；原生 USB 音量控制仍是独立的一层。",
+    "trimSpeakerLeft": "扬声器左声道",
+    "trimSpeakerRight": "扬声器右声道",
+    "trimHapticsLeft": "左侧音圈马达",
+    "trimHapticsRight": "右侧音圈马达",
+    "trimMicrophone": "麦克风",
+    "trimReset": "全部恢复为 1.00×",
     "test": "自检",
-    "testHint": "由桥接自己生成，不经过 PipeWire",
+    "testHint": "由桥接直接生成，用于检查编解码与蓝牙传输",
     "testTone": "播放测试音",
     "testRumble": "震动",
     "testBoth": "测试音 + 震动",

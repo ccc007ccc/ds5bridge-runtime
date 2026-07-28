@@ -13,10 +13,12 @@
 //! superwideband — with the stereo bit set and one 10 ms frame. The DualSense
 //! has a two-microphone array, so stereo is what it has to send.
 //!
-//! We decode it to mono deliberately. `opus_decode` downmixes a stereo packet
-//! into a mono buffer, which is both what a microphone source wants and what
-//! the ALSA UCM profile's "Mic" device does with the real hardware's
-//! two-channel capture stream.
+//! The real USB device exposes two PCM channels and Sony's ALSA UCM profile
+//! selects AUX0 for the mono "Mic" source. Decode the private Bluetooth
+//! stream as stereo and select its first channel as well. Asking libopus for
+//! mono would downmix both channels before UCM sees them, changing level and
+//! folding the second microphone's noise into a path where native USB does
+//! neither.
 //!
 //! This was wrong for a while in an instructive way: the fixture shipped in
 //! these tests was `0xB0` — CELT, *wideband*, *mono* — copied from the
@@ -112,40 +114,53 @@ impl SpeakerEncoder {
     }
 }
 
-/// Decodes the microphone's 71-byte frames to 10 ms of mono PCM.
+/// Decodes the microphone's 71-byte stereo frames and selects native AUX0.
 pub struct MicDecoder {
     decoder: opus::Decoder,
+    stereo: [i16; FRAME_SAMPLES * 2],
 }
 
 impl MicDecoder {
     pub fn new() -> Result<Self> {
-        // Mono, matching the firmware's decoder. The packet TOC governs what
-        // the bitstream contains; libopus downmixes if a stereo frame ever
-        // arrives, so this cannot lose the stream, only fold it.
         Ok(MicDecoder {
-            decoder: opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono)?,
+            decoder: opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo)?,
+            stereo: [0; FRAME_SAMPLES * 2],
         })
     }
 
-    /// Decode one frame; returns the samples written (one channel).
+    fn decode_aux0(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize> {
+        let stereo_len = (out.len() * 2).min(self.stereo.len());
+        let samples = self
+            .decoder
+            .decode(packet, &mut self.stereo[..stereo_len], false)?;
+        for (output, input) in out[..samples]
+            .iter_mut()
+            .zip(self.stereo[..samples * 2].chunks_exact(2))
+        {
+            *output = input[0];
+        }
+        Ok(samples)
+    }
+
+    /// Decode one frame; returns the AUX0 samples written.
     pub fn decode(
         &mut self,
         frame: &[u8; MIC_OPUS_FRAME_LEN],
         out: &mut [i16; FRAME_SAMPLES],
     ) -> Result<usize> {
-        Ok(self.decoder.decode(frame, out, false)?)
+        self.decode_aux0(frame, out)
     }
 
     /// Decode a packet of any length. The microphone's frames are fixed at 71
     /// bytes, but the speaker's are 200, and the loopback check needs both.
     pub fn decode_slice(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize> {
-        Ok(self.decoder.decode(packet, out, false)?)
+        self.decode_aux0(packet, out)
     }
 
     /// Fill in for one lost frame, letting the codec extrapolate rather than
     /// leaving a hard click of silence.
     pub fn conceal(&mut self, out: &mut [i16; FRAME_SAMPLES]) -> Result<usize> {
-        Ok(self.decoder.decode(&[], out, false)?)
+        self.decode_aux0(&[], out)
     }
 }
 
@@ -295,6 +310,25 @@ mod tests {
             "the capture contains speech, not silence; got peak {}",
             peak(&pcm)
         );
+    }
+
+    #[test]
+    fn microphone_mono_matches_the_native_aux0_channel() {
+        let mut decoder = MicDecoder::new().unwrap();
+        let mut mono = [0i16; FRAME_SAMPLES];
+        let samples = decoder.decode(&CAPTURED_MIC_FRAME, &mut mono).unwrap();
+
+        let mut reference = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo).unwrap();
+        let mut stereo = [0i16; FRAME_SAMPLES * 2];
+        let reference_samples = reference
+            .decode(&CAPTURED_MIC_FRAME, &mut stereo, false)
+            .unwrap();
+
+        assert_eq!(samples, reference_samples);
+        assert!(mono
+            .iter()
+            .zip(stereo.chunks_exact(2))
+            .all(|(actual, pair)| *actual == pair[0]));
     }
 
     #[test]

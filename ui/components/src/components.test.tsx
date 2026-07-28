@@ -1,7 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { setLocale, type Status, type Telemetry, type Transport } from "@ds5bridge/core";
+import {
+  DEFAULT_AUDIO_STATUS,
+  PROTOCOL_VERSION,
+  setLocale,
+  type Status,
+  type Telemetry,
+  type Transport,
+} from "@ds5bridge/core";
 
 import {
   ConnectionNotice,
@@ -27,6 +34,7 @@ const bridged: Status = {
   real_mac: "a0:fa:9c:35:29:6f",
   virtual_mac: "a2:fa:9c:35:29:6f",
   uptime_ms: 125_000,
+  audio: DEFAULT_AUDIO_STATUS,
 };
 
 /** The shape measured on real hardware, not an invented one. */
@@ -98,7 +106,11 @@ describe("the switch", () => {
     const toggled = vi.fn();
     render(
       <StatusHeader
-        status={{ state: "available", hidraw: "/dev/hidraw6" }}
+        status={{
+          state: "available",
+          hidraw: "/dev/hidraw6",
+          audio: DEFAULT_AUDIO_STATUS,
+        }}
         onToggle={toggled}
       />,
     );
@@ -117,7 +129,12 @@ describe("the switch", () => {
   });
 
   it("cannot be pressed with no controller", () => {
-    render(<StatusHeader status={{ state: "no_controller" }} onToggle={() => {}} />);
+    render(
+      <StatusHeader
+        status={{ state: "no_controller", audio: DEFAULT_AUDIO_STATUS }}
+        onToggle={() => {}}
+      />,
+    );
     expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
   });
 
@@ -129,6 +146,7 @@ describe("the switch", () => {
         status={{
           state: "blocked",
           reason: "access is granted by membership of input",
+          audio: DEFAULT_AUDIO_STATUS,
         }}
         onToggle={() => {}}
       />,
@@ -243,7 +261,7 @@ describe("diagnostics", () => {
   it("omits what it does not have instead of printing blanks", () => {
     render(
       <Diagnostics
-        status={{ state: "no_controller" }}
+        status={{ state: "no_controller", audio: DEFAULT_AUDIO_STATUS }}
         telemetry={null}
         connection={{ kind: "unreachable", message: "x" }}
         daemonVersion={1}
@@ -266,7 +284,9 @@ describe("useBridge", () => {
       // Answer every request, so the client finishes connecting.
       const { id } = JSON.parse(line) as { id: number };
       queueMicrotask(() =>
-        this.line?.(JSON.stringify({ version: 1, id, result: { state: "available" } })),
+        this.line?.(
+          JSON.stringify({ version: PROTOCOL_VERSION, id, result: { state: "available" } }),
+        ),
       );
     }
     onLine(handler: (line: string) => void) {
@@ -302,7 +322,7 @@ describe("useBridge", () => {
     expect(JSON.parse(transport.sent[0]!).method).toBe("subscribe");
 
     await act(async () => {
-      transport.push({ version: 1, event: "telemetry", data: live });
+      transport.push({ version: PROTOCOL_VERSION, event: "telemetry", data: live });
     });
     expect(screen.getByTestId("rate").textContent).toBe("638");
   });
@@ -315,7 +335,7 @@ describe("useBridge", () => {
       expect(screen.getByTestId("connection").textContent).toBe("connected"),
     );
     await act(async () => {
-      transport.push({ version: 1, event: "telemetry", data: live });
+      transport.push({ version: PROTOCOL_VERSION, event: "telemetry", data: live });
     });
     expect(screen.getByTestId("rate").textContent).toBe("638");
 
@@ -371,21 +391,24 @@ describe("translation", () => {
 
 
 describe("the audio section", () => {
-  const audio = { available: true, buffer_len: 96, speaker: true, mic: false };
+  const audio = {
+    buffer_len: 96,
+    interval_us: 21_333,
+    speaker: true,
+    mic: false,
+    trim: {
+      speaker_left_mb: 0,
+      speaker_right_mb: 0,
+      haptics_left_mb: 0,
+      haptics_right_mb: 0,
+      microphone_mb: 0,
+      min_mb: -2_400,
+      max_mb: 1_200,
+      step_mb: 50,
+    },
+  };
 
-  it("renders nothing for a daemon that does not do audio", () => {
-    const { container } = render(
-      <AudioSection
-        audio={undefined}
-        bridged
-        onSpeaker={() => {}}
-        onMic={() => {}}
-      />,
-    );
-    expect(container.innerHTML).toBe("");
-  });
-
-  it("offers both switches while bridged and available", () => {
+  it("offers both switches while bridged", () => {
     const speaker = vi.fn();
     const mic = vi.fn();
     render(
@@ -395,19 +418,6 @@ describe("the audio section", () => {
     expect(speaker).toHaveBeenCalledWith(false);
     fireEvent.click(screen.getByTestId("audio-mic"));
     expect(mic).toHaveBeenCalledWith(true);
-  });
-
-  it("explains an unavailable PipeWire instead of offering dead switches", () => {
-    render(
-      <AudioSection
-        audio={{ ...audio, available: false, buffer_len: 96, reason: "no session" }}
-        bridged
-        onSpeaker={() => {}}
-        onMic={() => {}}
-      />,
-    );
-    expect(screen.getByRole("status").textContent).toMatch(/PipeWire/);
-    expect(screen.getByTestId("audio-speaker")).toHaveProperty("disabled", true);
   });
 
   it("shows the level meter only while the mic is on and bridged", () => {
@@ -437,7 +447,7 @@ describe("the audio section", () => {
     const buffer = vi.fn();
     render(
       <AudioSection
-        audio={{ available: true, buffer_len: 96, speaker: true, mic: false }}
+        audio={audio}
         bridged
         onSpeaker={() => {}}
         onMic={() => {}}
@@ -454,7 +464,7 @@ describe("the audio section", () => {
     const test = vi.fn();
     render(
       <AudioSection
-        audio={{ available: true, buffer_len: 96, speaker: true, mic: false }}
+        audio={audio}
         bridged
         onSpeaker={() => {}}
         onMic={() => {}}
@@ -473,7 +483,7 @@ describe("the audio section", () => {
     const test = vi.fn();
     render(
       <AudioSection
-        audio={{ available: false, buffer_len: 96, speaker: true, mic: false }}
+        audio={audio}
         bridged={false}
         onSpeaker={() => {}}
         onMic={() => {}}
@@ -483,6 +493,31 @@ describe("the audio section", () => {
     expect((screen.getByTestId("audio-test-tone") as HTMLButtonElement).disabled).toBe(
       true,
     );
+  });
+
+  it("adjusts each bridge trim independently and resets to unity", () => {
+    const trim = vi.fn();
+    const reset = vi.fn();
+    render(
+      <AudioSection
+        audio={{
+          ...audio,
+          trim: { ...audio.trim, speaker_left_mb: 300, haptics_right_mb: -600 },
+        }}
+        bridged
+        onSpeaker={() => {}}
+        onMic={() => {}}
+        onTrim={trim}
+        onResetTrim={reset}
+      />,
+    );
+    fireEvent.change(screen.getByTestId("audio-trim-speaker_left_mb"), {
+      target: { value: "350" },
+    });
+    expect(trim).toHaveBeenCalledWith("speaker_left_mb", 350);
+    fireEvent.click(screen.getByTestId("audio-trim-reset"));
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/1\.41×/)).toBeTruthy();
   });
 
   it("renders in Chinese with no stray English", () => {
@@ -497,8 +532,7 @@ describe("the audio section", () => {
       />,
     );
     const latinWords = (container.textContent ?? "").match(/[A-Za-z]{4,}/g) ?? [];
-    // PipeWire is a proper noun and may appear; nothing else Latin should.
-    expect(latinWords.filter((word) => word !== "PipeWire")).toEqual([]);
+    expect(latinWords).toEqual([]);
     setLocale("en-US");
   });
 });

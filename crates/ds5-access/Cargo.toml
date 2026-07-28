@@ -6,10 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 libc.workspace = true
+rustix.workspace = true
 thiserror.workspace = true
 
-[[bin]]
-name = "ds5-access-cli"
-path = "src/bin/cli.rs"
+[dev-dependencies]
+tempfile = "3"

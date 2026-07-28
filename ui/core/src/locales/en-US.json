@@ -13,7 +13,7 @@
       "no_controller": "Turn the controller on, or pair it over Bluetooth.",
       "available": "Ready. Turning this on hides the controller from other programs and publishes a wired one.",
       "bridged": "Working. Games see a wired DualSense.",
-      "blocked": "This system grants controller access in a way the bridge will not override."
+      "blocked": "The bridge cannot proceed safely. Check the reported reason."
     }
   },
   "link": {
@@ -97,13 +97,20 @@
     "mic": "Microphone",
     "micHint": "Enabling makes the controller stream audio",
     "level": "Mic level",
-    "unavailable": "Audio is off because PipeWire could not be reached. Input and rumble still work.",
     "idle": "Audio devices appear once the bridge is running.",
     "buffer": "Audio buffer",
     "bufferHint": "How much the controller holds back. More is steadier, and later.",
     "bufferUnit": "{value} frames",
+    "trim": "Channel calibration",
+    "trimHint": "Optional bridge-side trim. 0.00 dB is exact 1.00× and leaves samples unchanged; native USB volume remains separate.",
+    "trimSpeakerLeft": "Speaker left",
+    "trimSpeakerRight": "Speaker right",
+    "trimHapticsLeft": "Haptics left",
+    "trimHapticsRight": "Haptics right",
+    "trimMicrophone": "Microphone",
+    "trimReset": "Reset all to 1.00×",
     "test": "Self test",
-    "testHint": "Generated in the bridge, so it does not go through PipeWire",
+    "testHint": "Generated inside the bridge to check the codec and Bluetooth path",
     "testTone": "Play tone",
     "testRumble": "Rumble",
     "testBoth": "Tone + rumble",

@@ -80,13 +80,12 @@ export function stateLabel(state: BridgeState): string {
 /**
  * What the user should actually do, which is not the same as what the state is.
  *
- * `blocked` is the reason this function exists. The access module refuses to act
- * on a system that grants controller access by group membership, and a switch
- * that silently does nothing is worse than no switch, so the UI has to say what
- * happened and why.
+ * `blocked` is the reason this function exists. Access policy, ambiguous
+ * selection, foreign ownership or failed teardown can all make guessing
+ * unsafe, and a switch that silently does nothing is worse than no switch.
  *
- * The daemon's own `reason` is passed through untranslated: it names a group or
- * a path that exists on the machine, and translating it would be inventing a
+ * The daemon's own `reason` is passed through untranslated: it names the exact
+ * failure, group or path on this machine, and translating it would invent a
  * different fact.
  */
 export function stateAdvice(status: Status): string {

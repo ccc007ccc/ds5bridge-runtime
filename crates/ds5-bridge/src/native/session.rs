@@ -1,0 +1,966 @@
+//! One controller-to-composite Stage 8 session.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use std::{ffi::OsStr, process::Command};
+
+use ds5_audio::{Audio, AudioHandle};
+use ds5_gadget_hid::functionfs::{Error as FunctionFsError, Event};
+use ds5_hidraw::HidRaw;
+use ds5_telemetry::Metrics;
+use ds5_usb::{HidControlState, HidReportType};
+
+use super::gadget::{GadgetPaths, HidTransport, NativeGadget};
+use super::microphone::MicrophoneReceiver;
+use super::{discover_hooked, ControllerFeatures, HookedController, SonyIdentityAuthorization};
+use crate::POLL_SLICE;
+
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+const OUTPUT_DISABLED_SLICE: Duration = Duration::from_millis(5);
+const WIRED_INPUT_LENGTH: usize = 64;
+const WIRED_OUTPUT_LENGTH: usize = 48;
+const WIRED_INPUT_ID: u8 = 0x01;
+const WIRED_OUTPUT_ID: u8 = 0x02;
+const WIRED_JACK_OFFSET: usize = 54;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Options {
+    pub speaker: bool,
+    pub microphone: bool,
+    pub buffer_len: u8,
+    pub interval_us: u32,
+    pub trim: ds5_audio::AudioTrim,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            speaker: true,
+            microphone: true,
+            buffer_len: ds5_audio::DEFAULT_AUDIO_BUFFER_LEN,
+            interval_us: ds5_audio::DEFAULT_AUDIO_INTERVAL_US,
+            trim: ds5_audio::AudioTrim::UNITY,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no hooked Bluetooth DualSense is connected")]
+    NoController,
+    #[error("{0} hooked Bluetooth DualSense controllers are connected; controller selection is required")]
+    MultipleControllers(usize),
+    #[error("cannot safely recycle the hooked HID nodes without disconnecting Bluetooth")]
+    RecycleFailed,
+    #[error("hooked controller {0} did not recreate its HID node")]
+    ControllerDidNotReturn(String),
+    #[error("feature MAC {feature} does not match hooked controller {hooked}")]
+    IdentityMismatch { hooked: String, feature: String },
+    #[error("standing claim is for {claimed}, but the connected controller is {connected}")]
+    ClaimAddressMismatch { claimed: String, connected: String },
+    #[error(transparent)]
+    Access(#[from] ds5_access::Error),
+    #[error(transparent)]
+    HidRaw(#[from] ds5_hidraw::Error),
+    #[error(transparent)]
+    Features(#[from] super::FeatureError),
+    #[error(transparent)]
+    Gadget(#[from] super::gadget::Error),
+    #[error("microphone side channel: {0}")]
+    Microphone(#[source] std::io::Error),
+    #[error("native ALSA backend unavailable: {0}")]
+    Audio(String),
+    #[error("cannot spawn {worker}: {source}")]
+    Spawn {
+        worker: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("mandatory worker failed before the USB connection gate opened: {0}")]
+    WorkerFailed(String),
+    #[error("native session cleanup failed: {0}")]
+    Cleanup(String),
+}
+
+impl Error {
+    pub(crate) fn is_cleanup_failure(&self) -> bool {
+        matches!(self, Self::Cleanup(_))
+            || matches!(self, Self::Gadget(error) if error.is_cleanup_failure())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+struct WorkerFailure {
+    failed: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct InputFrame {
+    report: [u8; WIRED_INPUT_LENGTH],
+    arrival_ns: u64,
+    sequence: u64,
+}
+
+struct InputState {
+    frame: Option<InputFrame>,
+    next_sequence: u64,
+}
+
+struct InputMailbox {
+    state: Mutex<InputState>,
+    updated: Condvar,
+}
+
+impl InputMailbox {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InputState {
+                frame: None,
+                next_sequence: 1,
+            }),
+            updated: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, candidate: &[u8], arrival_ns: u64) -> bool {
+        let mut report = [0u8; WIRED_INPUT_LENGTH];
+        if !update_latest_input(&mut report, candidate) {
+            return false;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sequence = state.next_sequence;
+        state.next_sequence = state.next_sequence.wrapping_add(1).max(1);
+        state.frame = Some(InputFrame {
+            report,
+            arrival_ns,
+            sequence,
+        });
+        self.updated.notify_one();
+        true
+    }
+
+    fn wait_after(&self, sequence: u64, timeout: Duration) -> Option<InputFrame> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (state, _) = self
+            .updated
+            .wait_timeout_while(state, timeout, |state| {
+                state.frame.is_none_or(|frame| frame.sequence == sequence)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.frame.filter(|frame| frame.sequence != sequence)
+    }
+}
+
+impl WorkerFailure {
+    fn new() -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            reason: Mutex::new(None),
+        }
+    }
+
+    fn record(&self, worker: &str, result: std::result::Result<(), String>, stop: &AtomicBool) {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let reason = match result {
+            Ok(()) => format!("{worker} stopped unexpectedly"),
+            Err(error) => format!("{worker}: {error}"),
+        };
+        *self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
+        self.failed.store(true, Ordering::Release);
+    }
+
+    fn reason(&self) -> Option<String> {
+        self.reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+pub struct NativeSession {
+    stop: Arc<AtomicBool>,
+    usb_enabled: Arc<AtomicBool>,
+    failure: Arc<WorkerFailure>,
+    workers: Vec<(&'static str, JoinHandle<()>)>,
+    pending_transport: Option<HidTransport>,
+    audio: Option<Audio>,
+    microphone: Option<MicrophoneReceiver>,
+    gadget: Option<NativeGadget>,
+    claim: Option<ds5_access::Claim>,
+    real_mac: String,
+    virtual_mac: String,
+    unavailable_features: Vec<u8>,
+}
+
+struct PreparedSession {
+    controller: HidRaw,
+    writer: HidRaw,
+    control_state: HidControlState,
+    shared: Arc<ds5_audio::Shared>,
+    microphone: MicrophoneReceiver,
+    gadget: NativeGadget,
+    transport: HidTransport,
+    real_mac: String,
+    virtual_mac: String,
+    unavailable_features: Vec<u8>,
+}
+
+impl NativeSession {
+    /// Recover only objects proven to belong to a dead native session.
+    ///
+    /// Acquiring the native ownership lock happens before stale claim cleanup,
+    /// so this cannot disturb a live session.
+    pub fn recover_stale() -> Result<()> {
+        let _ownership = NativeGadget::acquire(GadgetPaths::default())?;
+        ds5_access::clear_stale_hooked()?;
+        Ok(())
+    }
+
+    pub fn start_non_sony(metrics: Arc<Metrics>, options: Options) -> Result<Self> {
+        Self::start(metrics, options, None, None)
+    }
+
+    pub fn start_sony(
+        metrics: Arc<Metrics>,
+        options: Options,
+        authorization: SonyIdentityAuthorization,
+    ) -> Result<Self> {
+        Self::start(metrics, options, Some(authorization), None)
+    }
+
+    /// Start a production Sony-identity session while the supervisor retains
+    /// the address-scoped claim across controller reconnects.
+    pub(crate) fn start_sony_claimed(
+        metrics: Arc<Metrics>,
+        options: Options,
+        authorization: SonyIdentityAuthorization,
+        claimed_address: &str,
+        claim: &ds5_access::Claim,
+    ) -> Result<Self> {
+        Self::start(
+            metrics,
+            options,
+            Some(authorization),
+            Some((claimed_address, claim)),
+        )
+    }
+
+    fn start(
+        metrics: Arc<Metrics>,
+        options: Options,
+        authorization: Option<SonyIdentityAuthorization>,
+        external_claim: Option<(&str, &ds5_access::Claim)>,
+    ) -> Result<Self> {
+        // This lock is the first mutation boundary. A concurrent or older live
+        // session is rejected before its claim or controller nodes are touched;
+        // a dead owner's exact objects are recovered while the lock is held.
+        let ownership = NativeGadget::acquire(GadgetPaths::default())?;
+        let initial = exactly_one(discover_hooked())?;
+
+        let mut owned_claim = None;
+        let prepared = {
+            let active_claim = match external_claim {
+                Some((claimed_address, claim)) => {
+                    if claimed_address != initial.address {
+                        return Err(Error::ClaimAddressMismatch {
+                            claimed: claimed_address.into(),
+                            connected: initial.address,
+                        });
+                    }
+                    claim
+                }
+                None => {
+                    owned_claim = Some(ds5_access::Claim::engage_hooked_for(&initial.address)?);
+                    owned_claim
+                        .as_ref()
+                        .expect("the standalone session just created its claim")
+                }
+            };
+
+            (|| -> Result<PreparedSession> {
+                if !ds5_access::recycle_hooked_nodes(&initial.address) {
+                    return Err(Error::RecycleFailed);
+                }
+                active_claim.reassert()?;
+
+                let controller_info = wait_for_controller(&initial.address, START_TIMEOUT)
+                    .ok_or_else(|| Error::ControllerDidNotReturn(initial.address.clone()))?;
+                let mut controller = HidRaw::open(&controller_info.hidraw_path)?;
+                let features = ControllerFeatures::read(&mut controller)?;
+                if features.real_mac() != controller_info.address {
+                    return Err(Error::IdentityMismatch {
+                        hooked: controller_info.address,
+                        feature: features.real_mac().into(),
+                    });
+                }
+
+                let real_mac = features.real_mac().to_owned();
+                let virtual_mac = features.virtual_mac().to_owned();
+                let unavailable_features = features.unavailable().keys().copied().collect();
+                let control_state = features.control_state().clone();
+                let shared = Arc::new(ds5_audio::Shared::new());
+                let microphone_path = ds5_protocol::microphone_socket_path(
+                    &controller_info.address,
+                )
+                .ok_or_else(|| Error::IdentityMismatch {
+                    hooked: controller_info.address.clone(),
+                    feature: features.real_mac().into(),
+                })?;
+                let microphone = MicrophoneReceiver::start(
+                    microphone_path.into(),
+                    Arc::clone(&shared),
+                    Arc::clone(&metrics),
+                )
+                .map_err(Error::Microphone)?;
+                let writer = controller.try_clone()?;
+                let (gadget, transport) = match authorization.as_ref() {
+                    Some(authorization) => {
+                        NativeGadget::create_sony_owned(ownership, authorization)?
+                    }
+                    None => NativeGadget::create_non_sony_owned(ownership)?,
+                };
+
+                Ok(PreparedSession {
+                    controller,
+                    writer,
+                    control_state,
+                    shared,
+                    microphone,
+                    gadget,
+                    transport,
+                    real_mac,
+                    virtual_mac,
+                    unavailable_features,
+                })
+            })()
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(rollback_standalone_claim(error, owned_claim)),
+        };
+        let PreparedSession {
+            controller,
+            writer,
+            control_state,
+            shared,
+            microphone,
+            gadget,
+            transport,
+            real_mac,
+            virtual_mac,
+            unavailable_features,
+        } = prepared;
+        let mut session = Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            usb_enabled: Arc::new(AtomicBool::new(false)),
+            failure: Arc::new(WorkerFailure::new()),
+            workers: Vec::new(),
+            pending_transport: Some(transport),
+            audio: None,
+            microphone: Some(microphone),
+            gadget: Some(gadget),
+            claim: owned_claim,
+            real_mac,
+            virtual_mac,
+            unavailable_features,
+        };
+        let startup = (|| -> Result<()> {
+            session
+                .gadget
+                .as_ref()
+                .expect("session owns the gadget")
+                .wait_for_internal_pcm(START_TIMEOUT)?;
+            let audio = Audio::start_alsa(
+                writer,
+                Arc::clone(&shared),
+                Arc::clone(&metrics),
+                ds5_audio::alsa_backend::INTERNAL_PCM,
+            )
+            .map_err(|error| Error::Audio(error.to_string()))?;
+            session.audio = Some(audio);
+            let audio = session
+                .audio
+                .as_ref()
+                .expect("the native ALSA backend was just installed");
+            if !audio.is_healthy() {
+                return Err(Error::Audio(audio.failure_reason().unwrap_or_else(|| {
+                    "an audio worker stopped during startup".into()
+                })));
+            }
+            audio.set_speaker(options.speaker);
+            audio.set_mic(options.microphone);
+            audio.set_trim(options.trim);
+            audio.set_buffer_len(options.buffer_len);
+            audio.set_audio_interval(options.interval_us.clamp(15_000, 30_000));
+            let transport = session
+                .pending_transport
+                .take()
+                .expect("transport remains owned until workers start");
+            session.spawn_workers(controller, transport, control_state, shared, metrics)?;
+
+            if !session.is_healthy() {
+                return Err(Error::WorkerFailed(
+                    session
+                        .failure_reason()
+                        .unwrap_or_else(|| "a mandatory worker stopped unexpectedly".into()),
+                ));
+            }
+            session
+                .gadget
+                .as_mut()
+                .expect("session owns the gadget")
+                .connect()?;
+            Ok(())
+        })();
+
+        match startup {
+            Ok(()) => Ok(session),
+            Err(error) => {
+                let startup_reason = error.to_string();
+                match session.shutdown_inner() {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(Error::Cleanup(format!(
+                        "startup failed: {startup_reason}; rollback failed: {cleanup}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn spawn_workers(
+        &mut self,
+        controller: HidRaw,
+        transport: HidTransport,
+        control_state: HidControlState,
+        shared: Arc<ds5_audio::Shared>,
+        metrics: Arc<Metrics>,
+    ) -> Result<()> {
+        let handle = self
+            .audio
+            .as_ref()
+            .expect("audio was validated before workers")
+            .handle();
+        let HidTransport {
+            control,
+            input,
+            output,
+        } = transport;
+        let control_handle = handle.clone();
+        let control_enabled = Arc::clone(&self.usb_enabled);
+        let input_enabled = Arc::clone(&self.usb_enabled);
+        let output_enabled = Arc::clone(&self.usb_enabled);
+        let input_reader_metrics = Arc::clone(&metrics);
+        let input_writer_metrics = Arc::clone(&metrics);
+        let input_mailbox = Arc::new(InputMailbox::new());
+        let input_reader_mailbox = Arc::clone(&input_mailbox);
+        let input_started = Instant::now();
+
+        self.spawn("FunctionFS control", move |stop| {
+            run_control(
+                control,
+                control_state,
+                control_handle,
+                control_enabled,
+                stop,
+            )
+        })?;
+        self.spawn("Bluetooth input", move |stop| {
+            run_input_reader(
+                controller,
+                input_reader_mailbox,
+                shared,
+                input_reader_metrics,
+                input_started,
+                stop,
+            )
+        })?;
+        self.spawn("USB input", move |stop| {
+            run_input_writer(
+                input,
+                input_mailbox,
+                input_writer_metrics,
+                input_enabled,
+                input_started,
+                stop,
+            )
+        })?;
+        self.spawn("HID output", move |stop| {
+            run_output(output, handle, metrics, output_enabled, stop)
+        })?;
+        Ok(())
+    }
+
+    fn spawn<F>(&mut self, name: &'static str, run: F) -> Result<()>
+    where
+        F: FnOnce(&AtomicBool) -> std::result::Result<(), String> + Send + 'static,
+    {
+        let stop = Arc::clone(&self.stop);
+        let failure = Arc::clone(&self.failure);
+        let worker = std::thread::Builder::new()
+            .name(format!(
+                "ds5-native-{}",
+                name.to_ascii_lowercase().replace(' ', "-")
+            ))
+            .spawn(move || {
+                let result = run(&stop);
+                failure.record(name, result, &stop);
+            })
+            .map_err(|source| Error::Spawn {
+                worker: name,
+                source,
+            })?;
+        self.workers.push((name, worker));
+        Ok(())
+    }
+
+    pub fn real_mac(&self) -> &str {
+        &self.real_mac
+    }
+
+    pub fn virtual_mac(&self) -> &str {
+        &self.virtual_mac
+    }
+
+    pub fn unavailable_features(&self) -> &[u8] {
+        &self.unavailable_features
+    }
+
+    pub fn set_audio(&self, speaker: Option<bool>, microphone: Option<bool>) {
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+        if let Some(enabled) = speaker {
+            audio.set_speaker(enabled);
+        }
+        if let Some(enabled) = microphone {
+            audio.set_mic(enabled);
+        }
+    }
+
+    pub fn set_audio_buffer(&self, len: u8) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.set_buffer_len(len);
+        }
+    }
+
+    pub fn set_audio_interval(&self, micros: u32) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.set_audio_interval(micros.clamp(15_000, 30_000));
+        }
+    }
+
+    pub fn set_audio_trim(&self, trim: ds5_audio::AudioTrim) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.set_trim(trim);
+        }
+    }
+
+    pub fn self_test(&self, tone_ms: Option<u32>, rumble_ms: Option<u32>, strength: u8) {
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+        if let Some(millis) = tone_ms {
+            audio.play_test_tone(millis);
+        }
+        if let Some(millis) = rumble_ms {
+            audio.rumble_test(millis, strength);
+        }
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        !self.failure.failed.load(Ordering::Acquire)
+            && self.workers.iter().all(|(_, worker)| !worker.is_finished())
+            && self.audio.as_ref().is_some_and(Audio::is_healthy)
+            && self
+                .microphone
+                .as_ref()
+                .is_some_and(MicrophoneReceiver::is_healthy)
+    }
+
+    pub fn failure_reason(&self) -> Option<String> {
+        self.failure
+            .reason()
+            .or_else(|| self.audio.as_ref().and_then(Audio::failure_reason))
+            .or_else(|| {
+                self.microphone
+                    .as_ref()
+                    .and_then(MicrophoneReceiver::failure_reason)
+            })
+    }
+
+    pub fn shutdown(mut self) -> std::result::Result<(), String> {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> std::result::Result<(), String> {
+        if self.workers.is_empty()
+            && self.pending_transport.is_none()
+            && self.audio.is_none()
+            && self.microphone.is_none()
+            && self.gadget.is_none()
+            && self.claim.is_none()
+        {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+
+        if let Some(gadget) = self.gadget.as_mut() {
+            if let Err(error) = gadget.disconnect() {
+                failures.push(error.to_string());
+            }
+        }
+        self.usb_enabled.store(false, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        self.audio.take();
+        self.microphone.take();
+        self.pending_transport.take();
+        if let Some(gadget) = self.gadget.as_mut() {
+            if let Err(error) = gadget.unbind() {
+                failures.push(error.to_string());
+            }
+        }
+        for (name, worker) in self.workers.drain(..) {
+            if worker.join().is_err() {
+                failures.push(format!("{name} panicked"));
+            }
+        }
+        if let Some(gadget) = self.gadget.take() {
+            if let Err(error) = gadget.shutdown() {
+                failures.push(error.to_string());
+            }
+        }
+        if let Some(mut claim) = self.claim.take() {
+            if let Err(error) = claim.try_release() {
+                failures.push(format!("release controller claim: {error}"));
+                self.claim = Some(claim);
+            }
+        }
+        if let Err(error) = settle_udev() {
+            failures.push(error);
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
+    }
+}
+
+fn rollback_standalone_claim(error: Error, mut claim: Option<ds5_access::Claim>) -> Error {
+    let Some(claim) = claim.as_mut() else {
+        return error;
+    };
+    match claim.try_release() {
+        Ok(()) => error,
+        Err(cleanup) => Error::Cleanup(format!(
+            "startup failed: {error}; release standalone controller claim: {cleanup}"
+        )),
+    }
+}
+
+fn settle_udev() -> std::result::Result<(), String> {
+    let output = Command::new("udevadm")
+        .args([OsStr::new("settle"), OsStr::new("--timeout=5")])
+        .output()
+        .map_err(|error| format!("execute udevadm settle: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "udevadm settle failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+impl Drop for NativeSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown_inner();
+    }
+}
+
+fn exactly_one(mut controllers: Vec<HookedController>) -> Result<HookedController> {
+    match controllers.len() {
+        0 => Err(Error::NoController),
+        1 => Ok(controllers.remove(0)),
+        count => Err(Error::MultipleControllers(count)),
+    }
+}
+
+fn wait_for_controller(address: &str, timeout: Duration) -> Option<HookedController> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(controller) = discover_hooked()
+            .into_iter()
+            .find(|controller| controller.address == address)
+        {
+            return Some(controller);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+fn run_control(
+    mut control: ds5_gadget_hid::functionfs::FunctionFsHid,
+    mut state: HidControlState,
+    audio: AudioHandle,
+    usb_enabled: Arc<AtomicBool>,
+    stop: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let result = loop {
+        if stop.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        match control.service_next_within(&mut state, POLL_SLICE) {
+            Ok(Some(result)) => {
+                match result.event {
+                    Event::Enable | Event::Resume => usb_enabled.store(true, Ordering::Release),
+                    Event::Disable | Event::Suspend | Event::Unbind => {
+                        usb_enabled.store(false, Ordering::Release)
+                    }
+                    Event::Bind | Event::Setup(_) => {}
+                }
+                if let Some(report) = result.received_report {
+                    if report.report_type == HidReportType::Output
+                        && report.report_id == WIRED_OUTPUT_ID
+                        && report.data.len() == WIRED_OUTPUT_LENGTH
+                        && report.data.first() == Some(&WIRED_OUTPUT_ID)
+                    {
+                        audio.forward_output(report.data);
+                    }
+                }
+                if result.event == Event::Unbind {
+                    break Ok(());
+                }
+            }
+            Ok(None) => continue,
+            Err(FunctionFsError::Ep0(error))
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ESHUTDOWN | libc::ENODEV | libc::ENOTCONN)
+                ) =>
+            {
+                break Ok(());
+            }
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    usb_enabled.store(false, Ordering::Release);
+    result
+}
+
+fn run_input_reader(
+    mut controller: HidRaw,
+    mailbox: Arc<InputMailbox>,
+    shared: Arc<ds5_audio::Shared>,
+    metrics: Arc<Metrics>,
+    started: Instant,
+    stop: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let mut report = [0u8; ds5_hidraw::MAX_REPORT];
+    while !stop.load(Ordering::Acquire) {
+        let length = match controller.read_report_within(&mut report, POLL_SLICE) {
+            Ok(Some(length)) => length,
+            Ok(None) => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let arrival = started.elapsed().as_nanos() as u64;
+        if !mailbox.publish(&report[..length], arrival) {
+            metrics.record_malformed();
+            continue;
+        }
+        shared
+            .jack
+            .store(report[WIRED_JACK_OFFSET], Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn run_input_writer(
+    mut endpoint: ds5_gadget_hid::functionfs::FunctionFsInput,
+    mailbox: Arc<InputMailbox>,
+    metrics: Arc<Metrics>,
+    usb_enabled: Arc<AtomicBool>,
+    started: Instant,
+    stop: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let mut sequence = 0;
+    while !stop.load(Ordering::Acquire) {
+        let Some(frame) = mailbox.wait_after(sequence, POLL_SLICE) else {
+            continue;
+        };
+        sequence = frame.sequence;
+        if !usb_enabled.load(Ordering::Acquire) {
+            continue;
+        }
+
+        // A host may stop polling interrupt IN before teardown reaches the UDC
+        // unbind. Never let that turn worker shutdown into an unbounded join;
+        // the mailbox keeps only the newest state, so a timed-out write can be
+        // discarded and the next Bluetooth report supersedes it.
+        match endpoint.write_report_within(&frame.report, POLL_SLICE) {
+            Ok(Some(())) => {}
+            Ok(None) => continue,
+            Err(FunctionFsError::Disconnected)
+                if stop.load(Ordering::Acquire) || !usb_enabled.load(Ordering::Acquire) =>
+            {
+                continue;
+            }
+            Err(FunctionFsError::Endpoint(error))
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINPROGRESS | libc::EAGAIN | libc::EINTR)
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        let latency = started.elapsed().as_nanos() as u64 - frame.arrival_ns;
+        metrics.record_report(frame.arrival_ns, latency);
+    }
+    Ok(())
+}
+
+fn update_latest_input(latest: &mut [u8; WIRED_INPUT_LENGTH], candidate: &[u8]) -> bool {
+    if candidate.len() != WIRED_INPUT_LENGTH || candidate.first() != Some(&WIRED_INPUT_ID) {
+        return false;
+    }
+    latest.copy_from_slice(candidate);
+    true
+}
+
+fn run_output(
+    mut endpoint: ds5_gadget_hid::functionfs::FunctionFsOutput,
+    audio: AudioHandle,
+    metrics: Arc<Metrics>,
+    usb_enabled: Arc<AtomicBool>,
+    stop: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let mut report = [0u8; 64];
+    while !stop.load(Ordering::Acquire) {
+        if !usb_enabled.load(Ordering::Acquire) {
+            // This path only exists between bind/enable transitions.  A
+            // 100 ms sleep delayed the first trigger or rumble report after
+            // enumeration/resume even though the endpoint itself was ready.
+            std::thread::sleep(OUTPUT_DISABLED_SLICE);
+            continue;
+        }
+        let length = match endpoint.read_report_within(&mut report, POLL_SLICE) {
+            Ok(Some(length)) => length,
+            Ok(None) => continue,
+            Err(FunctionFsError::Disconnected)
+                if stop.load(Ordering::Acquire) || !usb_enabled.load(Ordering::Acquire) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if length == WIRED_OUTPUT_LENGTH && report[0] == WIRED_OUTPUT_ID {
+            metrics.record_output_report();
+            audio.forward_output(report[..length].to_vec());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_audio_defaults_use_the_transport_epoch_cadence() {
+        assert_eq!(
+            Options::default().interval_us,
+            ds5_audio::DEFAULT_AUDIO_INTERVAL_US
+        );
+    }
+
+    fn controller(address: &str) -> HookedController {
+        HookedController {
+            sysfs_path: "/sys/test".into(),
+            hidraw_path: "/dev/hidraw-test".into(),
+            address: address.into(),
+        }
+    }
+
+    #[test]
+    fn ambiguous_controller_selection_fails_closed() {
+        assert!(matches!(exactly_one(Vec::new()), Err(Error::NoController)));
+        assert!(matches!(
+            exactly_one(vec![
+                controller("00:00:00:00:00:01"),
+                controller("00:00:00:00:00:02")
+            ]),
+            Err(Error::MultipleControllers(2))
+        ));
+    }
+
+    #[test]
+    fn one_controller_is_selected_without_rewriting_its_address() {
+        let selected = exactly_one(vec![controller("7c:66:ef:4c:62:97")]).unwrap();
+        assert_eq!(selected.address, "7c:66:ef:4c:62:97");
+    }
+
+    #[test]
+    fn newest_complete_input_state_replaces_older_state() {
+        let mut latest = [0u8; WIRED_INPUT_LENGTH];
+        let mut first = [0u8; WIRED_INPUT_LENGTH];
+        first[0] = WIRED_INPUT_ID;
+        first[10] = 0x11;
+        let mut second = first;
+        second[10] = 0x22;
+
+        assert!(update_latest_input(&mut latest, &first));
+        assert!(update_latest_input(&mut latest, &second));
+        assert_eq!(latest[10], 0x22);
+    }
+
+    #[test]
+    fn malformed_input_does_not_replace_last_good_state() {
+        let mut latest = [0x5Au8; WIRED_INPUT_LENGTH];
+        let mut wrong_id = [0u8; WIRED_INPUT_LENGTH];
+        wrong_id[0] = 0x31;
+
+        assert!(!update_latest_input(&mut latest, &[WIRED_INPUT_ID; 12]));
+        assert!(!update_latest_input(&mut latest, &wrong_id));
+        assert_eq!(latest, [0x5A; WIRED_INPUT_LENGTH]);
+    }
+
+    #[test]
+    fn input_mailbox_replaces_an_unwritten_frame_with_the_newest_state() {
+        let mailbox = InputMailbox::new();
+        let mut first = [0u8; WIRED_INPUT_LENGTH];
+        first[0] = WIRED_INPUT_ID;
+        first[10] = 0x11;
+        let mut second = first;
+        second[10] = 0x22;
+
+        assert!(mailbox.publish(&first, 10));
+        assert!(mailbox.publish(&second, 20));
+
+        let frame = mailbox.wait_after(0, Duration::ZERO).unwrap();
+        assert_eq!(frame.report[10], 0x22);
+        assert_eq!(frame.arrival_ns, 20);
+        assert!(mailbox.wait_after(frame.sequence, Duration::ZERO).is_none());
+    }
+}

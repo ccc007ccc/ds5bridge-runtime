@@ -6,41 +6,43 @@
   "additionalProperties": false,
   "required": [
     "schema",
-    "module",
+    "bundle",
     "accepted_manifest_schemas",
     "accepted_index_schemas",
     "release",
     "trusted_public_keys"
   ],
   "properties": {
-    "schema": { "const": 1 },
-    "module": {
+    "schema": { "const": 2 },
+    "bundle": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "accepted_abis", "minimum_implementation_stage", "artifact_file"],
+      "required": [
+        "name",
+        "minimum_implementation_stage",
+        "descriptor_contract_revision",
+        "load_order",
+        "modules"
+      ],
       "properties": {
-        "name": { "const": "ds5bridge_vhci" },
-        "accepted_abis": {
+        "name": { "const": "ds5bridge-native-usb" },
+        "minimum_implementation_stage": { "type": "integer", "minimum": 1 },
+        "descriptor_contract_revision": { "const": 1 },
+        "load_order": {
+          "const": ["ds5bridge_vhci", "ds5bridge_gadget"]
+        },
+        "modules": {
           "type": "array",
           "minItems": 1,
-          "uniqueItems": true,
-          "items": { "type": "integer", "minimum": 1 }
-        },
-        "minimum_implementation_stage": { "type": "integer", "minimum": 1 },
-        "artifact_file": { "const": "ds5bridge_vhci.ko.zst" }
+          "items": { "$ref": "#/$defs/module" }
+        }
       }
     },
     "accepted_manifest_schemas": {
-      "type": "array",
-      "minItems": 1,
-      "uniqueItems": true,
-      "items": { "type": "integer", "minimum": 1 }
+      "const": [2]
     },
     "accepted_index_schemas": {
-      "type": "array",
-      "minItems": 1,
-      "uniqueItems": true,
-      "items": { "type": "integer", "minimum": 1 }
+      "const": [2]
     },
     "release": {
       "type": "object",
@@ -62,6 +64,37 @@
         "properties": {
           "id": { "type": "string", "minLength": 1 },
           "minisign_base64": { "type": "string", "minLength": 56, "maxLength": 56 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "role",
+        "accepted_abis",
+        "artifact_file",
+        "uncompressed_artifact_file",
+        "required_kernel_dependencies"
+      ],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+        "role": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+        "accepted_abis": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "artifact_file": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+        "uncompressed_artifact_file": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+        "required_kernel_dependencies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
         }
       }
     }

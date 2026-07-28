@@ -1,0 +1,3 @@
+# The gadget-side u_audio card is transport plumbing. Only the host-side USB
+# Audio card is a user device. The fixed ALSA id is set by ds5bridge_gadget.
+SUBSYSTEM=="sound", KERNEL=="card[0-9]*", ATTR{id}=="DS5BridgeInt", ENV{ACP_IGNORE}="1", ENV{PULSE_IGNORE}="1"

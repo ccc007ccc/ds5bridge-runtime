@@ -6,10 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+alsa.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 opus.workspace = true
-pipewire.workspace = true
 ds5-transport = { path = "../ds5-transport" }
 ds5-protocol = { path = "../ds5-protocol" }
 ds5-telemetry = { path = "../ds5-telemetry" }

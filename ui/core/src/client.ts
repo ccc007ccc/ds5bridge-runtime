@@ -18,6 +18,7 @@ import {
   type Response,
   type Status,
   type Telemetry,
+  type AudioTrimUpdate,
 } from "./types.js";
 
 /** A byte pipe to the daemon. Line-oriented, because the protocol is. */
@@ -35,8 +36,6 @@ export type TransportFactory = () => Promise<Transport>;
 export interface ClientOptions {
   /** Telemetry rate to ask for. The daemon caps it and says so. */
   hz?: number;
-  /** Overridable so tests do not have to wait real seconds. */
-  now?: () => number;
   setTimer?: (callback: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
 }
@@ -68,9 +67,9 @@ export class BridgeClient {
   private closed = false;
   private timer: unknown = null;
   private connection: Connection = { kind: "connecting" };
+  private generation = 0;
 
   private readonly hz: number;
-  private readonly now: () => number;
   private readonly setTimer: (callback: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
 
@@ -80,7 +79,6 @@ export class BridgeClient {
     options: ClientOptions = {},
   ) {
     this.hz = options.hz ?? 10;
-    this.now = options.now ?? (() => Date.now());
     this.setTimer =
       options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as number));
@@ -98,6 +96,7 @@ export class BridgeClient {
 
   stop(): void {
     this.closed = true;
+    this.generation += 1;
     if (this.timer !== null) {
       this.clearTimer(this.timer);
       this.timer = null;
@@ -117,7 +116,13 @@ export class BridgeClient {
     const answered = new Promise<unknown>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
     });
-    await transport.send(JSON.stringify(message) + "\n");
+    try {
+      await transport.send(JSON.stringify(message) + "\n");
+    } catch (error) {
+      this.pending.delete(id);
+      this.dropped(transport, describe(error));
+      throw error;
+    }
     return (await answered) as T;
   }
 
@@ -142,12 +147,16 @@ export class BridgeClient {
     return this.request<{ len: number }>("audio.buffer", { len });
   }
 
+  /** Set bridge-owned calibration; this does not replace native UAC volume. */
+  setAudioTrim(options: AudioTrimUpdate): Promise<Status> {
+    return this.request<Status>("audio.trim", options);
+  }
+
   /**
    * Play a tone and/or run the motors, both driven from inside the daemon.
    *
-   * The tone is synthesised downstream of PipeWire, so it exercises the
-   * encoder, the transmitter and the radio while leaving the graph out: a
-   * tone that is clean when a played file is not places the fault upstream.
+   * The tone is synthesised after native USB playback capture, so it exercises
+   * the encoder, transmitter and radio while leaving host playback out.
    */
   selfTest(options: {
     tone?: boolean;
@@ -161,6 +170,7 @@ export class BridgeClient {
 
   private async open(): Promise<void> {
     if (this.closed) return;
+    const generation = ++this.generation;
     // Only the first attempt says "connecting". A retry loop that flipped
     // between "connecting" and "cannot reach the daemon" every few seconds
     // would make a panel alternate between two messages that mean the same
@@ -177,14 +187,20 @@ export class BridgeClient {
     try {
       transport = await this.connect();
     } catch (error) {
+      if (this.closed || generation !== this.generation) return;
       this.announce({ kind: "unreachable", message: describe(error) });
       this.scheduleReconnect();
       return;
     }
 
+    if (this.closed || generation !== this.generation) {
+      transport.close();
+      return;
+    }
+
     this.transport = transport;
-    transport.onLine((line) => this.receive(line));
-    transport.onClose((reason) => this.dropped(reason));
+    transport.onLine((line) => this.receive(transport, line));
+    transport.onClose((reason) => this.dropped(transport, reason));
 
     try {
       await this.request("subscribe", { hz: this.hz });
@@ -195,12 +211,16 @@ export class BridgeClient {
       this.attempt = 0;
       this.announce({ kind: "connected" });
     } catch (error) {
+      if (this.closed || generation !== this.generation || this.transport !== transport) {
+        return;
+      }
       this.announce({ kind: "unreachable", message: describe(error) });
-      this.dropped(describe(error));
+      this.dropped(transport, describe(error));
     }
   }
 
-  private receive(line: string): void {
+  private receive(source: Transport, line: string): void {
+    if (this.transport !== source) return;
     const trimmed = line.trim();
     if (!trimmed) return;
     let message: Response | DaemonEvent;
@@ -216,7 +236,11 @@ export class BridgeClient {
     // is a panel that dies on one stray byte.
     if (message === null || typeof message !== "object") return;
 
-    if (typeof message.version === "number" && message.version !== PROTOCOL_VERSION) {
+    if (typeof message.version !== "number") {
+      this.dropped(source, "the daemon sent a message without a protocol version");
+      return;
+    }
+    if (message.version !== PROTOCOL_VERSION) {
       // Reported rather than tolerated: the two halves ship separately, so a
       // mismatch is a real situation with a real fix, and rendering a panel of
       // blanks would hide it.
@@ -225,6 +249,7 @@ export class BridgeClient {
         theirs: message.version,
         ours: PROTOCOL_VERSION,
       });
+      this.dropped(source, `protocol version ${message.version} is not supported`);
       return;
     }
 
@@ -247,14 +272,18 @@ export class BridgeClient {
     }
   }
 
-  private dropped(reason: string): void {
+  private dropped(source: Transport, reason: string): void {
+    // A transport replaced by a newer connection may report its close later.
+    // That close belongs to the old generation and must not tear down the
+    // currently healthy pipe.
+    if (this.transport !== source) return;
     // Closed, not just forgotten. A transport holds host-side subscriptions —
     // Tauri event listeners, Decky event handlers — and dropping the reference
     // without releasing them leaves them attached. The next connection then
     // shares its event names with the dead one, so the dead one's close notice
     // tears down a healthy connection, which reconnects, which happens again:
     // a loop that looks exactly like a daemon refusing connections.
-    const gone = this.transport;
+    const gone = source;
     this.transport = null;
     gone?.close();
     this.failPending(reason);

@@ -43,6 +43,15 @@ use ds5_telemetry::Metrics;
 /// the only cadence known to work alongside a full audio stream.
 const STATE_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Consecutive controller writes tolerated before the transmitter exits.
+///
+/// A busy Bluetooth queue blocks the hidraw write; it does not normally fail.
+/// Repeated errors therefore mean the output path is no longer usable.  The
+/// short grace window absorbs a transient kernel error while still letting the
+/// native-session health gate remove a USB parent that can no longer answer
+/// rumble, trigger or audio requests.
+const MAX_CONSECUTIVE_WRITE_FAILURES: u32 = 8;
+
 /// How often to refresh a handshake when explicitly requested.
 ///
 /// The firmware re-sends unconditionally every 500 ms
@@ -74,12 +83,14 @@ const MIC_SILENCE: Duration = Duration::from_millis(1000);
 /// were built from. Both reference implementations consume 512 host frames
 /// per Opus frame; sending every 20 ms therefore hands the controller 6.67%
 /// more audio than it plays.
-const AUDIO_INTERVAL: Duration = Duration::from_micros(21_333);
+pub const DEFAULT_AUDIO_INTERVAL_US: u32 = 21_333;
+const AUDIO_INTERVAL: Duration = Duration::from_micros(DEFAULT_AUDIO_INTERVAL_US as u64);
 
 /// How far the audio interval may bend to track the producer's clock.
 ///
-/// Ours is `CLOCK_MONOTONIC`; PipeWire's is the graph's. Nominally the same
-/// rate, measurably not: about 1.9 frames a second of drift on this machine,
+/// The host playback producer and controller playout are independent clocks.
+/// Their nominal rates still drift measurably; an earlier host path differed
+/// by about 1.9 frames a second, enough to fill the queue in ten seconds,
 /// which fills the queue in ten seconds and then drops a pair every few
 /// seconds afterwards — a click on a timer. 2% is far more than the drift and
 /// far too small to hear, because it moves the controller's buffer occupancy
@@ -88,13 +99,10 @@ const PACE_TRIM: Duration = Duration::from_micros(400);
 
 /// Pairs the queue tries to hold.
 ///
-/// One is *not* enough, which took a measurement to see. The controller
-/// consumes a pair every 20 ms and we must have one ready every 20 ms — but
-/// the producer cannot deliver on that grid. PipeWire's quantum here is 512
-/// frames, 10.67 ms, and our frame is 480 frames, 10 ms. The two do not
-/// divide, so pairs become ready at multiples of the *callback* period: two
-/// callbacks is 21.3 ms, three is 32 ms. Against a 20 ms deadline that beats,
-/// and with a target of one the queue sat empty for the difference.
+/// One is *not* enough, which took a measurement to see. A report consumes two
+/// 512-frame host epochs, exactly 21.333 ms at 48 kHz, so a just-in-time queue
+/// has no slack for producer bursts, userspace scheduling or radio
+/// contention. With a target of one, the queue repeatedly ran empty.
 ///
 /// Measured with a target of one, playing a single continuous tone: send gaps
 /// of p50 19.65 ms — correct — but p99 **31.6 ms** and max 32.7 ms. Every one
@@ -103,9 +111,8 @@ const PACE_TRIM: Duration = Duration::from_micros(400);
 /// the report *rate* averaged a perfect 100 frames a second while the
 /// spacing was audibly wrong.
 ///
-/// Three pairs is 60 ms of slack, which absorbs the largest quantum that
-/// still divides into a sane latency. It is latency deliberately spent: a
-/// player notices a dropout far more than 60 ms of delay on a speaker whose
+/// Three pairs is about 64 ms of slack. It is latency deliberately spent: a
+/// player notices a dropout far more than that delay on a speaker whose
 /// transport already costs more than that.
 const TARGET_QUEUE: usize = 3;
 
@@ -119,20 +126,15 @@ const START_QUEUE: usize = TARGET_QUEUE + 1;
 
 /// Beyond this the oldest pairs have missed their moment.
 ///
-/// Like the engine's backlog bound this is a *latency* bound, and it has to
-/// exceed one PipeWire callback rather than one frame. At `clock.max-quantum`
-/// — 8192 frames on this machine — a callback delivers 170 ms of audio at
-/// once and then nothing for 170 ms, which reaches here as nine pairs back to
-/// back. A bound of two discarded the other seven: measured at a forced 8192
-/// quantum, 35 speaker frames a second arrived of the 100 produced, with 33
-/// pairs a second dropped. It was the same mistake as an earlier four-frame
-/// bound in the engine, moved one stage downstream, and it sounded the same.
+/// Like the engine's backlog bound this is a *latency* bound, while still
+/// accepting a bounded catch-up burst after scheduling stalls. A 170.7 ms
+/// burst reaches here as sixteen epochs, or eight report pairs, back to back;
+/// a bound of two discarded most of it and sounded like regular dropouts.
 ///
-/// Twelve pairs is 240 ms, and costs nothing at an ordinary quantum: the
+/// Twelve pairs is 256 ms, and costs nothing at an ordinary quantum: the
 /// pacing below holds the queue at `TARGET_QUEUE`, so the bound only binds
-/// during a burst it exists to absorb. The 170 ms it then holds is imposed by
-/// the graph's own cadence — audio delivered in 170 ms chunks cannot be played
-/// in less — not added by us.
+/// during a burst it exists to absorb. The 170.7 ms it then holds is imposed
+/// by the producer burst rather than added by the steady-state pacing.
 const MAX_QUEUE: usize = 12;
 
 /// How much the controller is asked to buffer, by default.
@@ -154,15 +156,6 @@ const MAX_QUEUE: usize = 12;
 /// default, not a constant: `DS5_AUDIO_BUFFER_LEN` overrides it and it is
 /// what the interface exposes as the audio buffer control.
 pub const DEFAULT_AUDIO_BUFFER_LEN: u8 = 96;
-
-/// Consecutive audio reports before a pending state report pre-empts.
-///
-/// The firmware's `MAX_RT_BURST`, and the one part of its scheduler that is
-/// entirely platform-independent. The counter is charged even on a failed
-/// send — otherwise a failing audio path starves state forever — and cleared
-/// only by a *successful* state send, so a failing state path cannot be
-/// starved by audio either.
-const MAX_AUDIO_BURST: u32 = 3;
 
 /// Where reports go. `HidRaw` in production, a buffer in tests.
 pub trait ReportSink: Send {
@@ -273,7 +266,6 @@ pub struct Transmitter<S: ReportSink> {
     audio_due: Option<Instant>,
     audio_started: bool,
     prebuffer_due: Option<Instant>,
-    audio_burst: u32,
 
     state_dirty: bool,
     state_due: Option<Instant>,
@@ -310,6 +302,9 @@ pub struct Transmitter<S: ReportSink> {
     /// asking for it would leave the motors running.
     rumble_until: Option<Instant>,
 
+    consecutive_write_failures: u32,
+    transport_failed: bool,
+
     /// DS5_TX_DEBUG=1: one line a second on what actually reached the radio.
     debug: Option<Debug>,
 }
@@ -336,7 +331,7 @@ struct Debug {
     /// upstream still reads perfect.
     write_ns: Vec<u64>,
     write_fail: u32,
-    /// Gap between consecutive audio sends. Should be a metronome at 20 ms.
+    /// Gap between consecutive audio sends. Nominally 21.333 ms.
     send_gap_ns: Vec<u64>,
     last_send: Option<Instant>,
     /// Queue depth at each send. If our clock and the controller's differ,
@@ -358,7 +353,6 @@ impl<S: ReportSink> Transmitter<S> {
             audio_due: None,
             audio_started: false,
             prebuffer_due: None,
-            audio_burst: 0,
             state_dirty: false,
             state_due: None,
             mic_active: false,
@@ -370,6 +364,8 @@ impl<S: ReportSink> Transmitter<S> {
             audio_interval: AUDIO_INTERVAL,
             keepalive: false,
             rumble_until: None,
+            consecutive_write_failures: 0,
+            transport_failed: false,
             audio_buffer_len: std::env::var("DS5_AUDIO_BUFFER_LEN")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -401,8 +397,9 @@ impl<S: ReportSink> Transmitter<S> {
                 samples.sort_unstable();
                 let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize] / 1000;
                 // The MEAN is the one that matters for a rate: a median of
-                // exactly 20 ms with a tail above it is still an underfeed,
-                // and the controller's buffer drains by the difference.
+                // exactly the nominal interval with a tail above it is still
+                // an underfeed, and the controller's buffer drains by the
+                // difference.
                 let mean = samples.iter().sum::<u64>() as f64 / samples.len() as f64 / 1000.0;
                 format!(
                     "mean {mean:.2}ms p50 {}us p99 {}us max {}us",
@@ -467,10 +464,13 @@ impl<S: ReportSink> Transmitter<S> {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             self.dispatch();
+            if self.transport_failed {
+                break;
+            }
         }
         // Leaving the microphone enabled past our lifetime would have the
         // controller streaming audio at a bridge that no longer exists.
-        if self.mic_active {
+        if self.mic_active && !self.transport_failed {
             self.mic_active = false;
             self.send_handshake();
         }
@@ -566,7 +566,7 @@ impl<S: ReportSink> Transmitter<S> {
             .min()
     }
 
-    /// Send at most one report, choosing which by the fairness rule.
+    /// Send at most one report, prioritising interactive state once eligible.
     pub fn dispatch(&mut self) -> Option<Sent> {
         let now = Instant::now();
         if !self.audio_started
@@ -597,19 +597,20 @@ impl<S: ReportSink> Transmitter<S> {
             return Some(Sent::Handshake);
         }
 
-        // Fairness: audio may not run away from a state report that is ready.
-        // Charging the burst on a failed send is what stops a failing audio
-        // path starving state; clearing it only on a successful state send is
-        // what stops a failing state path being starved by audio.
-        if audio_ready && !(state_ready && self.audio_burst >= MAX_AUDIO_BURST) {
-            self.send_audio(now);
-            self.note(Sent::Audio);
-            return Some(Sent::Audio);
-        }
+        // Trigger and classic-rumble state is interactive control, so it
+        // pre-empts an audio packet whenever both are ready.  STATE_INTERVAL
+        // still bounds it to the controller firmware's proven 20 ms cadence;
+        // after this one short write the already-due audio packet is selected
+        // on the next dispatch without waiting another audio interval.
         if state_ready {
             self.send_state(now);
             self.note(Sent::State);
             return Some(Sent::State);
+        }
+        if audio_ready {
+            self.send_audio(now);
+            self.note(Sent::Audio);
+            return Some(Sent::Audio);
         }
         None
     }
@@ -691,7 +692,6 @@ impl<S: ReportSink> Transmitter<S> {
             &mut report,
         );
 
-        self.audio_burst += 1;
         let started = self.debug.is_some().then(Instant::now);
         let sent = self.sink.send_report(&report);
         if let (Some(debug), Some(started)) = (self.debug.as_mut(), started) {
@@ -708,6 +708,7 @@ impl<S: ReportSink> Transmitter<S> {
             debug.depth.push(self.queue.len());
         }
         if sent.is_ok() {
+            self.note_write_success();
             // Counters advance only for a report that actually left, so a
             // failed write does not burn a sequence number the controller
             // would then see as a gap.
@@ -716,6 +717,7 @@ impl<S: ReportSink> Transmitter<S> {
             self.metrics.record_speaker_frame();
             self.metrics.record_speaker_frame();
         } else {
+            self.note_write_failure();
             self.metrics.record_audio_error();
         }
 
@@ -750,14 +752,16 @@ impl<S: ReportSink> Transmitter<S> {
         let mut report = [0u8; SET_STATE_LEN];
         output::build_set_state(&self.state, self.sequence, &mut report);
         if self.sink.send_report(&report).is_ok() {
+            self.note_write_success();
             self.sequence = self.sequence.wrapping_add(1);
             self.state_dirty = false;
-            self.audio_burst = 0;
-            // Re-armed only on success. Re-arming on failure would silently
-            // halve the rate whenever the link hiccuped.
             self.state_due = Some(now + STATE_INTERVAL);
         } else {
+            self.note_write_failure();
             self.metrics.record_write_error();
+            // Keep the newest state owed, but do not turn a dead hidraw link
+            // into an unbounded zero-timeout retry loop.
+            self.state_due = Some(now + STATE_INTERVAL);
         }
     }
 
@@ -770,15 +774,28 @@ impl<S: ReportSink> Transmitter<S> {
             &mut report,
         );
         if self.sink.send_report(&report).is_ok() {
+            self.note_write_success();
             self.packet_counter = self.packet_counter.wrapping_add(1);
             self.sequence = self.sequence.wrapping_add(1);
             self.mic_known = true;
             let now = Instant::now();
             self.handshake_due = (self.mic_active && self.keepalive).then(|| now + HANDSHAKE_RETRY);
         } else {
+            self.note_write_failure();
             self.metrics.record_audio_error();
             // Retry on the next pass rather than losing the handshake.
             self.handshake_due = Some(Instant::now() + STATE_INTERVAL);
+        }
+    }
+
+    fn note_write_success(&mut self) {
+        self.consecutive_write_failures = 0;
+    }
+
+    fn note_write_failure(&mut self) {
+        self.consecutive_write_failures = self.consecutive_write_failures.saturating_add(1);
+        if self.consecutive_write_failures >= MAX_CONSECUTIVE_WRITE_FAILURES {
+            self.transport_failed = true;
         }
     }
 }
@@ -877,34 +894,22 @@ mod tests {
     }
 
     #[test]
-    fn audio_may_not_starve_a_ready_state_report() {
-        // The fairness invariant, stated as the firmware states it: if a
-        // state report is pending and eligible, no more than three audio
-        // reports may be transmitted before it.
+    fn ready_trigger_or_rumble_state_preempts_audio() {
         let (mut t, _tx, reports) = transmitter();
         t.accept(Message::Output(rumble(0x99)));
         for _ in 0..10 {
             t.accept(Message::Audio(pair()));
         }
 
-        let mut audio_before_state = 0;
-        for _ in 0..12 {
-            // Make everything eligible on every pass, so only the rule gates.
-            t.audio_due = None;
-            t.state_due = None;
-            match t.dispatch() {
-                Some(Sent::Audio) => audio_before_state += 1,
-                Some(Sent::State) => break,
-                _ => {}
-            }
-            // Keep the queue fed so audio always has something to send.
-            t.accept(Message::Audio(pair()));
-        }
-        assert!(
-            audio_before_state <= MAX_AUDIO_BURST as usize,
-            "state waited behind {audio_before_state} audio reports"
-        );
-        assert!(reports.try_recv().is_ok());
+        t.audio_due = None;
+        t.state_due = None;
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x31));
+
+        // Sending state opens no artificial audio delay: the already-ready
+        // pair leaves on the immediately following dispatch.
+        assert_eq!(t.dispatch(), Some(Sent::Audio));
+        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
     }
 
     #[test]
@@ -917,24 +922,20 @@ mod tests {
     }
 
     #[test]
-    fn one_whole_pipewire_callback_fits_in_the_queue() {
-        // `clock.max-quantum` is 8192 frames here. That arrives as one burst
-        // of 170 ms of audio — nine pairs — and a bound below it throws the
-        // tail of every burst away. Measured at a forced 8192 quantum with a
-        // two-pair bound: 35 speaker frames a second of the 100 produced.
-        const MAX_QUANTUM_FRAMES: usize = 8192 / 480;
-        let burst = MAX_QUANTUM_FRAMES.div_ceil(2);
+    fn one_large_pcm_burst_fits_in_the_queue() {
+        // 8192 host frames are sixteen 512-frame epochs — eight report pairs.
+        const BURST_EPOCHS: usize = 8192 / 512;
+        let burst = BURST_EPOCHS.div_ceil(2);
         assert!(
             MAX_QUEUE >= burst,
-            "the queue ({MAX_QUEUE} pairs) must hold one callback ({burst} pairs) \
-             or most of every burst is discarded"
+            "the queue ({MAX_QUEUE} pairs) must hold one accepted burst ({burst} pairs)"
         );
 
         let (mut t, _tx, _reports) = transmitter();
         for _ in 0..burst {
             t.accept(Message::Audio(pair()));
         }
-        assert_eq!(t.queue.len(), burst, "a whole callback must survive intact");
+        assert_eq!(t.queue.len(), burst, "a whole burst must survive intact");
     }
 
     #[test]
@@ -977,6 +978,71 @@ mod tests {
         t.dispatch();
         assert_eq!(t.sequence, 0, "nothing left, so nothing was consumed");
         assert!(t.state_dirty, "and the change is still owed");
+        assert!(
+            t.next_deadline().is_some_and(|due| due > Instant::now()),
+            "a dead link must be retried on a bounded cadence, not busy-looped"
+        );
+        assert_eq!(
+            t.dispatch(),
+            None,
+            "the failed state write is not retried in the same slot"
+        );
+    }
+
+    #[test]
+    fn persistent_state_write_failure_marks_the_transmitter_dead() {
+        let (tx, rx) = mpsc::channel();
+        let mut t = Transmitter::new(Broken, rx, Arc::new(Metrics::new()));
+        drop(tx);
+        t.accept(Message::Output(rumble(1)));
+
+        for attempt in 1..=MAX_CONSECUTIVE_WRITE_FAILURES {
+            t.state_due = Some(Instant::now() - Duration::from_millis(1));
+            assert_eq!(t.dispatch(), Some(Sent::State));
+            assert_eq!(t.consecutive_write_failures, attempt);
+        }
+
+        assert!(
+            t.transport_failed,
+            "a native parent must not remain healthy after its output path dies"
+        );
+    }
+
+    #[test]
+    fn one_success_clears_the_persistent_failure_window() {
+        struct Flaky {
+            remaining_failures: u32,
+        }
+        impl ReportSink for Flaky {
+            fn send_report(&mut self, _: &[u8]) -> std::io::Result<()> {
+                if self.remaining_failures == 0 {
+                    Ok(())
+                } else {
+                    self.remaining_failures -= 1;
+                    Err(std::io::Error::other("temporary failure"))
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut t = Transmitter::new(
+            Flaky {
+                remaining_failures: MAX_CONSECUTIVE_WRITE_FAILURES - 1,
+            },
+            rx,
+            Arc::new(Metrics::new()),
+        );
+        drop(tx);
+        t.accept(Message::Output(rumble(1)));
+
+        for _ in 0..MAX_CONSECUTIVE_WRITE_FAILURES {
+            t.state_due = Some(Instant::now() - Duration::from_millis(1));
+            t.dispatch();
+        }
+
+        assert_eq!(t.consecutive_write_failures, 0);
+        assert!(!t.transport_failed);
+        assert!(!t.state_dirty, "the successful retry delivered the state");
     }
 
     #[test]

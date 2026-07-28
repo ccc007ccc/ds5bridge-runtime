@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 3;
 
 export type BridgeState =
   | "no_controller"
@@ -24,14 +24,11 @@ export interface Status {
   /** Present for `blocked`: why this machine cannot be bridged. */
   reason?: string;
   uptime_ms?: number;
-  /** Absent when the daemon was not asked to do audio at all. */
-  audio?: AudioStatus;
+  /** Native USB always exposes UAC alongside HID. */
+  audio: AudioStatus;
 }
 
-/**
- * The audio story: `available` is about the machine, `speaker`/`mic` are the
- * user's choices, `reason` explains an unavailable machine.
- */
+/** Runtime choices for the mandatory native USB audio path. */
 export interface AudioStatus {
   /**
    * How much the controller is asked to buffer, 16..255.
@@ -42,11 +39,53 @@ export interface AudioStatus {
    * thing being judged.
    */
   buffer_len: number;
-  available: boolean;
-  reason?: string;
   speaker: boolean;
   mic: boolean;
+  interval_us: number;
+  /** Optional DS5Bridge calibration; zero mB is exact 0 dB / 1.0x. */
+  trim: AudioTrimStatus;
 }
+
+/** 1 millibel (mB) is 0.01 dB. */
+export interface AudioTrimStatus {
+  speaker_left_mb: number;
+  speaker_right_mb: number;
+  haptics_left_mb: number;
+  haptics_right_mb: number;
+  microphone_mb: number;
+  min_mb: number;
+  max_mb: number;
+  step_mb: number;
+}
+
+/** Placeholder until the daemon's first status arrives. */
+export const DEFAULT_AUDIO_STATUS: AudioStatus = {
+  buffer_len: 96,
+  interval_us: 21_333,
+  speaker: true,
+  mic: false,
+  trim: {
+    speaker_left_mb: 0,
+    speaker_right_mb: 0,
+    haptics_left_mb: 0,
+    haptics_right_mb: 0,
+    microphone_mb: 0,
+    min_mb: -2_400,
+    max_mb: 1_200,
+    step_mb: 50,
+  },
+};
+
+export type AudioTrimChannel =
+  | "speaker_left_mb"
+  | "speaker_right_mb"
+  | "haptics_left_mb"
+  | "haptics_right_mb"
+  | "microphone_mb";
+
+export type AudioTrimUpdate = Partial<Record<AudioTrimChannel, number>> & {
+  reset?: boolean;
+};
 
 export type LinkQuality = "good" | "fair" | "poor" | "unknown";
 

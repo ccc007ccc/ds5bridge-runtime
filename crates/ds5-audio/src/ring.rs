@@ -1,8 +1,8 @@
 //! Single-producer single-consumer rings, for handing samples between the
-//! PipeWire realtime callbacks and the engine thread.
+//! native ALSA workers and the engine thread.
 //!
 //! The realtime side may not take a lock, allocate, or block: a process
-//! callback that stalls stalls the user's whole audio graph, not just ours.
+//! PCM worker that stalls can stall the native USB stream, not just this crate.
 //! Everything here is therefore two atomics and a fixed slab, and the failure
 //! mode for a full ring is to drop and count — a dropped audio frame is a
 //! click, a blocked callback is a seized audio server.
@@ -119,7 +119,7 @@ impl ByteRing {
 
 /// Wakes the engine when a producer has given it work.
 ///
-/// Both producers use it: the PipeWire process callback after pushing PCM, and
+/// Both producers use it: the ALSA capture worker after pushing PCM, and
 /// the input hot path after pushing a microphone frame. Neither may block, and
 /// the engine sleeps indefinitely between them, so the wake has to be both
 /// realtime-safe and impossible to lose.
@@ -131,14 +131,13 @@ impl ByteRing {
 /// condvar has neither property: closing its check-then-wait window needs the
 /// producer to take the mutex, and not closing it loses the edge.
 ///
-/// The handle arrives after the graph does, so it lives behind a `OnceLock`,
-/// whose `get` is a relaxed atomic load and therefore also safe to call from
-/// the callback.
+/// The handle arrives after the ALSA worker does, so it lives behind a
+/// `OnceLock`; a wake before attachment is harmless.
 #[derive(Default)]
 pub struct Waker(std::sync::OnceLock<std::thread::Thread>);
 
 impl Waker {
-    /// Called from the PipeWire process callback. Must never block.
+    /// Called from a PCM producer or the controller input path. Never blocks.
     pub fn wake(&self) {
         if let Some(thread) = self.0.get() {
             thread.unpark();

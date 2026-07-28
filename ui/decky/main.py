@@ -25,8 +25,11 @@ class Plugin:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._pump: asyncio.Task | None = None
+        self._connection_id: str | None = None
+        self._generation = 0
+        self._connection_lock = asyncio.Lock()
 
-    async def connect(self) -> dict:
+    async def connect(self, connection_id: str) -> dict:
         """Open the socket and start forwarding lines to the panel.
 
         Reconnection is deliberately not attempted here: the shared TypeScript
@@ -34,18 +37,35 @@ class Plugin:
         daemon which is not running. A second opinion about whether we are
         connected is exactly the divergence this arrangement prevents.
         """
-        await self.close()
-        if not os.path.exists(SOCKET_PATH):
-            return {"ok": False, "error": f"the bridge daemon is not running ({SOCKET_PATH})"}
-        try:
-            self._reader, self._writer = await asyncio.open_unix_connection(SOCKET_PATH)
-        except OSError as error:
-            return {"ok": False, "error": f"cannot reach {SOCKET_PATH}: {error}"}
-        self._pump = asyncio.create_task(self._forward())
-        return {"ok": True}
+        self._generation += 1
+        generation = self._generation
+        async with self._connection_lock:
+            if generation != self._generation:
+                return {"ok": False, "error": "stale connection attempt"}
+            await self._close_current()
+            if not os.path.exists(SOCKET_PATH):
+                return {
+                    "ok": False,
+                    "error": f"the bridge daemon is not running ({SOCKET_PATH})",
+                }
+            try:
+                reader, writer = await asyncio.open_unix_connection(SOCKET_PATH)
+            except OSError as error:
+                return {"ok": False, "error": f"cannot reach {SOCKET_PATH}: {error}"}
+            if generation != self._generation:
+                writer.close()
+                await writer.wait_closed()
+                return {"ok": False, "error": "stale connection attempt"}
+            self._reader, self._writer = reader, writer
+            self._connection_id = connection_id
+            self._pump = asyncio.create_task(
+                self._forward(generation, connection_id, reader)
+            )
+            return {"ok": True}
 
-    async def _forward(self) -> None:
-        reader = self._reader
+    async def _forward(
+        self, generation: int, connection_id: str, reader: asyncio.StreamReader | None
+    ) -> None:
         if reader is None:
             return
         try:
@@ -53,15 +73,27 @@ class Plugin:
                 line = await reader.readline()
                 if not line:
                     break
-                await decky.emit("control-line", line.decode("utf-8", "replace"))
+                if (
+                    self._generation != generation
+                    or self._connection_id != connection_id
+                ):
+                    return
+                await decky.emit(
+                    "control-line", connection_id, line.decode("utf-8", "replace")
+                )
         except (OSError, asyncio.CancelledError):
             pass
         finally:
-            # Told to the panel rather than left silent: the client needs to
-            # know to start reconnecting.
-            await decky.emit("control-closed", "the daemon closed the connection")
+            if self._generation == generation and self._connection_id == connection_id:
+                # Told to the panel rather than left silent: the client needs
+                # to know to start reconnecting.
+                await decky.emit(
+                    "control-closed", connection_id, "the daemon closed the connection"
+                )
 
-    async def send(self, line: str) -> dict:
+    async def send(self, connection_id: str, line: str) -> dict:
+        if self._connection_id != connection_id:
+            return {"ok": False, "error": "stale connection"}
         writer = self._writer
         if writer is None:
             return {"ok": False, "error": "not connected"}
@@ -72,10 +104,24 @@ class Plugin:
             return {"ok": False, "error": str(error)}
         return {"ok": True}
 
-    async def close(self) -> dict:
-        if self._pump is not None:
-            self._pump.cancel()
-            self._pump = None
+    async def close(self, connection_id: str) -> dict:
+        async with self._connection_lock:
+            if self._connection_id != connection_id:
+                return {"ok": True}
+            self._generation += 1
+            await self._close_current()
+        return {"ok": True}
+
+    async def _close_current(self) -> None:
+        self._connection_id = None
+        pump = self._pump
+        self._pump = None
+        if pump is not None:
+            pump.cancel()
+            try:
+                await pump
+            except asyncio.CancelledError:
+                pass
         if self._writer is not None:
             try:
                 self._writer.close()
@@ -84,7 +130,6 @@ class Plugin:
                 pass
         self._reader = None
         self._writer = None
-        return {"ok": True}
 
     async def _main(self) -> None:
         decky.logger.info("ds5bridge plugin loaded")
@@ -92,5 +137,7 @@ class Plugin:
     async def _unload(self) -> None:
         # The daemon is left running: the panel closing is not a reason to hand
         # the user's controller back mid-game.
-        await self.close()
+        async with self._connection_lock:
+            self._generation += 1
+            await self._close_current()
         decky.logger.info("ds5bridge plugin unloaded")

@@ -1,6 +1,6 @@
 //! Turning samples into frames, and frames back into samples.
 //!
-//! This is the middle of the audio pipeline: PipeWire on one side, the
+//! This is the middle of the audio pipeline: native USB PCM on one side, the
 //! transmitter on the other, and nothing here knows about either. PCM arrives
 //! in a lock-free ring and encoded pairs leave through a channel; whether the
 //! far side is a controller or a test is not this module's business, which is
@@ -22,7 +22,9 @@ use ds5_telemetry::Metrics;
 use ds5_transport::{AudioPair, Message};
 
 use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
+use crate::gain::ChannelGains;
 use crate::ring::{ByteRing, MicRing, Waker};
+use crate::AudioTrim;
 
 /// The sink's frame layout: four channels of S16 at 48 kHz.
 ///
@@ -74,12 +76,9 @@ const HAPTICS_DECIMATION: usize = EPOCH_FRAMES / (HAPTICS_BLOCK_LEN / 2);
 
 /// Beyond this the oldest PCM has missed its moment.
 ///
-/// This is a *latency* bound, and it has to exceed one PipeWire callback, not
-/// one frame. `clock.max-quantum` here is 8192 frames, which for the
-/// four-channel sink arrives as a single 64 KiB chunk — 17 of our frames,
-/// 170 ms of audio, delivered at once and then nothing for 170 ms. Averaged
-/// out that is exactly the rate the controller consumes, so there is no real
-/// backlog; the ring merely oscillates between empty and one chunk.
+/// This is a *latency* bound, but it also has to tolerate a large producer
+/// burst after userspace scheduling stalls. Twenty-four epochs cover 256 ms;
+/// data older than that has missed its playback moment.
 ///
 /// A first version set this to 4 and treated everything above it as stale,
 /// which discarded thirteen frames out of every seventeen the moment the graph
@@ -88,12 +87,8 @@ const MAX_BACKLOG_FRAMES: usize = 24;
 
 /// One pair of self-test tone frames per this long.
 ///
-/// 20 ms is the arithmetic answer — two 480-sample frames at 48 kHz. Whether
-/// it is the *controller's* answer is the open question: SAxense paces the
-/// haptic block at 64 samples / (3000 Hz x 2ch) = 10.667 ms, and the firmware
-/// builds each frame from a 512-sample epoch, which is the same 10.667 ms.
-/// Two of those is 21.333 ms, not 20. `DS5_TONE_INTERVAL_US` overrides this so
-/// the difference can be heard rather than argued about.
+/// Each report is built from two 512-frame host epochs: 21.333 ms at 48 kHz.
+/// `DS5_TONE_INTERVAL_US` remains an explicit diagnostic override.
 fn tone_interval() -> Duration {
     static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *INTERVAL.get_or_init(|| {
@@ -103,7 +98,9 @@ fn tone_interval() -> Duration {
             .map(Duration::from_micros)
             // Two 512-frame epochs of host time, which is what one report
             // carries and what the controller spends playing it.
-            .unwrap_or(Duration::from_micros(21_333))
+            .unwrap_or(Duration::from_micros(u64::from(
+                crate::DEFAULT_AUDIO_INTERVAL_US,
+            )))
     })
 }
 
@@ -122,7 +119,7 @@ pub struct Shared {
     /// frames is forty frames a second through a hundred-frame stream. That
     /// was measured, at exactly 40/s, before this existed.
     ///
-    /// Shared with the PipeWire callback rather than duplicated, because both
+    /// Shared with the ALSA producer rather than duplicated, because both
     /// producers are waking the same thread for the same reason.
     pub waker: Arc<Waker>,
 }
@@ -155,13 +152,14 @@ impl Default for Shared {
 pub enum Command {
     /// Turn the speaker path on or off.
     Speaker(bool),
+    /// Replace the optional DS5Bridge calibration. All-zero is exact unity.
+    Trim(AudioTrim),
     /// Synthesise this many 10 ms frames of test tone and send them as if an
     /// application had played them.
     ///
-    /// Generated *here*, downstream of PipeWire, on purpose. Everything from
-    /// the encoder to the radio is exercised and the graph is not, so a tone
-    /// that stutters and a played file that stutters mean different things.
-    /// That makes this a diagnostic as much as a convenience.
+    /// Generated *here*, after USB playback capture. Everything from the
+    /// encoder to the radio is exercised while the host playback path is not,
+    /// making it a diagnostic as much as a convenience.
     Tone { frames: u32 },
 }
 
@@ -184,11 +182,12 @@ pub struct Engine {
     decoder: Option<MicDecoder>,
 
     speaker_enabled: bool,
+    gains: ChannelGains,
     /// Frames of self-test tone still to synthesise, and the phase to
     /// continue from.
     ///
-    /// A tone has no producer to pace it. Application audio arrives from
-    /// PipeWire at the rate it is played, but a synthesised tone would be
+    /// A tone has no producer to pace it. Application audio arrives through
+    /// ALSA at the rate it is played, but a synthesised tone would be
     /// generated as fast as the loop can run — three seconds of it in a few
     /// milliseconds, which overruns the transmitter's queue and is discarded
     /// down to the last quarter second. Measured on the first attempt: 14
@@ -369,25 +368,24 @@ impl Engine {
         metrics: Arc<Metrics>,
         speaker_pcm: Arc<ByteRing>,
         mic_pcm: Arc<ByteRing>,
-    ) -> Self {
-        Engine {
+    ) -> Result<Self, codec::Error> {
+        Ok(Engine {
             outbox,
             speaker_switch,
             shared,
             metrics,
             speaker_pcm,
             mic_pcm,
-            // A codec that will not start leaves the field empty and that half
-            // of the pipeline silent, rather than taking the bridge with it.
-            encoder: SpeakerEncoder::new().ok(),
-            decoder: MicDecoder::new().ok(),
+            encoder: Some(SpeakerEncoder::new()?),
+            decoder: Some(MicDecoder::new()?),
             speaker_enabled: true,
+            gains: ChannelGains::default(),
             tone_frames: 0,
             tone_phase: 0.0,
             tone_due: None,
             pending: None,
             debug: std::env::var_os("DS5_CODEC_DEBUG").map(|_| CodecDebug::default()),
-        }
+        })
     }
 
     pub fn set_speaker(&mut self, enabled: bool) {
@@ -407,6 +405,7 @@ impl Engine {
             while let Ok(command) = self.speaker_switch.try_recv() {
                 match command {
                     Command::Speaker(enabled) => self.set_speaker(enabled),
+                    Command::Trim(trim) => self.gains = trim.into(),
                     Command::Tone { frames } => {
                         self.tone_frames = frames;
                         self.tone_phase = 0.0;
@@ -476,7 +475,7 @@ impl Engine {
 
             let mut epoch = [0i16; EPOCH_FRAMES * 2];
             let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
-            split_channels(&frame, &mut epoch, &mut haptics);
+            split_channels(&frame, &mut epoch, &mut haptics, self.gains);
 
             // 512 host frames become the 480 an Opus frame holds. Without
             // this the controller is fed 6.67% more audio than it plays.
@@ -519,8 +518,7 @@ impl Engine {
     /// Synthesise and send test-tone frames, two per pass so the cadence
     /// matches the pairing the transmitter expects.
     fn pump_tone(&mut self) -> bool {
-        // One pair per 20 ms, the rate the controller consumes them, so the
-        // tone reaches the transmitter as an application's audio would.
+        // One pair per two host epochs, the same cadence as application audio.
         let now = std::time::Instant::now();
         let due = *self.tone_due.get_or_insert(now);
         if now < due {
@@ -540,6 +538,14 @@ impl Engine {
             let mut epoch = [0i16; EPOCH_FRAMES * 2];
             let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
             self.synthesise(&mut epoch, &mut haptics);
+            for pair in epoch.chunks_exact_mut(2) {
+                pair[0] = self.gains.speaker_left(pair[0]);
+                pair[1] = self.gains.speaker_right(pair[1]);
+            }
+            for pair in haptics.chunks_exact_mut(2) {
+                pair[0] = self.gains.haptics_left_i8(pair[0] as i8) as u8;
+                pair[1] = self.gains.haptics_right_i8(pair[1] as i8) as u8;
+            }
             let mut stereo = [0i16; FRAME_SAMPLES * 2];
             resample_epoch(&epoch, &mut stereo);
             if let Some(debug) = self.debug.as_mut() {
@@ -679,6 +685,9 @@ impl Engine {
                 }
             };
             if let Some(samples) = samples {
+                for sample in &mut pcm[..samples] {
+                    *sample = self.gains.microphone(*sample);
+                }
                 for (index, sample) in pcm[..samples].iter().enumerate() {
                     bytes[index * 2..index * 2 + 2].copy_from_slice(&sample.to_le_bytes());
                 }
@@ -753,20 +762,21 @@ fn split_channels(
     frame: &[u8; SINK_FRAME_BYTES],
     stereo: &mut [i16; EPOCH_FRAMES * 2],
     haptics: &mut [u8; HAPTICS_BLOCK_LEN],
+    gains: ChannelGains,
 ) {
     for index in 0..EPOCH_FRAMES {
         let base = index * SINK_CHANNELS * 2;
         let sample = |channel: usize| {
             i16::from_le_bytes([frame[base + channel * 2], frame[base + channel * 2 + 1]])
         };
-        stereo[index * 2] = sample(0);
-        stereo[index * 2 + 1] = sample(1);
+        stereo[index * 2] = gains.speaker_left(sample(0));
+        stereo[index * 2 + 1] = gains.speaker_right(sample(1));
 
         if index % HAPTICS_DECIMATION == 0 {
             let pair = (index / HAPTICS_DECIMATION) * 2;
             if pair + 1 < HAPTICS_BLOCK_LEN {
-                haptics[pair] = haptic_i8(sample(2)) as u8;
-                haptics[pair + 1] = haptic_i8(sample(3)) as u8;
+                haptics[pair] = haptic_i8(gains.haptics_left(sample(2))) as u8;
+                haptics[pair + 1] = haptic_i8(gains.haptics_right(sample(3))) as u8;
             }
         }
     }
@@ -805,7 +815,8 @@ mod tests {
             Arc::new(Metrics::new()),
             Arc::clone(&speaker),
             Arc::clone(&mic),
-        );
+        )
+        .expect("test codecs must initialize");
         (engine, rx, shared, speaker, mic)
     }
 
@@ -849,24 +860,22 @@ mod tests {
     }
 
     #[test]
-    fn one_whole_pipewire_callback_is_never_treated_as_backlog() {
-        // `clock.max-quantum` is 8192 frames here, arriving as one 64 KiB
-        // chunk — 17 of our frames at once. A bound below that discards most
-        // of every chunk, which is exactly what a first version did.
-        const MAX_QUANTUM_FRAMES: usize = 8192 * SINK_CHANNELS * 2 / SINK_FRAME_BYTES;
+    fn one_large_pcm_burst_is_never_treated_as_backlog() {
+        // A 170.7 ms burst is sixteen epochs. A bound below that discards most
+        // of a valid catch-up burst after a scheduling stall.
+        const BURST_FRAMES: usize = 8192 * SINK_CHANNELS * 2 / SINK_FRAME_BYTES;
         // A compile-time check: this relationship must never regress, and a
         // const block says so at build time rather than at test time.
         const {
             assert!(
-                MAX_BACKLOG_FRAMES > MAX_QUANTUM_FRAMES,
-                "the backlog bound must exceed one PipeWire callback, or most \
-                 of every callback is thrown away"
+                MAX_BACKLOG_FRAMES > BURST_FRAMES,
+                "the backlog bound must exceed one accepted PCM burst"
             )
         };
 
         let (mut engine, outbox, _, speaker, _) = engine();
         let frame = tone_frame();
-        for _ in 0..MAX_QUANTUM_FRAMES {
+        for _ in 0..BURST_FRAMES {
             assert!(speaker.push(&frame));
         }
         for _ in 0..8 {
@@ -874,8 +883,8 @@ mod tests {
         }
         let pairs = std::iter::from_fn(|| outbox.try_recv().ok()).count();
         assert!(
-            pairs >= MAX_QUANTUM_FRAMES / 2 - 1,
-            "a single callback produced only {pairs} pairs from {MAX_QUANTUM_FRAMES} frames"
+            pairs >= BURST_FRAMES / 2 - 1,
+            "one burst produced only {pairs} pairs from {BURST_FRAMES} frames"
         );
     }
 
@@ -904,7 +913,7 @@ mod tests {
         }
         let mut stereo = [0i16; EPOCH_FRAMES * 2];
         let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
-        split_channels(&frame, &mut stereo, &mut haptics);
+        split_channels(&frame, &mut stereo, &mut haptics, ChannelGains::default());
 
         // 512, not 480. Both reference implementations build the 64-byte block
         // from a 512-frame epoch, which puts the actuators at 3 kHz; deriving
@@ -919,6 +928,40 @@ mod tests {
             "the last pair too"
         );
         assert_eq!(haptics[HAPTICS_BLOCK_LEN - 1] as i8, -63);
+    }
+
+    #[test]
+    fn channel_trim_follows_the_native_fl_fr_rl_rr_layout() {
+        let mut frame = [0u8; SINK_FRAME_BYTES];
+        for index in 0..EPOCH_FRAMES {
+            let base = index * SINK_CHANNELS * 2;
+            for (channel, sample) in [1_000i16, 1_000, 16_384, 16_384].into_iter().enumerate() {
+                frame[base + channel * 2..base + channel * 2 + 2]
+                    .copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let gains: ChannelGains = AudioTrim {
+            speaker_left_mb: 600,
+            speaker_right_mb: 0,
+            haptics_left_mb: 0,
+            haptics_right_mb: -600,
+            microphone_mb: 0,
+        }
+        .into();
+        let mut stereo = [0i16; EPOCH_FRAMES * 2];
+        let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
+        split_channels(&frame, &mut stereo, &mut haptics, gains);
+
+        assert!(
+            (1_990..=2_000).contains(&stereo[0]),
+            "FL gets only its +6 dB trim"
+        );
+        assert_eq!(stereo[1], 1_000, "FR remains at unity");
+        assert_eq!(haptics[0] as i8, 63, "RL remains at unity");
+        assert!(
+            (30..=32).contains(&(haptics[1] as i8)),
+            "RR gets only its -6 dB trim"
+        );
     }
 
     #[test]

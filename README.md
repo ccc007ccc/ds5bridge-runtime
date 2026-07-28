@@ -1,0 +1,94 @@
+# DS5Bridge
+
+DS5Bridge republishes one Bluetooth DualSense as one native-looking wired
+DualSense on Linux. Games and tools use the normal Sony USB interfaces instead
+of a project-specific virtual-controller API:
+
+```text
+Bluetooth DualSense
+  -> BlueZ + ds5-uhid-hook
+  -> ds5bridged
+  -> ds5bridge virtual HCD/UDC + ConfigFS
+  -> Sony 054c:0ce6 USB parent
+       -> hid-playstation
+       -> snd-usb-audio + Sony UCM
+```
+
+The target includes buttons, sticks, touchpad, gyro, battery, LEDs, classic
+rumble, adaptive triggers, both audio-driven haptic actuators, controller
+speaker/headset output and microphone capture. Applications should not need a
+DS5Bridge-specific patch.
+
+## Project status
+
+This is active hardware-development software, not a stable release. The native
+USB identity, controller-derived feature reports, HID input/output and full
+duplex UAC1 transport have passed the exact SteamOS-kernel VM and controlled
+host qualification. Adaptive triggers and simultaneous speaker/haptic output
+have also been confirmed on hardware.
+
+Still open are broader game, Steam Input, Proton and community-tool
+compatibility; headset insertion/routing; subjective microphone quality and
+latency; release signing; and installer/update integration. See
+[`docs/ROADMAP.md`](docs/ROADMAP.md) for the current gates.
+
+## Repository boundary
+
+This repository owns:
+
+- the Bluetooth hook, report translation and reconnect-safe controller claim;
+- native USB userspace composition and the audio/Opus bridge;
+- `ds5bridged`, its control protocol, Decky and desktop front ends;
+- ordinary Linux packaging and the verified kernel-module consumer.
+
+The separate `ds5bridge-kernel` repository owns both exact-kernel modules,
+their pinned build containers, kernel target matrix, VM qualification and
+module releases. Decky and normal Linux packages do not embed `.ko` files.
+
+## Development
+
+Rust work is built inside the `dev` distrobox on SteamOS:
+
+```sh
+distrobox enter dev -- cargo test --workspace --locked
+distrobox enter dev -- cargo clippy --workspace --locked --all-targets -- -D warnings
+distrobox enter dev -- cargo build --workspace --locked --release
+```
+
+UI verification and Decky packaging use the workspace under `ui/`:
+
+```sh
+cd ui
+pnpm install --frozen-lockfile
+pnpm verify
+pnpm package
+```
+
+Kernel compilation must use the pinned, network-isolated builder in the kernel
+repository. Do not install host headers or DKMS into SteamOS for this project.
+
+## Safety model
+
+- Kernel modules must exactly match the complete running `uname -r`, ABI,
+  architecture, descriptor contract and signed artifact manifest.
+- Modules are loaded after boot and are never initramfs- or boot-critical.
+- The bridge does not force Bluetooth reconnect, pairing, suspend or reboot.
+- Project runtime ownership is exact and volatile under ConfigFS and `/run`.
+  Foreign objects are never adopted or removed.
+- A teardown failure blocks automatic retry until ownership-checked cleanup
+  succeeds, preventing duplicate USB or audio objects from accumulating.
+
+## Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — system ownership and data
+  paths
+- [`docs/SPEC.md`](docs/SPEC.md) — product contract and acceptance criteria
+- [`docs/KERNEL_BACKEND.md`](docs/KERNEL_BACKEND.md) — module-consumer trust
+  contract
+- [`docs/NATIVE_USB_BASELINE.md`](docs/NATIVE_USB_BASELINE.md) — measured wired
+  DualSense baseline
+- [`docs/modules/`](docs/modules/) — focused implementation notes
+
+## License
+
+Main-repository code is available under the MIT License. See [`LICENSE`](LICENSE).

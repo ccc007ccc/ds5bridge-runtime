@@ -129,12 +129,9 @@ fn main() -> ExitCode {
     }
 
     let metrics = Arc::new(Metrics::new());
-    // Audio is on whenever the daemon runs. The engine also carries rumble, so
-    // a PipeWire failure is non-fatal.
-    let supervisor = Arc::new(Supervisor::with_audio(
-        Arc::clone(&metrics),
-        Some(owner.map(|uid| format!("/run/user/{uid}"))),
-    ));
+    // The native USB composite always includes HID and UAC. Failure of either
+    // side aborts the whole session; there is no controller-only fallback.
+    let supervisor = Arc::new(Supervisor::new(Arc::clone(&metrics)));
 
     let accept = {
         let server = Arc::clone(&server);
@@ -161,10 +158,16 @@ fn main() -> ExitCode {
             break "time limit reached";
         }
 
-        // Releases the claim if the controller went away, so a controller that
-        // disconnects is never left hidden from the rest of the system.
+        // Tear down a dead virtual session. The address-scoped claim stays in
+        // place so a controller the user turns back on is hidden before Steam
+        // can open its fresh nodes; explicit stop still releases it.
         if supervisor.reap() && !options.quiet {
-            println!("controller disconnected; released");
+            match supervisor.state() {
+                State::Blocked { reason } => {
+                    eprintln!("controller session cleanup blocked: {reason}")
+                }
+                _ => println!("controller session ended; waiting for active reconnect"),
+            }
             announced.clear();
         }
 
@@ -220,10 +223,18 @@ fn main() -> ExitCode {
 
     // Stopping releases the claim and destroys the virtual device, so the
     // controller comes back however this program ended.
-    supervisor.stop();
+    let release = supervisor.stop();
     drop(server);
-    println!("controller handed back");
-    ExitCode::SUCCESS
+    match release {
+        Ok(_) => {
+            println!("controller handed back");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("controller release failed and will be retried during shutdown: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn describe(state: &State) -> String {

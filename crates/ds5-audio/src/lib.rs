@@ -3,8 +3,8 @@
 //!
 //! Four owners, none of which can delay another:
 //!
-//! * the PipeWire **graph** owns the virtual endpoints and touches nothing but
-//!   two lock-free rings, so each ring remains single-producer/single-consumer;
+//! * the gadget-side **ALSA backend** owns the native USB PCM streams and
+//!   touches nothing but two lock-free rings;
 //! * the **engine** thread owns the two codec states and turns samples into
 //!   frame pairs and back;
 //! * the **transmitter** thread (`ds5-transport`) is the only writer to the
@@ -16,9 +16,8 @@
 //!
 //! The transmitter is started here because audio is its busiest producer, but
 //! it is not an audio component: rumble, lights and adaptive triggers go
-//! through it too. A host backend being unavailable therefore degrades to
-//! "no audio, everything else works" — the transmitter still carries every
-//! game-driven effect.
+//! through it too. All of these pieces are mandatory for native USB identity;
+//! startup fails if any one of them cannot be created.
 
 // Denied rather than forbidden: the rings are the one module that needs
 // `unsafe` (the SPSC cell contract), and they opt in explicitly and carry
@@ -26,9 +25,10 @@
 #![deny(unsafe_code)]
 #![allow(clippy::needless_range_loop)]
 
+pub mod alsa_backend;
 pub mod codec;
 pub mod engine;
-pub mod graph;
+pub mod gain;
 pub mod ring;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,8 +38,9 @@ use std::sync::Arc;
 use ds5_telemetry::Metrics;
 use ds5_transport::{Message, ReportSink, Transmitter};
 
-pub use ds5_transport::DEFAULT_AUDIO_BUFFER_LEN;
+pub use ds5_transport::{DEFAULT_AUDIO_BUFFER_LEN, DEFAULT_AUDIO_INTERVAL_US};
 pub use engine::{Shared, SINK_FRAME_BYTES};
+pub use gain::{AudioTrim, MAX_TRIM_MILLIBELS, MIN_TRIM_MILLIBELS, TRIM_STEP_MILLIBELS};
 pub use ring::{ByteRing, MicRing, Waker};
 
 use engine::{Command, Engine};
@@ -57,13 +58,18 @@ fn tone_frames(millis: u32) -> u32 {
     (reports * 2) as u32
 }
 
-/// What the daemon needs to know about how audio came up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Availability {
-    /// The selected host endpoints are live.
-    Ready,
-    /// The bridge works, audio does not, and this is why.
-    Unavailable { reason: String },
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("native ALSA backend unavailable: {0}")]
+    Alsa(String),
+    #[error("native audio codec unavailable: {0}")]
+    Codec(#[from] codec::Error),
+    #[error("cannot spawn {worker}: {source}")]
+    Spawn {
+        worker: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// The audio pipeline: one host backend, an encoder/decoder thread, and the
@@ -74,55 +80,53 @@ pub struct Audio {
     stop: Arc<AtomicBool>,
     engine: Option<std::thread::JoinHandle<()>>,
     transmitter: Option<std::thread::JoinHandle<()>>,
-    /// Dropped last: the graph's rings outlive the threads that use them.
-    graph: Option<graph::Graph>,
-    availability: Availability,
+    /// Dropped last: its rings outlive the engine threads that use them.
+    backend: Option<alsa_backend::AlsaBackend>,
 }
 
 impl Audio {
-    /// Bring up the transmitter and the engine, and try to bring up the graph.
-    ///
-    /// `writer` is wherever reports should go — in production a second
-    /// handle on the controller's hidraw node, in tests a buffer. This crate
-    /// deliberately does not know which: audio has no business knowing how
-    /// the controller is reached.
-    ///
-    /// Backend failure still leaves a working transmitter, because rumble
-    /// must not depend on host audio availability.
-    pub fn start<S: ReportSink + 'static>(
+    /// Bring up the codec, single controller writer and gadget-side ALSA PCM.
+    /// Nothing is published until this complete mandatory pipeline succeeds.
+    pub fn start_alsa<S: ReportSink + 'static>(
         writer: S,
         shared: Arc<Shared>,
         metrics: Arc<Metrics>,
-        runtime_dir: Option<String>,
-    ) -> Self {
-        // Sized against PipeWire's LARGEST *permitted* quantum. `clock.quantum` here is 512 and
-        // `clock.max-quantum` is 8192; any client may ask for a bigger buffer
-        // and move the whole graph. At 8192 the four-channel sink delivers one
-        // 64 KiB chunk, and a ring smaller than one chunk rejects every chunk
-        // whole. Capacity is memory, not latency — the engine drains at
-        // roughly fifty times real time, so depth here never adds delay.
+        device: impl Into<String>,
+    ) -> Result<Self, StartError> {
+        // Capacity is burst allowance, not configured latency. The engine
+        // consumes fixed codec epochs while ALSA may hand it larger chunks.
         let speaker_pcm = Arc::new(Ring::new(256 * 1024));
         let mic_pcm = Arc::new(Ring::new(64 * 1024));
 
-        // One doorbell, two producers: the PipeWire graph and the input
-        // hot path, which already holds `shared`. It exists before either thread,
-        // so a wake that arrives before the engine is attached is a no-op
-        // rather than a panic.
+        // One doorbell, two producers: ALSA playback and the microphone input
+        // side channel. It exists before either worker starts.
         let waker = Arc::clone(&shared.waker);
-        let graph_result = graph::spawn(
-            graph::GraphConfig { runtime_dir },
+        let backend = alsa_backend::spawn(
+            alsa_backend::AlsaConfig {
+                device: device.into(),
+            },
             Arc::clone(&speaker_pcm),
             Arc::clone(&mic_pcm),
             Arc::clone(&waker),
-        );
-        let (graph, availability) = match graph_result {
-            Ok(graph) => (Some(graph), Availability::Ready),
-            Err(reason) => (None, Availability::Unavailable { reason }),
-        };
+        )
+        .map_err(StartError::Alsa)?;
 
         let (outbox, inbox) = std::sync::mpsc::channel();
         let (speaker, speaker_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+
+        // Codec construction is part of the synchronous identity gate.  A
+        // live engine thread with a missing encoder or decoder would look
+        // healthy while silently dropping one half of the native audio
+        // contract.
+        let mut engine_worker = Engine::new(
+            outbox.clone(),
+            speaker_rx,
+            shared,
+            Arc::clone(&metrics),
+            speaker_pcm,
+            mic_pcm,
+        )?;
 
         let transmitter = {
             let stop = Arc::clone(&stop);
@@ -130,50 +134,101 @@ impl Audio {
             std::thread::Builder::new()
                 .name("ds5-transmit".into())
                 .spawn(move || transmitter.run(&stop))
-                .ok()
+                .map_err(|source| StartError::Spawn {
+                    worker: "controller output transmitter",
+                    source,
+                })?
         };
 
         let engine = {
-            let stop = Arc::clone(&stop);
-            let mut engine = Engine::new(
-                outbox.clone(),
-                speaker_rx,
-                shared,
-                metrics,
-                speaker_pcm,
-                mic_pcm,
-            );
-            std::thread::Builder::new()
+            let engine_stop = Arc::clone(&stop);
+            match std::thread::Builder::new()
                 .name("ds5-audio".into())
-                .spawn(move || engine.run(&stop))
-                .ok()
-        };
-
-        if let Some(handle) = &engine {
-            waker.attach(handle.thread().clone());
-        }
-
-        let availability = if transmitter.is_some() && engine.is_some() {
-            availability
-        } else {
-            Availability::Unavailable {
-                reason: "an audio thread could not be spawned".into(),
+                .spawn(move || engine_worker.run(&engine_stop))
+            {
+                Ok(thread) => thread,
+                Err(source) => {
+                    stop.store(true, Ordering::Release);
+                    let _ = outbox.send(Message::Stop);
+                    let _ = transmitter.join();
+                    return Err(StartError::Spawn {
+                        worker: "audio codec engine",
+                        source,
+                    });
+                }
             }
         };
 
-        Audio {
+        waker.attach(engine.thread().clone());
+
+        Ok(Audio {
             outbox,
             speaker,
             stop,
-            engine,
-            transmitter,
-            graph,
-            availability,
-        }
+            engine: Some(engine),
+            transmitter: Some(transmitter),
+            backend: Some(backend),
+        })
     }
 
-    pub fn availability(&self) -> &Availability {
-        &self.availability
+    /// Whether the mandatory gadget-side PCM workers are still servicing both
+    /// directions.
+    pub fn host_healthy(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(alsa_backend::AlsaBackend::is_healthy)
+    }
+
+    pub fn host_failure(&self) -> Option<String> {
+        self.backend
+            .as_ref()
+            .and_then(alsa_backend::AlsaBackend::failure_reason)
+    }
+
+    /// Whether the codec and controller-output workers are still alive.
+    pub fn workers_healthy(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+            && self
+                .transmitter
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Whether the complete audio and output pipeline is still alive.
+    ///
+    /// Native USB identity depends on more than the ALSA endpoints: the codec
+    /// engine and the single controller writer are equally mandatory.  A
+    /// finished worker must therefore close the parent USB device instead of
+    /// leaving a controller that enumerates but silently drops audio or output
+    /// reports.
+    pub fn is_healthy(&self) -> bool {
+        self.workers_healthy() && self.host_healthy()
+    }
+
+    pub fn failure_reason(&self) -> Option<String> {
+        if self
+            .engine
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            return Some("audio codec engine stopped unexpectedly".into());
+        }
+        if self
+            .transmitter
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            return Some("controller output transmitter stopped unexpectedly".into());
+        }
+        if !self.host_healthy() {
+            return Some(
+                self.host_failure()
+                    .unwrap_or_else(|| "audio host backend stopped unexpectedly".into()),
+            );
+        }
+        None
     }
 
     /// Hand a wired output report (rumble, lightbar, triggers) to the
@@ -188,6 +243,12 @@ impl Audio {
 
     pub fn set_speaker(&self, enabled: bool) {
         self.command(Command::Speaker(enabled));
+    }
+
+    /// Set the optional bridge-side calibration. Unity is bit-exact and is the
+    /// default; this never represents the host's native UAC volume control.
+    pub fn set_trim(&self, trim: AudioTrim) {
+        self.command(Command::Trim(trim.clamped()));
     }
 
     /// Play a self-test tone for `millis`, generated inside the daemon.
@@ -233,6 +294,7 @@ impl Audio {
         AudioHandle {
             outbox: self.outbox.clone(),
             speaker: self.speaker.clone(),
+            engine: self.engine.as_ref().map(|handle| handle.thread().clone()),
         }
     }
 }
@@ -252,9 +314,8 @@ impl Drop for Audio {
         {
             let _ = thread.join();
         }
-        // Only now tear the graph down: its callbacks share rings with the
-        // engine that has just stopped.
-        self.graph.take();
+        // Only now tear ALSA down: its workers share rings with the engine.
+        self.backend.take();
     }
 }
 
@@ -263,19 +324,28 @@ impl Drop for Audio {
 pub struct AudioHandle {
     outbox: Sender<Message>,
     speaker: Sender<Command>,
+    engine: Option<std::thread::Thread>,
 }
 
 impl AudioHandle {
+    pub fn forward_output(&self, report: Vec<u8>) {
+        let _ = self.outbox.send(Message::Output(report));
+    }
+
     pub fn set_mic(&self, enabled: bool) {
         let _ = self.outbox.send(Message::SetMic(enabled));
     }
 
     pub fn set_speaker(&self, enabled: bool) {
-        let _ = self.speaker.send(Command::Speaker(enabled));
+        self.command(Command::Speaker(enabled));
+    }
+
+    pub fn set_trim(&self, trim: AudioTrim) {
+        self.command(Command::Trim(trim.clamped()));
     }
 
     pub fn play_test_tone(&self, millis: u32) {
-        let _ = self.speaker.send(Command::Tone {
+        self.command(Command::Tone {
             frames: tone_frames(millis),
         });
     }
@@ -295,16 +365,46 @@ impl AudioHandle {
     pub fn set_keepalive(&self, on: bool) {
         let _ = self.outbox.send(Message::SetKeepalive(on));
     }
+
+    fn command(&self, command: Command) {
+        if self.speaker.send(command).is_ok() {
+            if let Some(engine) = &self.engine {
+                engine.unpark();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::tone_frames;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{tone_frames, AudioHandle, Command};
 
     #[test]
     fn a_sixty_second_tone_is_not_capped_or_left_as_a_half_pair() {
         assert_eq!(tone_frames(0), 0);
         assert_eq!(tone_frames(60_000), 5_626);
         assert_eq!(tone_frames(60_000) % 2, 0);
+    }
+
+    #[test]
+    fn control_handle_wakes_an_idle_audio_engine() {
+        let (outbox, _inbox) = mpsc::channel();
+        let (speaker, commands) = mpsc::channel();
+        // Consume any unrelated permit before measuring this handle's wake.
+        std::thread::park_timeout(Duration::ZERO);
+        let handle = AudioHandle {
+            outbox,
+            speaker,
+            engine: Some(std::thread::current()),
+        };
+
+        handle.set_speaker(false);
+        assert!(matches!(commands.try_recv(), Ok(Command::Speaker(false))));
+        let started = Instant::now();
+        std::thread::park_timeout(Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }

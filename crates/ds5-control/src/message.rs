@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use ds5_bridge::supervisor::AudioState;
-use ds5_bridge::State;
+use ds5_bridge::{AudioTrim, State};
 use ds5_telemetry::{LinkQuality, Snapshot};
 
 /// Bumped when a change would confuse an older front end.
@@ -16,7 +16,7 @@ use ds5_telemetry::{LinkQuality, Snapshot};
 /// The daemon and the plugin are packaged separately and updated independently,
 /// so a front end must be able to recognise a daemon it cannot talk to and say
 /// so, rather than rendering a panel full of blanks.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Fastest telemetry a client can subscribe to.
 ///
@@ -117,19 +117,13 @@ pub struct Status {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime_ms: Option<u64>,
-    /// Absent when this daemon was not asked to do audio at all.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio: Option<AudioStatus>,
+    /// Native USB always exposes UAC alongside HID.
+    pub audio: AudioStatus,
 }
 
-/// The audio story, structured so the UI can offer switches that mean
-/// something: `available` is about the machine, `speaker`/`mic` are the
-/// user's choices, and `reason` explains an unavailable machine.
+/// Runtime choices for the mandatory native USB audio path.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioStatus {
-    pub available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
     pub speaker: bool,
     pub mic: bool,
     /// How much the controller is asked to buffer. Reported because it is the
@@ -140,28 +134,52 @@ pub struct AudioStatus {
     /// true consumption rate has never been verified against hardware, so it
     /// is tuned by ear rather than asserted.
     pub interval_us: u32,
+    /// Optional DS5Bridge calibration. These integer millibel values are not
+    /// the native UAC volume controls; every zero is 0 dB / exact 1.0x.
+    pub trim: AudioTrimStatus,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct AudioTrimStatus {
+    pub speaker_left_mb: i16,
+    pub speaker_right_mb: i16,
+    pub haptics_left_mb: i16,
+    pub haptics_right_mb: i16,
+    pub microphone_mb: i16,
+    pub min_mb: i16,
+    pub max_mb: i16,
+    pub step_mb: i16,
+}
+
+impl From<AudioTrim> for AudioTrimStatus {
+    fn from(trim: AudioTrim) -> Self {
+        Self {
+            speaker_left_mb: trim.speaker_left_mb,
+            speaker_right_mb: trim.speaker_right_mb,
+            haptics_left_mb: trim.haptics_left_mb,
+            haptics_right_mb: trim.haptics_right_mb,
+            microphone_mb: trim.microphone_mb,
+            min_mb: ds5_bridge::MIN_TRIM_MILLIBELS,
+            max_mb: ds5_bridge::MAX_TRIM_MILLIBELS,
+            step_mb: ds5_bridge::TRIM_STEP_MILLIBELS,
+        }
+    }
 }
 
 impl AudioStatus {
-    pub fn from_state(state: &AudioState, bridged: bool) -> Option<Self> {
-        if !state.configured {
-            return None;
-        }
-        Some(AudioStatus {
-            // Availability is only knowable while a bridge is up; before
-            // that the switches still show the remembered choices.
-            available: bridged && state.available,
-            reason: state.reason.clone(),
+    pub fn from_state(state: &AudioState) -> Self {
+        AudioStatus {
             speaker: state.speaker,
             mic: state.mic,
             buffer_len: state.buffer_len,
             interval_us: state.interval_us,
-        })
+            trim: state.trim.into(),
+        }
     }
 }
 
 impl Status {
-    pub fn from_state(state: &State, uptime_ms: Option<u64>, audio: Option<AudioStatus>) -> Self {
+    pub fn from_state(state: &State, uptime_ms: Option<u64>, audio: AudioStatus) -> Self {
         let mut status = Status {
             state: "no_controller",
             hidraw: None,
@@ -302,8 +320,12 @@ mod tests {
 
     #[test]
     fn status_omits_fields_that_do_not_apply() {
-        let value =
-            serde_json::to_value(Status::from_state(&State::NoController, None, None)).unwrap();
+        let value = serde_json::to_value(Status::from_state(
+            &State::NoController,
+            None,
+            AudioStatus::from_state(&audio_state()),
+        ))
+        .unwrap();
         assert_eq!(value["state"], "no_controller");
         assert!(value.get("real_mac").is_none());
         assert!(value.get("uptime_ms").is_none());
@@ -314,52 +336,40 @@ mod tests {
         let state = State::Blocked {
             reason: "access is granted by membership of input".into(),
         };
-        let value = serde_json::to_value(Status::from_state(&state, None, None)).unwrap();
+        let value = serde_json::to_value(Status::from_state(
+            &state,
+            None,
+            AudioStatus::from_state(&audio_state()),
+        ))
+        .unwrap();
         assert_eq!(value["state"], "blocked");
         assert!(value["reason"].as_str().unwrap().contains("input"));
     }
 
     #[test]
-    fn audio_status_reflects_configuration_and_bridging() {
-        // Not configured -> absent entirely, so old UIs see no new field.
-        let off = AudioState {
-            configured: false,
+    fn audio_status_reflects_runtime_settings() {
+        let state = AudioState {
             buffer_len: 96,
-            interval_us: 20_000,
-            available: true,
-            reason: None,
-            speaker: true,
-            mic: false,
-        };
-        assert!(AudioStatus::from_state(&off, true).is_none());
-
-        // Configured but not bridged: switches show choices, availability is
-        // honestly false because nothing has tried yet.
-        let idle = AudioState {
-            configured: true,
-            buffer_len: 96,
-            interval_us: 20_000,
-            available: false,
-            reason: None,
+            interval_us: ds5_bridge::DEFAULT_AUDIO_INTERVAL_US,
             speaker: true,
             mic: true,
+            trim: AudioTrim::UNITY,
         };
-        let status = AudioStatus::from_state(&idle, false).unwrap();
-        assert!(!status.available);
+        let status = AudioStatus::from_state(&state);
         assert!(status.mic);
+        assert_eq!(status.trim.speaker_left_mb, 0);
+        assert_eq!(status.trim.min_mb, ds5_bridge::MIN_TRIM_MILLIBELS);
+        assert_eq!(status.trim.max_mb, ds5_bridge::MAX_TRIM_MILLIBELS);
+    }
 
-        // Bridged with a PipeWire failure: the reason must survive to the UI.
-        let broken = AudioState {
-            configured: true,
+    fn audio_state() -> AudioState {
+        AudioState {
             buffer_len: 96,
-            interval_us: 20_000,
-            available: false,
-            reason: Some("cannot reach the user's PipeWire".into()),
+            interval_us: ds5_bridge::DEFAULT_AUDIO_INTERVAL_US,
             speaker: true,
             mic: false,
-        };
-        let status = AudioStatus::from_state(&broken, true).unwrap();
-        assert!(status.reason.unwrap().contains("PipeWire"));
+            trim: AudioTrim::UNITY,
+        }
     }
 
     #[test]

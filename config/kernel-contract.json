@@ -1,13 +1,34 @@
 {
-  "schema": 1,
-  "module": {
-    "name": "ds5bridge_vhci",
-    "accepted_abis": [1],
+  "schema": 2,
+  "bundle": {
+    "name": "ds5bridge-native-usb",
     "minimum_implementation_stage": 8,
-    "artifact_file": "ds5bridge_vhci.ko.zst"
+    "descriptor_contract_revision": 1,
+    "load_order": [
+      "ds5bridge_vhci",
+      "ds5bridge_gadget"
+    ],
+    "modules": [
+      {
+        "name": "ds5bridge_vhci",
+        "role": "virtual-controller",
+        "accepted_abis": [1],
+        "artifact_file": "ds5bridge_vhci.ko.zst",
+        "uncompressed_artifact_file": "ds5bridge_vhci.ko",
+        "required_kernel_dependencies": ["udc-core"]
+      },
+      {
+        "name": "ds5bridge_gadget",
+        "role": "native-uac1-function",
+        "accepted_abis": [1],
+        "artifact_file": "ds5bridge_gadget.ko.zst",
+        "uncompressed_artifact_file": "ds5bridge_gadget.ko",
+        "required_kernel_dependencies": ["libcomposite", "u_audio", "udc-core"]
+      }
+    ]
   },
-  "accepted_manifest_schemas": [1],
-  "accepted_index_schemas": [1],
+  "accepted_manifest_schemas": [2],
+  "accepted_index_schemas": [2],
   "release": {
     "repository": "ccc007ccc/ds5bridge-kernel",
     "stable_index_asset": "ds5bridge-kernel-stable-index.json",

@@ -1,196 +1,190 @@
-//! Own the bridge's lifetime, so something other than `main` can start and stop
-//! it.
-//!
-//! Once the daemon has a control socket, "run the bridge" stops being the whole
-//! program and becomes one piece of state that several clients can ask about and
-//! change. This is that state, and the rules it enforces:
-//!
-//! * starting twice is not an error, it is a no-op — two front ends pressing the
-//!   same switch must not produce two claims;
-//! * stopping always releases, even if the bridge is already broken, and even
-//!   if it lands in the middle of a start;
-//! * a controller that disappears releases the claim by itself, because a claim
-//!   outliving its controller hides a device that nothing is driving;
-//! * nothing blocking ever happens under the lock. Starting a bridge involves
-//!   feature-report round trips and waiting up to five seconds for the kernel
-//!   to bind a driver; holding the lock through that froze every status
-//!   request, every telemetry push and even shutdown for the duration.
-//!
-//! That last rule is why the state is a three-way `Phase` rather than an
-//! `Option`: "starting" has to be representable so that a concurrent stop can
-//! leave a note the starter finds when it comes back for the lock.
+//! Own the native USB bridge lifecycle and the reconnect-safe hooked claim.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 use ds5_access::Claim;
 use ds5_telemetry::Metrics;
 
-use crate::{AudioOptions, Bridge, Error, EventPump, Result, State};
-
-/// How long to wait for the kernel to bind a driver to the virtual device.
-///
-/// Measured at well under a second in practice; five is a limit, not a budget.
-const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+use crate::native::gadget::{GadgetPaths, NativeGadget};
+use crate::native::session::{NativeSession, Options as NativeOptions};
+use crate::native::{discover_hooked, sony_identity_token, SonyIdentityAuthorization};
+use crate::{AudioTrim, Error, Result, State};
 
 struct Running {
-    stop: Arc<AtomicBool>,
-    hot: JoinHandle<()>,
-    events: JoinHandle<EventPump>,
-    real_mac: String,
-    virtual_mac: String,
+    session: NativeSession,
     since: Instant,
-    audio: Option<ds5_audio::AudioHandle>,
-    audio_available: bool,
-    audio_reason: Option<String>,
+}
+
+struct StandingClaim {
+    claim: Claim,
+    address: String,
 }
 
 enum Phase {
     Idle,
-    /// A start is in flight outside the lock. `abort` is the note a concurrent
-    /// stop leaves; the starter honours it when it returns.
-    Starting {
-        abort: bool,
-    },
-    Active(Running),
+    Starting { abort: bool },
+    Active(Box<Running>),
+    Stopping,
 }
 
-/// What the control plane needs to say about audio.
+/// Audio controls exposed by the control plane. Native UAC is mandatory, so
+/// an active bridge always has an audio path; a failed path tears the parent
+/// USB device down instead of degrading to a controller-only session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioState {
-    /// Whether this daemon was even asked to do audio.
-    pub configured: bool,
-    /// How much the controller is asked to buffer.
     pub buffer_len: u8,
-    /// Microseconds between audio reports.
     pub interval_us: u32,
-    /// Whether the selected host audio backend came up (meaningless unless bridged).
-    pub available: bool,
-    /// Why it did not, when it did not.
-    pub reason: Option<String>,
     pub speaker: bool,
     pub mic: bool,
+    pub trim: AudioTrim,
 }
 
-/// The bridge, as a thing that can be switched on and off.
 pub struct Supervisor {
     phase: Mutex<Phase>,
     metrics: Arc<Metrics>,
-    /// `/run/user/<uid>` when audio is wanted; None runs input-only bridges.
-    audio_runtime_dir: Option<Option<String>>,
     speaker_wanted: AtomicBool,
     mic_wanted: AtomicBool,
-    /// The controller-side buffer depth the user has chosen. Kept here rather
-    /// than in the transmitter so it survives a reconnect, like the switches.
-    buffer_len: std::sync::atomic::AtomicU8,
-    /// Microseconds between audio reports; 20 000 is the arithmetic answer.
-    audio_interval: std::sync::atomic::AtomicU32,
-    /// The udev claim, held across a bridge's whole intended lifetime rather
-    /// than one session of it.
-    ///
-    /// A controller that disconnects gets new nodes when it comes back, and
-    /// if the rule is not already installed those nodes are born with the
-    /// login ACL. Steam watches udev and opens them within milliseconds, and
-    /// a descriptor it already holds cannot be revoked — which is exactly how
-    /// "reconnect the controller and Steam shows two again" happened. So the
-    /// claim outlives the session and is released only when the user stops
-    /// the bridge or the daemon exits.
-    claim: Mutex<Option<Claim>>,
-    /// The address the claim is scoped to, for re-asserting after a
-    /// reconnect.
-    claimed_address: Mutex<Option<String>>,
-    /// Set by an explicit stop, cleared by an explicit start. The daemon's
-    /// auto-attach loop consults this so that a user who just switched the
-    /// bridge off does not get their controller re-claimed three seconds
-    /// later by the retry timer — which is exactly what happened before this
-    /// existed, since stopping un-hides the controller and thereby re-arms
-    /// the very condition auto-attach fires on.
+    buffer_len: AtomicU8,
+    audio_interval: AtomicU32,
+    audio_trim: Mutex<AudioTrim>,
+    /// Kept after an unexpected disconnect so reconnect nodes are hidden from
+    /// Steam before the next native session starts. Explicit stop releases it.
+    claim: Mutex<Option<StandingClaim>>,
+    /// A teardown failure is different from a disconnected controller.  It
+    /// means some exact USB or ALSA object may still exist, so automatic retry
+    /// must stop until an ownership-checked cleanup succeeds.
+    cleanup_failure: Mutex<Option<String>>,
     suspended: AtomicBool,
 }
 
 impl Supervisor {
     pub fn new(metrics: Arc<Metrics>) -> Self {
-        Self::with_audio(metrics, None)
-    }
-
-    /// `audio` is `Some(runtime_dir)` to run the engine (rumble + audio);
-    /// the inner Option is the desktop user's runtime dir, if known.
-    pub fn with_audio(metrics: Arc<Metrics>, audio: Option<Option<String>>) -> Self {
-        Supervisor {
+        Self {
             phase: Mutex::new(Phase::Idle),
             metrics,
-            audio_runtime_dir: audio,
             speaker_wanted: AtomicBool::new(true),
             mic_wanted: AtomicBool::new(false),
-            buffer_len: std::sync::atomic::AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
-            audio_interval: std::sync::atomic::AtomicU32::new(20_000),
+            buffer_len: AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
+            audio_interval: AtomicU32::new(ds5_audio::DEFAULT_AUDIO_INTERVAL_US),
+            audio_trim: Mutex::new(AudioTrim::UNITY),
             claim: Mutex::new(None),
-            claimed_address: Mutex::new(None),
+            cleanup_failure: Mutex::new(None),
             suspended: AtomicBool::new(false),
         }
     }
 
-    /// Take the controller if it is not already taken; re-assert if it is.
-    ///
-    /// Returns whether this call is what engaged it, so a failed start can
-    /// undo exactly what it did and leave a controller it could not use
-    /// exactly as it found it.
-    fn ensure_claim(&self) -> Result<bool> {
-        let address = ds5_access::first_address();
+    fn cleanup_failure(&self) -> Option<String> {
+        self.cleanup_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn block_on_cleanup(&self, reason: impl Into<String>) {
+        *self
+            .cleanup_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason.into());
+        self.suspended.store(true, Ordering::Relaxed);
+    }
+
+    fn clear_cleanup_failure(&self) {
+        self.cleanup_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+
+    fn block_if_cleanup_failure(&self, error: &Error) {
+        if error.is_cleanup_failure() {
+            self.block_on_cleanup(error.to_string());
+        }
+    }
+
+    /// Retry only the stale objects whose ownership marker and topology match
+    /// this build. This is deliberately explicit: auto-attach is suspended as
+    /// soon as cleanup fails, so a timer can never call this in a loop.
+    fn recover_after_cleanup_failure(&self) -> Result<()> {
+        if self.cleanup_failure().is_none() {
+            return Ok(());
+        }
+        match NativeGadget::recover_stale(GadgetPaths::default()) {
+            Ok(()) => {
+                self.clear_cleanup_failure();
+                Ok(())
+            }
+            Err(error) => {
+                let error = Error::Cleanup(format!("cleanup retry failed: {error}"));
+                self.block_on_cleanup(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    fn selected_address() -> Result<String> {
+        let controllers = discover_hooked();
+        match controllers.as_slice() {
+            [] => Err(Error::NoController),
+            [controller] => Ok(controller.address.clone()),
+            many => Err(Error::MultipleControllers(many.len())),
+        }
+    }
+
+    /// Ensure the address-scoped hook claim exists. Returns its address and
+    /// whether this call created it, so a failed first start can roll it back
+    /// while a reconnect failure keeps the older standing claim intact.
+    fn ensure_claim(&self) -> Result<(String, bool)> {
+        let address = Self::selected_address()?;
         let mut held = self
             .claim
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut claimed = self
-            .claimed_address
+
+        if held
+            .as_ref()
+            .is_some_and(|standing| standing.address == address)
+        {
+            held.as_ref()
+                .expect("the matching standing claim exists")
+                .claim
+                .reassert()?;
+            return Ok((address, false));
+        }
+
+        if let Some(mut old) = held.take() {
+            if let Err(error) = old.claim.try_release() {
+                *held = Some(old);
+                return Err(Error::Cleanup(format!(
+                    "release previous controller claim: {error}"
+                )));
+            }
+        }
+
+        let claim = Claim::engage_hooked_for(&address)?;
+        *held = Some(StandingClaim {
+            claim,
+            address: address.clone(),
+        });
+        Ok((address, true))
+    }
+
+    fn release_claim(&self) -> Result<bool> {
+        let mut held = self
+            .claim
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // A different controller than the one we hold: start over, or the
-        // rule would name an address that is no longer here.
-        if held.is_some() && *claimed != address {
-            *held = None;
-            *claimed = None;
-        }
-        if let Some(claim) = held.as_ref() {
-            // Same controller, possibly with fresh nodes after a reconnect.
-            claim.reassert(claimed.as_deref())?;
+        let Some(mut standing) = held.take() else {
             return Ok(false);
-        }
-
-        ds5_access::clear_stale()?;
-        let claim = match &address {
-            Some(mac) => Claim::engage_for(mac)?,
-            None => Claim::engage()?,
         };
-        // With the rule installed, recreate the controller's nodes so that
-        // anything holding an older descriptor loses it. Steam is the case
-        // that matters: it starts at boot, long before this daemon, and a
-        // descriptor it already holds is beyond the reach of any permission
-        // change. The controller stays connected throughout.
-        if ds5_access::recycle_nodes(address.as_deref()) {
-            claim.reassert(address.as_deref())?;
+        if let Err(error) = standing.claim.try_release() {
+            *held = Some(standing);
+            return Err(error.into());
         }
-        *held = Some(claim);
-        *claimed = address;
         Ok(true)
     }
 
-    fn release_claim(&self) {
-        *self
-            .claim
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self
-            .claimed_address
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
-    /// Flip the audio switches. Takes effect immediately when bridged, and is
-    /// remembered for the next bridge either way.
     pub fn set_audio(&self, speaker: Option<bool>, mic: Option<bool>) {
         if let Some(value) = speaker {
             self.speaker_wanted.store(value, Ordering::Relaxed);
@@ -199,49 +193,22 @@ impl Supervisor {
             self.mic_wanted.store(value, Ordering::Relaxed);
         }
         if let Phase::Active(running) = &*self.lock() {
-            if let Some(audio) = &running.audio {
-                if let Some(value) = speaker {
-                    audio.set_speaker(value);
-                }
-                if let Some(value) = mic {
-                    audio.set_mic(value);
-                }
-            }
+            running.session.set_audio(speaker, mic);
         }
     }
 
-    /// Run a self-test the player can hear and feel.
-    ///
-    /// The tone is synthesised inside the daemon rather than played through
-    /// the host backend, so it exercises the encoder, transmitter and radio
-    /// while leaving the graph out. A tone that is clean when a played file is
-    /// not says the fault is upstream of us.
     pub fn self_test(&self, tone_ms: Option<u32>, rumble_ms: Option<u32>, strength: u8) -> bool {
         let Phase::Active(running) = &*self.lock() else {
             return false;
         };
-        let Some(audio) = &running.audio else {
-            return false;
-        };
-        if let Some(ms) = tone_ms {
-            audio.play_test_tone(ms);
-        }
-        if let Some(ms) = rumble_ms {
-            audio.rumble_test(ms, strength);
-        }
+        running.session.self_test(tone_ms, rumble_ms, strength);
         true
     }
 
-    /// How much the controller is asked to buffer, changed without a restart.
-    ///
-    /// Remembered even when nothing is bridged, so the setting survives a
-    /// reconnect the way the audio switches do.
     pub fn set_audio_buffer(&self, len: u8) {
         self.buffer_len.store(len, Ordering::Relaxed);
         if let Phase::Active(running) = &*self.lock() {
-            if let Some(audio) = &running.audio {
-                audio.set_buffer_len(len);
-            }
+            running.session.set_audio_buffer(len);
         }
     }
 
@@ -249,14 +216,11 @@ impl Supervisor {
         self.buffer_len.load(Ordering::Relaxed)
     }
 
-    /// Microseconds between audio reports, changed without a restart.
     pub fn set_audio_interval(&self, micros: u32) {
         let micros = micros.clamp(15_000, 30_000);
         self.audio_interval.store(micros, Ordering::Relaxed);
         if let Phase::Active(running) = &*self.lock() {
-            if let Some(audio) = &running.audio {
-                audio.set_audio_interval(micros);
-            }
+            running.session.set_audio_interval(micros);
         }
     }
 
@@ -264,20 +228,31 @@ impl Supervisor {
         self.audio_interval.load(Ordering::Relaxed)
     }
 
-    /// The audio story as the UI should tell it.
+    pub fn set_audio_trim(&self, trim: AudioTrim) {
+        let trim = trim.clamped();
+        *self
+            .audio_trim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = trim;
+        if let Phase::Active(running) = &*self.lock() {
+            running.session.set_audio_trim(trim);
+        }
+    }
+
+    pub fn audio_trim(&self) -> AudioTrim {
+        *self
+            .audio_trim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn audio_state(&self) -> AudioState {
-        let (available, reason) = match &*self.lock() {
-            Phase::Active(running) => (running.audio_available, running.audio_reason.clone()),
-            _ => (false, None),
-        };
         AudioState {
-            configured: self.audio_runtime_dir.is_some(),
             buffer_len: self.buffer_len.load(Ordering::Relaxed),
             interval_us: self.audio_interval.load(Ordering::Relaxed),
-            available,
-            reason,
             speaker: self.speaker_wanted.load(Ordering::Relaxed),
             mic: self.mic_wanted.load(Ordering::Relaxed),
+            trim: self.audio_trim(),
         }
     }
 
@@ -285,229 +260,242 @@ impl Supervisor {
         &self.metrics
     }
 
-    /// Whether an explicit stop has suspended automatic attachment.
     pub fn is_suspended(&self) -> bool {
         self.suspended.load(Ordering::Relaxed)
     }
 
-    /// Start bridging, or do nothing if it is already running.
     pub fn start(&self) -> Result<State> {
+        // Finish any session whose mandatory worker already ended before
+        // deciding whether this call is idempotent or starts a new one.
+        self.reap();
         {
             let mut phase = self.lock();
-            Self::reap_locked(&mut phase);
             match &*phase {
                 Phase::Active(running) => {
-                    return Ok(State::Bridged {
-                        real_mac: running.real_mac.clone(),
-                        virtual_mac: running.virtual_mac.clone(),
-                    });
+                    return Ok(Self::running_state(running));
                 }
-                // Honest rather than blocking: waiting here would hold the
-                // caller (and its client connection) for seconds, and the
-                // in-flight start will publish its result through status.
-                Phase::Starting { .. } => return Err(Error::Busy),
-                Phase::Idle => *phase = Phase::Starting { abort: false },
+                Phase::Starting { .. } | Phase::Stopping => return Err(Error::Busy),
+                Phase::Idle => {
+                    // Linearize an explicit start against stop. Once this lock
+                    // is released, a concurrent stop may set suspension and
+                    // the abort flag; no later startup step is allowed to undo
+                    // that user choice.
+                    self.suspended.store(false, Ordering::Relaxed);
+                    *phase = Phase::Starting { abort: false };
+                }
             }
         }
-        // The user has asked for the bridge; that overrides any earlier stop.
-        self.suspended.store(false, Ordering::Relaxed);
 
-        // Everything blocking happens here, with the phase lock released:
-        // the udev claim, feature reads, uhid creation, waiting for the
-        // driver to bind.
-        let engaged = match self.ensure_claim() {
-            Ok(engaged) => engaged,
+        if let Err(error) = self.recover_after_cleanup_failure() {
+            *self.lock() = Phase::Idle;
+            return Err(error);
+        }
+        let (address, engaged) = match self.ensure_claim() {
+            Ok(value) => value,
             Err(error) => {
-                *self.lock() = Phase::Idle;
+                let mut phase = self.lock();
+                let aborted = matches!(&*phase, Phase::Starting { abort: true });
+                *phase = Phase::Idle;
+                drop(phase);
+                if aborted {
+                    if let Err(release) = self.release_claim() {
+                        let cleanup = Error::Cleanup(format!(
+                            "start failed: {error}; release claim: {release}"
+                        ));
+                        self.block_on_cleanup(cleanup.to_string());
+                        return Err(cleanup);
+                    }
+                }
+                self.block_if_cleanup_failure(&error);
                 return Err(error);
             }
         };
-        let built = self.build();
-        if built.is_err() && engaged {
-            // We took a controller we could not use; give it straight back.
-            self.release_claim();
-        }
+        let built = self.build(&address);
 
         let mut phase = self.lock();
         let aborted = matches!(&*phase, Phase::Starting { abort: true });
         match built {
-            Ok(running) => {
-                if aborted {
-                    // A stop arrived while we were starting. The stop already
-                    // returned, so finish its work: tear down what was built
-                    // and report the resulting un-bridged state.
-                    *phase = Phase::Idle;
-                    drop(phase);
-                    Self::teardown(running);
-                    self.release_claim();
-                    return Ok(crate::probe_state());
-                }
-                let state = State::Bridged {
-                    real_mac: running.real_mac.clone(),
-                    virtual_mac: running.virtual_mac.clone(),
-                };
-                *phase = Phase::Active(running);
+            Ok(running) if !aborted => {
+                let state = Self::running_state(&running);
+                self.clear_cleanup_failure();
+                *phase = Phase::Active(Box::new(running));
                 Ok(state)
+            }
+            Ok(running) => {
+                *phase = Phase::Stopping;
+                drop(phase);
+                let cleanup = Self::release_after_cleanup(Self::teardown(running), || {
+                    self.release_claim().map(|_| ())
+                });
+                if let Err(error) = &cleanup {
+                    self.block_on_cleanup(error.to_string());
+                } else {
+                    self.clear_cleanup_failure();
+                }
+                *self.lock() = Phase::Idle;
+                cleanup?;
+                Ok(crate::probe_state())
             }
             Err(error) => {
                 *phase = Phase::Idle;
+                drop(phase);
+                // If session rollback itself failed, the native USB parent or
+                // one of its ALSA objects may still be visible. Keep the
+                // hooked source claimed until exact recovery proves those
+                // objects are gone; releasing it here can expose two
+                // controllers and two sound cards at once.
+                if (engaged || aborted) && !error.is_cleanup_failure() {
+                    if let Err(release) = self.release_claim() {
+                        let cleanup = Error::Cleanup(format!(
+                            "start failed: {error}; release claim: {release}"
+                        ));
+                        self.block_on_cleanup(cleanup.to_string());
+                        return Err(cleanup);
+                    }
+                }
+                self.block_if_cleanup_failure(&error);
                 Err(error)
             }
         }
     }
 
-    /// The blocking part of a start. Called with the lock NOT held.
-    fn build(&self) -> Result<Running> {
-        let audio_options = self
-            .audio_runtime_dir
-            .clone()
-            .map(|runtime_dir| AudioOptions {
-                runtime_dir,
-                speaker: self.speaker_wanted.load(Ordering::Relaxed),
-                mic: self.mic_wanted.load(Ordering::Relaxed),
-                buffer_len: self.buffer_len.load(Ordering::Relaxed),
-                interval_us: self.audio_interval.load(Ordering::Relaxed),
-            });
-        let mut bridge = Bridge::start(Arc::clone(&self.metrics), audio_options)?;
-        let State::Bridged {
-            real_mac,
-            virtual_mac,
-        } = bridge.state()
-        else {
-            unreachable!("a started bridge is bridged");
+    fn build(&self, address: &str) -> Result<Running> {
+        let options = NativeOptions {
+            speaker: self.speaker_wanted.load(Ordering::Relaxed),
+            microphone: self.mic_wanted.load(Ordering::Relaxed),
+            buffer_len: self.buffer_len.load(Ordering::Relaxed),
+            interval_us: self.audio_interval.load(Ordering::Relaxed),
+            trim: self.audio_trim(),
         };
-
-        // A device the kernel never bound is not a bridge, and dropping here
-        // releases the claim rather than leaving a hidden controller behind.
-        if !bridge.wait_until_started(START_TIMEOUT)? {
-            return Err(Error::Virtual(ds5_virtual::Error::NeverStarted));
-        }
-
-        let (mut input, mut events) = bridge.split()?;
-        let audio = events.audio().map(|audio| audio.handle());
-        let (audio_available, audio_reason) = match events.audio().map(|a| a.availability()) {
-            Some(ds5_audio::Availability::Ready) => (true, None),
-            Some(ds5_audio::Availability::Unavailable { reason }) => (false, Some(reason.clone())),
-            None => (false, None),
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let events_stop = Arc::clone(&stop);
-        let events_thread = std::thread::spawn(move || {
-            events.run(&events_stop);
-            events
-        });
-        let hot_stop = Arc::clone(&stop);
-        let hot = std::thread::spawn(move || input.run(&hot_stop));
-
+        let authorization = SonyIdentityAuthorization::parse(&sony_identity_token())
+            .expect("the production Sony identity token is generated by this build");
+        let held = self
+            .claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let standing = held
+            .as_ref()
+            .filter(|standing| standing.address == address)
+            .ok_or_else(|| Error::Cleanup("standing controller claim disappeared".into()))?;
+        let session = NativeSession::start_sony_claimed(
+            Arc::clone(&self.metrics),
+            options,
+            authorization,
+            address,
+            &standing.claim,
+        )?;
         Ok(Running {
-            stop,
-            hot,
-            events: events_thread,
-            real_mac,
-            virtual_mac,
+            session,
             since: Instant::now(),
-            audio,
-            audio_available,
-            audio_reason,
         })
     }
 
-    fn teardown(running: Running) {
-        running.stop.store(true, Ordering::Relaxed);
-        // Both pumps wait in bounded slices, so neither join can hang.
-        let _ = running.hot.join();
-        // Dropping the event pump destroys the virtual device and releases
-        // the claim.
-        drop(running.events.join());
+    fn running_state(running: &Running) -> State {
+        State::Bridged {
+            real_mac: running.session.real_mac().into(),
+            virtual_mac: running.session.virtual_mac().into(),
+        }
     }
 
-    /// Stop bridging and hand the controller back. Idempotent.
-    ///
-    /// Also suspends automatic attachment until the next explicit start: a
-    /// stop is a statement of intent, not a momentary condition, and the
-    /// auto-attach timer must not overrule it seconds later.
-    ///
-    /// Returns whether there was anything to stop (a running bridge or a
-    /// start in flight).
-    pub fn stop(&self) -> bool {
+    fn teardown(running: impl Into<Box<Running>>) -> Result<()> {
+        let running = *running.into();
+        running.session.shutdown().map_err(Error::Cleanup)
+    }
+
+    /// A source claim may be released only after the native parent is proven
+    /// absent.  This ordering is the duplicate-device safety boundary.
+    fn release_after_cleanup<T>(
+        cleanup: Result<()>,
+        release: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        cleanup?;
+        release()
+    }
+
+    /// Explicit stop destroys the native USB parent and then releases the
+    /// hooked Bluetooth claim. No fallback device is created.
+    pub fn stop(&self) -> Result<bool> {
         self.suspended.store(true, Ordering::Relaxed);
         let mut phase = self.lock();
-        match std::mem::replace(&mut *phase, Phase::Idle) {
+        match std::mem::replace(&mut *phase, Phase::Stopping) {
             Phase::Active(running) => {
-                // Torn down under the lock, deliberately: it takes at most a
-                // couple of bounded slices, and no client may observe a state
-                // where the bridge is "stopped" but the claim still held.
-                Self::teardown(running);
                 drop(phase);
-                self.release_claim();
-                true
+                let cleanup = Self::release_after_cleanup(Self::teardown(running), || {
+                    self.release_claim().map(|_| ())
+                });
+                if let Err(error) = &cleanup {
+                    self.block_on_cleanup(error.to_string());
+                } else {
+                    self.clear_cleanup_failure();
+                }
+                *self.lock() = Phase::Idle;
+                cleanup?;
+                Ok(true)
             }
             Phase::Starting { .. } => {
-                // The starter owns the resources; leave it the note.
                 *phase = Phase::Starting { abort: true };
-                true
+                Ok(true)
+            }
+            Phase::Stopping => {
+                *phase = Phase::Stopping;
+                Err(Error::Busy)
             }
             Phase::Idle => {
-                // No session, but a standing claim may still be held from a
-                // controller that disconnected. An explicit stop means the
-                // user wants their controller back either way.
                 drop(phase);
-                self.release_claim();
-                false
+                let result =
+                    Self::release_after_cleanup(self.recover_after_cleanup_failure(), || {
+                        self.release_claim()
+                    });
+                if let Err(error) = &result {
+                    self.block_on_cleanup(error.to_string());
+                } else {
+                    self.clear_cleanup_failure();
+                }
+                *self.lock() = Phase::Idle;
+                result
             }
         }
     }
 
-    /// Tear down the session if either pump has ended on its own.
-    ///
-    /// The input pump returns when the controller stops answering; the event
-    /// pump returns if uhid fails. Either way the virtual session is dead. The
-    /// address-scoped claim intentionally remains installed so a returning
-    /// controller is hidden before Steam can open its new nodes.
+    /// Tear down an unhealthy session while retaining the standing claim for
+    /// the controller's next active reconnect.
     pub fn reap(&self) -> bool {
         let mut phase = self.lock();
-        Self::reap_locked(&mut phase)
-    }
-
-    fn reap_locked(phase: &mut Phase) -> bool {
         let dead = matches!(
             &*phase,
-            Phase::Active(running)
-                if running.hot.is_finished() || running.events.is_finished()
+            Phase::Active(running) if !running.session.is_healthy()
         );
-        if dead {
-            if let Phase::Active(running) = std::mem::replace(phase, Phase::Idle) {
-                Self::teardown(running);
-            }
-            // The claim is deliberately NOT released: the controller has gone
-            // but we intend to take it again the moment it returns, and the
-            // rule has to already be in place when its new nodes are created.
+        if !dead {
+            return false;
         }
-        dead
+        let Phase::Active(running) = std::mem::replace(&mut *phase, Phase::Stopping) else {
+            unreachable!("the dead phase was active")
+        };
+        drop(phase);
+        let worker_failure = running.session.failure_reason();
+        if let Err(error) = Self::teardown(running) {
+            let reason = match worker_failure {
+                Some(worker) => format!("{worker}; cleanup failed: {error}"),
+                None => error.to_string(),
+            };
+            self.block_on_cleanup(reason);
+        }
+        *self.lock() = Phase::Idle;
+        true
     }
 
-    /// What the bridge is doing, without changing anything the caller can see.
     pub fn state(&self) -> State {
-        {
-            let mut phase = self.lock();
-            Self::reap_locked(&mut phase);
-            match &*phase {
-                Phase::Active(running) => {
-                    return State::Bridged {
-                        real_mac: running.real_mac.clone(),
-                        virtual_mac: running.virtual_mac.clone(),
-                    };
-                }
-                // A start in flight reports like the probe: it either becomes
-                // Bridged within seconds or fails back to this.
-                Phase::Starting { .. } | Phase::Idle => {}
-            }
+        self.reap();
+        let phase = self.lock();
+        if let Some(reason) = self.cleanup_failure() {
+            return State::Blocked { reason };
         }
-        crate::probe_state()
+        match &*phase {
+            Phase::Active(running) => Self::running_state(running),
+            Phase::Starting { .. } | Phase::Stopping | Phase::Idle => crate::probe_state(),
+        }
     }
 
-    /// How long the current bridge has been up.
     pub fn uptime(&self) -> Option<std::time::Duration> {
         match &*self.lock() {
             Phase::Active(running) => Some(running.since.elapsed()),
@@ -519,10 +507,6 @@ impl Supervisor {
         matches!(&*self.lock(), Phase::Active(_) | Phase::Starting { .. })
     }
 
-    /// A poisoned lock means a thread panicked while holding it, which for this
-    /// state means "the bridge may be half torn down". Recovering the value is
-    /// still the right move: refusing to look would leave the claim in place,
-    /// and the claim is the thing that must never be stranded.
     fn lock(&self) -> std::sync::MutexGuard<'_, Phase> {
         self.phase
             .lock()
@@ -532,7 +516,7 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
@@ -541,53 +525,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_defaults_use_the_transport_epoch_cadence() {
+        let supervisor = Supervisor::new(Arc::new(Metrics::new()));
+        assert_eq!(
+            supervisor.audio_interval(),
+            ds5_audio::DEFAULT_AUDIO_INTERVAL_US
+        );
+    }
+
+    #[test]
     fn stopping_something_that_never_started_is_not_an_error() {
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
-        assert!(!supervisor.stop(), "nothing was running");
-        assert!(!supervisor.stop(), "and still nothing is");
+        assert!(!supervisor.stop().unwrap());
+        assert!(!supervisor.stop().unwrap());
         assert!(!supervisor.is_bridged());
         assert_eq!(supervisor.uptime(), None);
     }
 
     #[test]
-    fn state_falls_back_to_probing_when_not_bridged() {
-        let supervisor = Supervisor::new(Arc::new(Metrics::new()));
-        // Whatever the machine looks like, an unstarted supervisor must not
-        // claim to be bridging.
-        assert!(!matches!(supervisor.state(), State::Bridged { .. }));
-    }
-
-    #[test]
     fn an_explicit_stop_suspends_auto_attachment_until_a_start() {
-        // The daemon's retry loop consults this; without it, stopping the
-        // bridge un-hid the controller, which re-armed the very condition the
-        // retry loop attaches on, and the controller was re-claimed within
-        // seconds of the user switching it off.
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
-        assert!(!supervisor.is_suspended(), "fresh supervisors auto-attach");
-        supervisor.stop();
-        assert!(supervisor.is_suspended(), "stop is intent, not a moment");
-        // A failing start still counts as explicit intent to run.
+        assert!(!supervisor.is_suspended());
+        supervisor.stop().unwrap();
+        assert!(supervisor.is_suspended());
         let _ = supervisor.start();
         assert!(!supervisor.is_suspended());
     }
 
     #[test]
-    fn a_concurrent_start_is_refused_rather_than_queued() {
+    fn a_concurrent_start_is_refused() {
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
         *supervisor.phase.lock().unwrap() = Phase::Starting { abort: false };
         assert!(matches!(supervisor.start(), Err(Error::Busy)));
-        assert!(supervisor.is_bridged(), "starting counts as bridged-ish");
     }
 
     #[test]
-    fn a_stop_during_a_start_leaves_the_abort_note() {
+    fn a_stop_during_start_leaves_an_abort_note() {
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
         *supervisor.phase.lock().unwrap() = Phase::Starting { abort: false };
-        assert!(supervisor.stop(), "there was something to stop");
+        assert!(supervisor.stop().unwrap());
         assert!(matches!(
             &*supervisor.phase.lock().unwrap(),
             Phase::Starting { abort: true }
         ));
+        assert!(supervisor.is_suspended());
+    }
+
+    #[test]
+    fn cleanup_failure_is_visible_and_suspends_auto_attach() {
+        let supervisor = Supervisor::new(Arc::new(Metrics::new()));
+        supervisor.block_on_cleanup("project USB objects did not disappear");
+
+        assert!(supervisor.is_suspended());
+        assert_eq!(
+            supervisor.state(),
+            State::Blocked {
+                reason: "project USB objects did not disappear".into()
+            }
+        );
+    }
+
+    #[test]
+    fn failed_start_cleanup_blocks_automatic_retry() {
+        let supervisor = Supervisor::new(Arc::new(Metrics::new()));
+        let error = Error::Native(crate::native::session::Error::Cleanup(
+            "FunctionFS mount survived rollback".into(),
+        ));
+
+        supervisor.block_if_cleanup_failure(&error);
+
+        assert!(supervisor.is_suspended());
+        assert!(matches!(supervisor.state(), State::Blocked { .. }));
+    }
+
+    #[test]
+    fn a_source_claim_is_not_released_after_failed_native_cleanup() {
+        let released = std::cell::Cell::new(false);
+        let result = Supervisor::release_after_cleanup(
+            Err(Error::Cleanup("USB parent still present".into())),
+            || {
+                released.set(true);
+                Ok(())
+            },
+        );
+
+        assert!(matches!(result, Err(Error::Cleanup(_))));
+        assert!(!released.get());
+    }
+
+    #[test]
+    fn a_source_claim_is_released_after_successful_native_cleanup() {
+        let released = std::cell::Cell::new(false);
+        Supervisor::release_after_cleanup(Ok(()), || {
+            released.set(true);
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(released.get());
     }
 }

@@ -14,6 +14,7 @@ import type { CSSProperties, ReactNode } from "react";
 
 import {
   type AudioStatus,
+  type AudioTrimChannel,
   burstExplanation,
   burstShare,
   distribution,
@@ -391,9 +392,8 @@ function ToggleRow({
  * The speaker and microphone switches, and the microphone level meter.
  *
  * The meter is not decoration: a moving bar while the user speaks proves the
- * entire path — handshake, Bluetooth frames, Opus decode, PipeWire source —
- * which no status line can. Renders nothing when the daemon does not do
- * audio, so an input-only deployment shows no dead controls.
+ * entire path — handshake, Bluetooth frames, Opus decode and native USB
+ * capture — which no status line can.
  */
 export function AudioSection({
   audio,
@@ -403,31 +403,26 @@ export function AudioSection({
   onSpeaker,
   onMic,
   onBuffer,
+  onTrim,
+  onResetTrim,
   onSelfTest,
   testing = false,
   tokens = defaultTokens,
 }: Themed & {
-  audio: AudioStatus | undefined;
+  audio: AudioStatus;
   bridged: boolean;
   micLevel?: number;
   busy?: boolean;
   onSpeaker: (on: boolean) => void;
   onMic: (on: boolean) => void;
   onBuffer?: (len: number) => void;
+  onTrim?: (channel: AudioTrimChannel, millibels: number) => void;
+  onResetTrim?: () => void;
   onSelfTest?: (what: { tone: boolean; rumble: boolean }) => void;
   testing?: boolean;
 }) {
-  if (!audio) return null;
-
-  const blocked = bridged && !audio.available;
   return (
     <Section title={t("section.audio")} tokens={tokens}>
-      {blocked ? (
-        <p role="status" style={{ margin: 0, color: tokens.textDim }}>
-          {t("audio.unavailable")}
-          {audio.reason ? ` (${audio.reason})` : null}
-        </p>
-      ) : null}
       {!bridged ? (
         <p style={{ margin: 0, color: tokens.textDim }}>{t("audio.idle")}</p>
       ) : null}
@@ -435,7 +430,7 @@ export function AudioSection({
         label={t("audio.speaker")}
         hint={t("audio.speakerHint")}
         on={audio.speaker}
-        disabled={busy || blocked}
+        disabled={busy}
         onToggle={onSpeaker}
         tokens={tokens}
         testId="audio-speaker"
@@ -444,7 +439,7 @@ export function AudioSection({
         label={t("audio.mic")}
         hint={t("audio.micHint")}
         on={audio.mic}
-        disabled={busy || blocked}
+        disabled={busy}
         onToggle={onMic}
         tokens={tokens}
         testId="audio-mic"
@@ -465,7 +460,7 @@ export function AudioSection({
             max={255}
             step={1}
             value={audio.buffer_len}
-            disabled={busy || blocked}
+            disabled={busy}
             data-testid="audio-buffer"
             onChange={(event) => onBuffer(Number(event.target.value))}
             style={{ width: "100%" }}
@@ -474,6 +469,85 @@ export function AudioSection({
             {t("audio.bufferHint")}
           </span>
         </label>
+      ) : null}
+      {onTrim ? (
+        <details data-testid="audio-trim">
+          <summary style={{ cursor: "pointer" }}>{t("audio.trim")}</summary>
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: tokens.gap,
+              marginTop: tokens.gap,
+            }}
+          >
+            <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.85 }}>
+              {t("audio.trimHint")}
+            </span>
+            {(
+              [
+                ["speaker_left_mb", "audio.trimSpeakerLeft"],
+                ["speaker_right_mb", "audio.trimSpeakerRight"],
+                ["haptics_left_mb", "audio.trimHapticsLeft"],
+                ["haptics_right_mb", "audio.trimHapticsRight"],
+                ["microphone_mb", "audio.trimMicrophone"],
+              ] as const
+            ).map(([channel, label]) => {
+              const millibels = audio.trim[channel];
+              const decibels = millibels / 100;
+              const linear = 10 ** (millibels / 2_000);
+              return (
+                <label
+                  key={channel}
+                  style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 3 }}
+                >
+                  <span style={{ display: "flex", justifyContent: "space-between" }}>
+                    <span>{t(label)}</span>
+                    <span style={{ color: tokens.textDim }}>
+                      {decibels > 0 ? "+" : ""}
+                      {decibels.toFixed(2)} dB · {linear.toFixed(2)}×
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    min={audio.trim.min_mb}
+                    max={audio.trim.max_mb}
+                    step={audio.trim.step_mb}
+                    value={millibels}
+                    disabled={busy}
+                    data-testid={`audio-trim-${channel}`}
+                    onChange={(event) => onTrim(channel, Number(event.target.value))}
+                    style={{ width: "100%" }}
+                  />
+                </label>
+              );
+            })}
+            {onResetTrim ? (
+              <button
+                type="button"
+                data-testid="audio-trim-reset"
+                disabled={
+                  busy ||
+                  (audio.trim.speaker_left_mb === 0 &&
+                    audio.trim.speaker_right_mb === 0 &&
+                    audio.trim.haptics_left_mb === 0 &&
+                    audio.trim.haptics_right_mb === 0 &&
+                    audio.trim.microphone_mb === 0)
+                }
+                onClick={onResetTrim}
+                style={{
+                  padding: `${tokens.gap / 2}px ${tokens.gap}px`,
+                  borderRadius: tokens.radius,
+                  border: `1px solid ${tokens.surfaceRaised}`,
+                  background: tokens.surfaceRaised,
+                  color: tokens.text,
+                }}
+              >
+                {t("audio.trimReset")}
+              </button>
+            ) : null}
+          </div>
+        </details>
       ) : null}
       {onSelfTest ? (
         <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
@@ -492,7 +566,7 @@ export function AudioSection({
                 key={testId}
                 type="button"
                 data-testid={testId}
-                disabled={busy || blocked || !bridged || testing}
+                disabled={busy || !bridged || testing}
                 onClick={() => onSelfTest({ ...what })}
                 style={{
                   flex: "1 1 auto",

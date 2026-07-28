@@ -13,17 +13,19 @@
 //! rather than assumed: see the concurrency test at the bottom of this file.
 
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ds5_bridge::Supervisor;
 use ds5_telemetry::Snapshot;
+use rustix::fs::{flock, open, renameat_with, FlockOperation, Mode, OFlags, RenameFlags, CWD};
 
 use crate::message::{
     AudioStatus, Event, Request, Response, Status, Telemetry, DEFAULT_SUBSCRIBE_HZ,
@@ -72,6 +74,12 @@ pub enum Error {
     Bind(PathBuf, #[source] std::io::Error),
     #[error("cannot set permissions on {0}: {1}")]
     Permissions(PathBuf, #[source] std::io::Error),
+    #[error("another bridge daemon is already listening at {0}")]
+    AlreadyRunning(PathBuf),
+    #[error("refusing unsafe control-socket path {0}")]
+    UnsafePath(PathBuf),
+    #[error("cannot lock control-socket ownership at {0}: {1}")]
+    Lock(PathBuf, #[source] std::io::Error),
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -150,6 +158,9 @@ fn seated_session_uid() -> Option<u32> {
 pub struct ControlServer {
     listener: UnixListener,
     path: PathBuf,
+    socket_device: u64,
+    socket_inode: u64,
+    _ownership_lock: File,
 }
 
 impl ControlServer {
@@ -160,36 +171,66 @@ impl ControlServer {
     /// anyone is really listening, and refusing to start because of it would
     /// mean one `SIGKILL` needs a manual repair.
     pub fn bind(path: &Path, owner: Option<u32>) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| Error::Directory(parent.to_owned(), error))?;
-        }
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| Error::UnsafePath(path.to_owned()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| Error::Directory(parent.to_owned(), error))?;
+        let parent_metadata = std::fs::symlink_metadata(parent)
+            .map_err(|error| Error::Directory(parent.to_owned(), error))?;
+        if !parent_metadata.is_dir()
+            || parent_metadata.file_type().is_symlink()
+            || parent_metadata.uid() != rustix::process::geteuid().as_raw()
+            || parent_metadata.mode() & 0o022 != 0
+        {
+            return Err(Error::UnsafePath(parent.to_owned()));
         }
 
+        let ownership_lock = acquire_socket_lock(path)?;
+        remove_stale_socket(path)?;
+
+        // Configure a private name first, then publish it in one rename. The
+        // public path is therefore either absent or already mode/owner-correct;
+        // clients never get a bind-before-chmod window, and every failure path
+        // below can clean up without disturbing another daemon's socket.
+        let pending = pending_socket_path(path)?;
+        let mut pending_guard = PendingSocket::new(pending.clone());
         let listener =
-            UnixListener::bind(path).map_err(|error| Error::Bind(path.to_owned(), error))?;
+            UnixListener::bind(&pending).map_err(|error| Error::Bind(pending.clone(), error))?;
         // Non-blocking so the accept loop can notice a shutdown; accepting is
         // not on any path where a syscall's cost matters.
         listener
             .set_nonblocking(true)
             .map_err(|error| Error::Bind(path.to_owned(), error))?;
 
+        let metadata = std::fs::symlink_metadata(&pending)
+            .map_err(|error| Error::Bind(pending.clone(), error))?;
+        if !metadata.file_type().is_socket() {
+            return Err(Error::UnsafePath(pending));
+        }
+
         // 0600 and owned by the desktop user: anything that can open this can
         // start and stop the bridge, so it goes to the one account that is
         // meant to. No group is created, because creating one would be a
         // persistent change to a system this design otherwise leaves untouched.
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| Error::Permissions(path.to_owned(), error))?;
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| Error::Permissions(pending.clone(), error))?;
         if let Some(uid) = owner {
-            std::os::unix::fs::chown(path, Some(uid), None)
-                .map_err(|error| Error::Permissions(path.to_owned(), error))?;
+            std::os::unix::fs::chown(&pending, Some(uid), None)
+                .map_err(|error| Error::Permissions(pending.clone(), error))?;
         }
+
+        renameat_with(CWD, &pending, CWD, path, RenameFlags::NOREPLACE)
+            .map_err(|error| Error::Bind(path.to_owned(), error.into()))?;
+        pending_guard.disarm();
 
         Ok(ControlServer {
             listener,
             path: path.to_owned(),
+            socket_device: metadata.dev(),
+            socket_inode: metadata.ino(),
+            _ownership_lock: ownership_lock,
         })
     }
 
@@ -226,10 +267,130 @@ impl ControlServer {
     }
 }
 
+struct PendingSocket {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PendingSocket {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSocket {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn pending_socket_path(path: &Path) -> Result<PathBuf> {
+    static NEXT_PENDING: AtomicU64 = AtomicU64::new(1);
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::UnsafePath(path.to_owned()))?;
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for _ in 0..8 {
+        let sequence = NEXT_PENDING.fetch_add(1, Ordering::Relaxed);
+        let pending = parent.join(format!(
+            ".ds5bridge-{}-{epoch}-{sequence}.sock",
+            std::process::id()
+        ));
+        match std::fs::symlink_metadata(&pending) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(pending),
+            Ok(_) => continue,
+            Err(error) => return Err(Error::Bind(pending, error)),
+        }
+    }
+    Err(Error::UnsafePath(parent.to_owned()))
+}
+
 impl Drop for ControlServer {
     fn drop(&mut self) {
         // So the socket's presence keeps meaning "a daemon is listening".
-        let _ = std::fs::remove_file(&self.path);
+        let ours = std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            metadata.file_type().is_socket()
+                && metadata.dev() == self.socket_device
+                && metadata.ino() == self.socket_inode
+        });
+        if ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn acquire_socket_lock(path: &Path) -> Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::UnsafePath(path.to_owned()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::UnsafePath(path.to_owned()))?;
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let descriptor = open(
+        &lock_path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|error| Error::Lock(lock_path.clone(), error.into()))?;
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .map_err(|error| Error::Lock(lock_path.clone(), error))?;
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+        return Err(Error::UnsafePath(lock_path));
+    }
+    flock(&file, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|error| Error::Lock(lock_path, error.into()))?;
+    Ok(file)
+}
+
+fn remove_stale_socket(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::Bind(path.to_owned(), error)),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(Error::UnsafePath(path.to_owned()));
+    }
+
+    match UnixStream::connect(path) {
+        Ok(stream) => {
+            drop(stream);
+            return Err(Error::AlreadyRunning(path.to_owned()));
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::NotFound
+            ) => {}
+        Err(error) => return Err(Error::Bind(path.to_owned(), error)),
+    }
+
+    // Do not unlink an object that changed between the probe and cleanup.
+    match std::fs::symlink_metadata(path) {
+        Ok(current)
+            if current.file_type().is_socket()
+                && current.dev() == metadata.dev()
+                && current.ino() == metadata.ino() =>
+        {
+            std::fs::remove_file(path).map_err(|error| Error::Bind(path.to_owned(), error))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(Error::UnsafePath(path.to_owned())),
+        Err(error) => Err(Error::Bind(path.to_owned(), error)),
     }
 }
 
@@ -341,9 +502,8 @@ fn write_fully(stream: &mut UnixStream, bytes: &[u8], stop: &AtomicBool) -> bool
 /// The status message, assembled the same way for every path that sends one.
 fn status_of(supervisor: &Supervisor) -> Status {
     let state = supervisor.state();
-    let bridged = matches!(state, ds5_bridge::State::Bridged { .. });
     let uptime = supervisor.uptime().map(|value| value.as_millis() as u64);
-    let audio = AudioStatus::from_state(&supervisor.audio_state(), bridged);
+    let audio = AudioStatus::from_state(&supervisor.audio_state());
     Status::from_state(&state, uptime, audio)
 }
 
@@ -405,10 +565,52 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 serde_json::json!({ "interval_us": micros }),
             )
         }
+        // DS5Bridge-owned channel calibration. It is intentionally separate
+        // from the native UAC mixer controls and defaults to exact unity.
+        "audio.trim" => {
+            let mut trim = if request
+                .params
+                .get("reset")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+            {
+                ds5_bridge::AudioTrim::UNITY
+            } else {
+                supervisor.audio_trim()
+            };
+            let mut invalid = None;
+            let mut read = |key: &'static str, target: &mut i16| {
+                let Some(value) = request.params.get(key) else {
+                    return;
+                };
+                match value.as_i64().and_then(|value| i16::try_from(value).ok()) {
+                    Some(value) => *target = value,
+                    None => invalid = Some(key),
+                }
+            };
+            read("speaker_left_mb", &mut trim.speaker_left_mb);
+            read("speaker_right_mb", &mut trim.speaker_right_mb);
+            read("haptics_left_mb", &mut trim.haptics_left_mb);
+            read("haptics_right_mb", &mut trim.haptics_right_mb);
+            read("microphone_mb", &mut trim.microphone_mb);
+            if let Some(key) = invalid {
+                Response::failed(
+                    id.unwrap_or(0),
+                    "bad_request",
+                    format!("audio trim field {key} must be a 16-bit integer millibel value"),
+                )
+            } else {
+                supervisor.set_audio_trim(trim);
+                serde_json::to_value(status_of(supervisor))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    })
+            }
+        }
         // A tone the player can hear and a rumble they can feel, both driven
-        // from inside the daemon. The tone is synthesised downstream of
-        // PipeWire on purpose: if it is clean while a played file is not, the
-        // fault is in the graph rather than in the link.
+        // from inside the daemon. The tone bypasses host USB playback on
+        // purpose, so it separates that path from the codec and radio path.
         "audio.test" => {
             let ms = |key: &str, default: u32| {
                 request
@@ -480,9 +682,8 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), code_for(&error), error.to_string()),
         },
-        "bridge.stop" => {
-            let was_running = supervisor.stop();
-            serde_json::to_value(status_of(supervisor))
+        "bridge.stop" => match supervisor.stop() {
+            Ok(was_running) => serde_json::to_value(status_of(supervisor))
                 .map(|mut value| {
                     if let Some(object) = value.as_object_mut() {
                         object.insert("was_running".into(), was_running.into());
@@ -491,8 +692,9 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 })
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                })
-        }
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), code_for(&error), error.to_string()),
+        },
         other => Response::failed(
             id.unwrap_or(0),
             "unknown_method",
@@ -506,11 +708,20 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
 }
 
 fn code_for(error: &ds5_bridge::Error) -> &'static str {
+    if error.is_cleanup_failure() {
+        return "blocked";
+    }
     match error {
         ds5_bridge::Error::NoController => "no_controller",
+        ds5_bridge::Error::MultipleControllers(_) => "blocked",
         ds5_bridge::Error::Busy => "busy",
-        ds5_bridge::Error::Unsupported { .. } => "blocked",
         ds5_bridge::Error::Access(_) => "blocked",
+        ds5_bridge::Error::Native(ds5_bridge::native::session::Error::NoController) => {
+            "no_controller"
+        }
+        ds5_bridge::Error::Native(ds5_bridge::native::session::Error::MultipleControllers(_)) => {
+            "blocked"
+        }
         _ => "internal",
     }
 }
@@ -811,6 +1022,66 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_failures_are_reported_as_blocked() {
+        let direct = ds5_bridge::Error::Cleanup("gadget survived teardown".into());
+        assert_eq!(code_for(&direct), "blocked");
+
+        let nested = ds5_bridge::Error::Native(ds5_bridge::native::session::Error::Cleanup(
+            "claim rollback failed".into(),
+        ));
+        assert_eq!(code_for(&nested), "blocked");
+    }
+
+    #[test]
+    fn audio_trim_is_independent_clamped_and_resettable() {
+        let harness = Harness::start("audio-trim");
+        let stream = harness.connect();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        (&stream)
+            .write_all(
+                b"{\"id\":31,\"method\":\"audio.trim\",\"params\":{\"speaker_left_mb\":300,\"haptics_right_mb\":9999}}\n",
+            )
+            .unwrap();
+        let response = read_until(&mut reader, |value| value["id"] == 31);
+        assert!(response["result"].is_object());
+        let trim = harness.supervisor.audio_trim();
+        assert_eq!(trim.speaker_left_mb, 300);
+        assert_eq!(trim.haptics_right_mb, ds5_bridge::MAX_TRIM_MILLIBELS);
+        assert_eq!(
+            trim.speaker_right_mb, 0,
+            "unmentioned channels stay at unity"
+        );
+
+        (&stream)
+            .write_all(b"{\"id\":32,\"method\":\"audio.trim\",\"params\":{\"reset\":true}}\n")
+            .unwrap();
+        let response = read_until(&mut reader, |value| value["id"] == 32);
+        assert!(response["result"].is_object());
+        assert_eq!(
+            harness.supervisor.audio_trim(),
+            ds5_bridge::AudioTrim::UNITY
+        );
+    }
+
+    #[test]
+    fn audio_trim_rejects_non_integer_values_without_changing_state() {
+        let harness = Harness::start("audio-trim-invalid");
+        let stream = harness.connect();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        (&stream)
+            .write_all(
+                b"{\"id\":33,\"method\":\"audio.trim\",\"params\":{\"microphone_mb\":1.5}}\n",
+            )
+            .unwrap();
+        let response = read_until(&mut reader, |value| value["id"] == 33);
+        assert_eq!(response["error"]["code"], "bad_request");
+        assert_eq!(
+            harness.supervisor.audio_trim(),
+            ds5_bridge::AudioTrim::UNITY
+        );
+    }
+
+    #[test]
     fn a_malformed_line_does_not_drop_the_connection() {
         let harness = Harness::start("malformed");
         let stream = harness.connect();
@@ -1060,10 +1331,81 @@ mod tests {
     fn binding_over_a_socket_left_by_a_killed_daemon_succeeds() {
         let path = temp_socket("stale");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"leftover").unwrap();
+        let stale = UnixListener::bind(&path).unwrap();
+        drop(stale);
         let server = ControlServer::bind(&path, None).expect("a stale file must not block startup");
         assert!(server.path().exists());
         drop(server);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_live_daemon_socket_is_never_unlinked_by_a_second_bind() {
+        let path = temp_socket("live");
+        let first = ControlServer::bind(&path, None).unwrap();
+        assert!(ControlServer::bind(&path, None).is_err());
+        assert!(path.exists());
+        drop(first);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_regular_file_at_the_socket_path_is_never_deleted() {
+        let path = temp_socket("regular-file");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"keep me").unwrap();
+        assert!(matches!(
+            ControlServer::bind(&path, None),
+            Err(Error::UnsafePath(found)) if found == path
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_publish_removes_its_private_socket() {
+        let path = temp_socket("failed-publish");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let pending = pending_socket_path(&path).unwrap();
+        let listener = UnixListener::bind(&pending).unwrap();
+        let guard = PendingSocket::new(pending.clone());
+        std::fs::write(&path, b"appeared before publication").unwrap();
+
+        assert!(renameat_with(CWD, &pending, CWD, &path, RenameFlags::NOREPLACE).is_err());
+        drop(listener);
+        drop(guard);
+        assert!(!pending.exists(), "the private socket leaked after failure");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"appeared before publication"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_publicly_writable_socket_directory_is_rejected() {
+        let path = temp_socket("public-parent");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(matches!(
+            ControlServer::bind(&path, None),
+            Err(Error::UnsafePath(found)) if found == path.parent().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dropping_an_old_server_does_not_remove_a_replacement_path() {
+        let path = temp_socket("replacement");
+        let server = ControlServer::bind(&path, None).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        drop(server);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
