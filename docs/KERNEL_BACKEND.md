@@ -34,8 +34,10 @@ read architecture + complete uname -r
   -> validate bundle stage, descriptor revision, module set and load order
   -> validate each module role, ABI, dependency set, filename and full vermagic
   -> verify each compressed artifact size and SHA-256
-  -> decompress both into a private cache and verify size and SHA-256 again
+  -> decompress both into a private staging directory and verify size/SHA-256
   -> inspect both modules independently before either privileged load
+  -> fsync and atomically publish the complete pair by manifest SHA-256
+  -> on every later process start, revalidate the receipt, hashes and .modinfo
 ```
 
 Asset values are safe single names, not arbitrary URLs. The known release
@@ -51,6 +53,17 @@ new mode-`0600` file while enforcing the declared size and SHA-256. Its ELF
 `.modinfo` must then independently match name, version, ABI, implementation
 stage, complete vermagic, dependency set and any declared upstream commit.
 Failure of either module removes every output from that preparation attempt.
+
+The completed pair is published with `RENAME_NOREPLACE` into a directory named
+by the exact manifest SHA-256. An existing content address is validated and
+reused only when its strict schema-1 receipt equals the requested bundle; it is
+never overwritten. The receipt records signed-release or explicit-local-build
+origin, architecture, complete kernel release, consumer revisions and both
+module records. A cache directory may contain only that mode-`0600` receipt and
+the declared mode-`0600` modules. Missing or extra entries, links, wrong owner
+or mode, a changed byte, a different current target, unknown JSON and stale
+contract/ABI data all fail closed before a path can reach the loader. Incomplete
+`.incoming-*` directories are not valid cache entries.
 
 Unknown schemas, keys and ABIs fail closed. Matching a version prefix or using
 `--force-vermagic` is never a fallback.
@@ -90,9 +103,9 @@ state schemas are rejected rather than guessed or partially migrated.
 ## Current closed gates
 
 The schema-2 bundle verifier, exact-target selector, bounded dual-hash zstd
-preparation, independent ELF `.modinfo` checks and schema-3 state machine are
-implemented and unit tested. Schema-1 single-module metadata cannot be
-reinterpreted as a bundle. Atomic cache publication, network fetching,
+preparation, independent ELF `.modinfo` checks, immutable content-addressed
+cache and schema-3 state machine are implemented and unit tested. Schema-1
+single-module metadata cannot be reinterpreted as a bundle. Network fetching,
 production public keys, `finit_module`, health checks and package/service
 integration are intentionally absent. With no trusted key in the embedded
 contract, remote module loading is impossible rather than implicitly insecure.

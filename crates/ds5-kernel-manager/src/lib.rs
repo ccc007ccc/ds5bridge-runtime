@@ -174,7 +174,8 @@ pub struct Target {
     pub kernel_release: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ArtifactOrigin {
     SignedRelease,
     ExplicitLocalBuild,
@@ -186,9 +187,13 @@ pub struct VerifiedManifest {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ValidatedBundle {
+    pub origin: ArtifactOrigin,
     pub target_id: String,
+    pub architecture: String,
+    pub kernel_release: String,
     pub bundle_name: String,
     pub implementation_stage: u32,
     pub descriptor_contract_revision: u32,
@@ -196,7 +201,8 @@ pub struct ValidatedBundle {
     pub modules: Vec<ValidatedModule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ValidatedModule {
     pub name: String,
     pub role: String,
@@ -972,7 +978,10 @@ pub fn validate_manifest(
     }
 
     Ok(ValidatedBundle {
+        origin,
         target_id: manifest.target.id.clone(),
+        architecture: manifest.target.architecture.clone(),
+        kernel_release: manifest.target.kernel_release.clone(),
         bundle_name: manifest.bundle.name.clone(),
         implementation_stage: manifest.bundle.implementation_stage,
         descriptor_contract_revision: manifest.bundle.descriptor_contract_revision,
@@ -1712,6 +1721,9 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
             HASH_A,
         )
         .unwrap();
+        assert_eq!(validated.origin, ArtifactOrigin::SignedRelease);
+        assert_eq!(validated.architecture, "x86_64");
+        assert_eq!(validated.kernel_release, RELEASE);
         assert_eq!(validated.manifest_sha256, HASH_A);
         assert_eq!(validated.modules.len(), 2);
         assert_eq!(validated.modules[0].compressed_sha256, HASH_B);

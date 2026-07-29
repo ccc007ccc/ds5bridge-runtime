@@ -8,11 +8,11 @@ recovery and uninstall. The controller and audio data paths are documented
 elsewhere.
 
 The product is **not yet installable end to end**. Exact-target metadata,
-crash-loop state, host/runtime inspection, lifecycle status and the shared UI
-exist, but fetching, archive inspection, privileged loading, package integration
-and release signing do not. The progress table at the end of this document is
-part of the architecture: an item is not treated as implemented until its
-acceptance test passes.
+crash-loop state, host/runtime inspection, lifecycle status, verified artifact
+preparation/cache and the shared UI exist, but fetching, privileged loading,
+package integration and release signing do not. The progress table at the end
+of this document is part of the architecture: an item is not treated as
+implemented until its acceptance test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -180,7 +180,12 @@ For a prebuilt bundle the manager performs, in order:
 
 Downloads and staging files are never executable and never accepted through a
 partial cache entry. Cache directories are root-owned, non-symlink, mode 0700;
-state files are mode 0600. Asset fields are safe single names, not URLs.
+state files are mode 0600. Asset fields are safe single names, not URLs. Cache
+publication uses a private `.incoming-*` directory, fsync, then
+`RENAME_NOREPLACE` into the manifest SHA-256 name. An existing address is never
+replaced. Its strict receipt and every uncompressed module are independently
+revalidated against the current target and embedded consumer contract after a
+manager restart; missing, extra, linked or changed entries fail closed.
 
 Revocation prevents new loads immediately. An already loaded bundle is reported
 as revoked and is replaced at the next safe quiescent point; the manager does
@@ -371,7 +376,7 @@ They describe tested code in the repositories, not intent.
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | not started | hostile HTTP and interruption tests |
-| D09 | Safe decompression and independent module inspection | partial | bounded zstd, dual-hash, no-symlink and ELF `.modinfo` checks pass; atomic cache publication pending |
+| D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
 | D10 | Privileged load, health, unload and rollback | not started | exact-kernel VM plus injected failures |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
