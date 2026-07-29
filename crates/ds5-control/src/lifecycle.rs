@@ -1,0 +1,739 @@
+//! Kernel-delivery status and settings owned by the always-available daemon.
+//!
+//! Acquisition and loading are intentionally absent until their verification
+//! gates exist. Capability fields make that absence explicit to every front
+//! end instead of exposing buttons backed by partial privileged operations.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+
+use ds5_kernel_manager::platform::{self, HostPlatform, UnsignedModulePolicy};
+use ds5_kernel_manager::Contract;
+use rustix::fs::{open, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+
+pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
+const SETTINGS_SCHEMA: u32 = 1;
+const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
+const MAX_SYSFS_VALUE: u64 = 4 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadPolicy {
+    Startup,
+    Controller,
+    Manual,
+}
+
+impl LoadPolicy {
+    pub const CHOICES: [Self; 3] = [Self::Startup, Self::Controller, Self::Manual];
+}
+
+impl FromStr for LoadPolicy {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "startup" => Ok(Self::Startup),
+            "controller" => Ok(Self::Controller),
+            "manual" => Ok(Self::Manual),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    schema: u32,
+    load_policy: LoadPolicy,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema: SETTINGS_SCHEMA,
+            load_policy: LoadPolicy::Startup,
+        }
+    }
+}
+
+impl Settings {
+    fn fail_closed() -> Self {
+        Self {
+            schema: SETTINGS_SCHEMA,
+            load_policy: LoadPolicy::Manual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LifecycleStatus {
+    pub state: LifecycleState,
+    pub service_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<HostPlatform>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_error: Option<String>,
+    pub load_policy: LoadPolicy,
+    pub load_policy_choices: [LoadPolicy; 3],
+    pub applies_when_idle: bool,
+    pub bundle: RuntimeBundleStatus,
+    pub release_trust_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_error: Option<String>,
+    pub actions: LifecycleActions,
+}
+
+impl Default for LifecycleStatus {
+    fn default() -> Self {
+        let unavailable = ActionCapability::unavailable("status_not_probed");
+        Self {
+            state: LifecycleState::ProbeFailed,
+            service_version: env!("CARGO_PKG_VERSION"),
+            platform: None,
+            platform_error: Some("status_not_probed".into()),
+            load_policy: LoadPolicy::Startup,
+            load_policy_choices: LoadPolicy::CHOICES,
+            applies_when_idle: false,
+            bundle: RuntimeBundleStatus {
+                state: RuntimeBundleState::Missing,
+                modules: Vec::new(),
+                udc_present: false,
+                uac_state_present: false,
+                uac_device_present: false,
+            },
+            release_trust_configured: false,
+            settings_error: None,
+            actions: LifecycleActions {
+                set_load_policy: unavailable.clone(),
+                refresh_platform: unavailable.clone(),
+                refresh_releases: unavailable.clone(),
+                install_prebuilt: unavailable.clone(),
+                build_local: unavailable.clone(),
+                load: unavailable.clone(),
+                unload: unavailable.clone(),
+                remove: unavailable,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleState {
+    ProbeFailed,
+    ModuleMissing,
+    ModulePartial,
+    ModuleIncompatible,
+    ModuleLoaded,
+    SecurityBlocked,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RuntimeBundleStatus {
+    pub state: RuntimeBundleState,
+    pub modules: Vec<RuntimeModuleStatus>,
+    pub udc_present: bool,
+    pub uac_state_present: bool,
+    pub uac_device_present: bool,
+}
+
+impl RuntimeBundleStatus {
+    pub fn can_attach(&self) -> bool {
+        self.state == RuntimeBundleState::LoadedCompatible
+            && self.udc_present
+            && self.uac_state_present
+            && self.uac_device_present
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBundleState {
+    Missing,
+    Partial,
+    Incompatible,
+    LoadedCompatible,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RuntimeModuleStatus {
+    pub name: String,
+    pub loaded: bool,
+    pub expected_abis: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_abi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub compatible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LifecycleActions {
+    pub set_load_policy: ActionCapability,
+    pub refresh_platform: ActionCapability,
+    pub refresh_releases: ActionCapability,
+    pub install_prebuilt: ActionCapability,
+    pub build_local: ActionCapability,
+    pub load: ActionCapability,
+    pub unload: ActionCapability,
+    pub remove: ActionCapability,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ActionCapability {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+impl ActionCapability {
+    const fn available() -> Self {
+        Self {
+            available: true,
+            reason: None,
+        }
+    }
+
+    const fn unavailable(reason: &'static str) -> Self {
+        Self {
+            available: false,
+            reason: Some(reason),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlatformSnapshot {
+    platform: Option<HostPlatform>,
+    error: Option<String>,
+}
+
+impl PlatformSnapshot {
+    fn probe() -> Self {
+        match platform::probe_host() {
+            Ok(platform) => Self {
+                platform: Some(platform),
+                error: None,
+            },
+            Err(error) => Self {
+                platform: None,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RuntimePaths {
+    modules: PathBuf,
+    udc: PathBuf,
+    uac_state: PathBuf,
+    uac_device: PathBuf,
+}
+
+impl Default for RuntimePaths {
+    fn default() -> Self {
+        Self {
+            modules: "/sys/module".into(),
+            udc: "/sys/class/udc/ds5bridge-vhci-udc.0".into(),
+            uac_state: "/sys/class/misc/ds5bridge-uac-state".into(),
+            uac_device: "/dev/ds5bridge-uac-state".into(),
+        }
+    }
+}
+
+pub struct Lifecycle {
+    contract: Contract,
+    settings_path: PathBuf,
+    settings: Mutex<Settings>,
+    settings_error: Mutex<Option<String>>,
+    platform: RwLock<PlatformSnapshot>,
+    runtime_paths: RuntimePaths,
+}
+
+impl Lifecycle {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_with_paths(path.into(), RuntimePaths::default())
+    }
+
+    fn open_with_paths(
+        settings_path: PathBuf,
+        runtime_paths: RuntimePaths,
+    ) -> Result<Self, String> {
+        let contract = Contract::embedded().map_err(|error| error.to_string())?;
+        let (settings, settings_error) = match load_settings(&settings_path) {
+            Ok(Some(settings)) if settings.schema == SETTINGS_SCHEMA => (settings, None),
+            Ok(Some(settings)) => (
+                Settings::fail_closed(),
+                Some(format!(
+                    "unsupported lifecycle settings schema {}",
+                    settings.schema
+                )),
+            ),
+            Ok(None) => (Settings::default(), None),
+            Err(error) => (Settings::fail_closed(), Some(error)),
+        };
+        Ok(Self {
+            contract,
+            settings_path,
+            settings: Mutex::new(settings),
+            settings_error: Mutex::new(settings_error),
+            platform: RwLock::new(PlatformSnapshot::probe()),
+            runtime_paths,
+        })
+    }
+
+    pub fn refresh_platform(&self) {
+        *self
+            .platform
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PlatformSnapshot::probe();
+    }
+
+    pub fn load_policy(&self) -> LoadPolicy {
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .load_policy
+    }
+
+    pub fn set_load_policy(&self, policy: LoadPolicy) -> Result<(), String> {
+        let mut settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = Settings {
+            schema: SETTINGS_SCHEMA,
+            load_policy: policy,
+        };
+        save_settings(&self.settings_path, &next)?;
+        *settings = next;
+        self.settings_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        Ok(())
+    }
+
+    pub fn runtime_bundle(&self) -> RuntimeBundleStatus {
+        runtime_bundle(&self.contract, &self.runtime_paths)
+    }
+
+    pub fn status(&self, bridge_active: bool) -> LifecycleStatus {
+        let snapshot = self
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let load_policy = self.load_policy();
+        let bundle = self.runtime_bundle();
+        let release_trust_configured = !self.contract.trusted_public_keys.is_empty();
+        let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
+            platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
+        });
+        let state = if snapshot.platform.is_none() {
+            LifecycleState::ProbeFailed
+        } else if security_blocked && bundle.state != RuntimeBundleState::LoadedCompatible {
+            LifecycleState::SecurityBlocked
+        } else {
+            match bundle.state {
+                RuntimeBundleState::Missing => LifecycleState::ModuleMissing,
+                RuntimeBundleState::Partial => LifecycleState::ModulePartial,
+                RuntimeBundleState::Incompatible => LifecycleState::ModuleIncompatible,
+                RuntimeBundleState::LoadedCompatible => LifecycleState::ModuleLoaded,
+            }
+        };
+        let release_unavailable = if release_trust_configured {
+            ActionCapability::unavailable("release_fetch_not_implemented")
+        } else {
+            ActionCapability::unavailable("release_key_not_configured")
+        };
+        let lifecycle_unavailable =
+            ActionCapability::unavailable("module_lifecycle_not_implemented");
+        LifecycleStatus {
+            state,
+            service_version: env!("CARGO_PKG_VERSION"),
+            platform: snapshot.platform,
+            platform_error: snapshot.error,
+            load_policy,
+            load_policy_choices: LoadPolicy::CHOICES,
+            applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
+            bundle,
+            release_trust_configured,
+            settings_error: self
+                .settings_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            actions: LifecycleActions {
+                set_load_policy: ActionCapability::available(),
+                refresh_platform: ActionCapability::available(),
+                refresh_releases: release_unavailable.clone(),
+                install_prebuilt: release_unavailable,
+                build_local: ActionCapability::unavailable("local_build_not_implemented"),
+                load: lifecycle_unavailable.clone(),
+                unload: lifecycle_unavailable.clone(),
+                remove: lifecycle_unavailable,
+            },
+        }
+    }
+}
+
+fn runtime_bundle(contract: &Contract, paths: &RuntimePaths) -> RuntimeBundleStatus {
+    let modules: Vec<_> = contract
+        .bundle
+        .modules
+        .iter()
+        .map(|expected| {
+            let directory = paths.modules.join(&expected.name);
+            if !directory.is_dir() {
+                return RuntimeModuleStatus {
+                    name: expected.name.clone(),
+                    loaded: false,
+                    expected_abis: expected.accepted_abis.clone(),
+                    actual_abi: None,
+                    version: None,
+                    compatible: false,
+                    reason: Some("not_loaded"),
+                };
+            }
+            let actual_abi = read_small(&directory.join("parameters/abi_version"))
+                .and_then(|value| value.trim().parse::<u32>().ok());
+            let version = read_small(&directory.join("version"))
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            let compatible = actual_abi.is_some_and(|abi| expected.accepted_abis.contains(&abi));
+            let reason = if actual_abi.is_none() {
+                Some("abi_unavailable")
+            } else if !compatible {
+                Some("abi_mismatch")
+            } else {
+                None
+            };
+            RuntimeModuleStatus {
+                name: expected.name.clone(),
+                loaded: true,
+                expected_abis: expected.accepted_abis.clone(),
+                actual_abi,
+                version,
+                compatible,
+                reason,
+            }
+        })
+        .collect();
+    let loaded = modules.iter().filter(|module| module.loaded).count();
+    let state = if loaded == 0 {
+        RuntimeBundleState::Missing
+    } else if loaded != modules.len() {
+        RuntimeBundleState::Partial
+    } else if modules.iter().any(|module| !module.compatible) {
+        RuntimeBundleState::Incompatible
+    } else {
+        RuntimeBundleState::LoadedCompatible
+    };
+    RuntimeBundleStatus {
+        state,
+        modules,
+        udc_present: paths.udc.exists(),
+        uac_state_present: paths.uac_state.exists(),
+        uac_device_present: paths.uac_device.exists(),
+    }
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || (metadata.len() != 0 && metadata.len() > MAX_SYSFS_VALUE) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_SYSFS_VALUE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SYSFS_VALUE {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn load_settings(path: &Path) -> Result<Option<Settings>, String> {
+    let descriptor = match open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > MAX_SETTINGS_SIZE
+    {
+        return Err(format!(
+            "refusing unsafe lifecycle settings {}",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_SETTINGS_SIZE {
+        return Err(format!(
+            "lifecycle settings are too large: {}",
+            path.display()
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("parse {}: {error}", path.display()))
+}
+
+fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| format!("lifecycle settings path has no parent: {}", path.display()))?;
+    if !parent.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("secure {}: {error}", parent.display()))?;
+    }
+    let metadata = fs::symlink_metadata(parent)
+        .map_err(|error| format!("inspect {}: {error}", parent.display()))?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(format!(
+            "refusing unsafe lifecycle directory {}",
+            parent.display()
+        ));
+    }
+    Ok(parent)
+}
+
+fn save_settings(path: &Path, settings: &Settings) -> Result<(), String> {
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
+
+    let parent = ensure_private_parent(path)?;
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|error| format!("encode lifecycle settings: {error}"))?;
+    let mut temporary = None;
+    for _ in 0..16 {
+        let sequence = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".lifecycle-{}-{sequence}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temporary = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create {}: {error}", candidate.display())),
+        }
+    }
+    let (temporary_path, mut file) = temporary
+        .ok_or_else(|| format!("cannot allocate temporary file in {}", parent.display()))?;
+    let result = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("secure {}: {error}", temporary_path.display()))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|error| format!("write {}: {error}", temporary_path.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("sync {}: {error}", temporary_path.display()))?;
+        fs::rename(&temporary_path, path).map_err(|error| {
+            format!(
+                "replace {} using {}: {error}",
+                path.display(),
+                temporary_path.display()
+            )
+        })?;
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync {}: {error}", parent.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime_paths(root: &Path) -> RuntimePaths {
+        RuntimePaths {
+            modules: root.join("sys/module"),
+            udc: root.join("sys/class/udc/ds5bridge-vhci-udc.0"),
+            uac_state: root.join("sys/class/misc/ds5bridge-uac-state"),
+            uac_device: root.join("dev/ds5bridge-uac-state"),
+        }
+    }
+
+    fn open_lifecycle(root: &Path) -> Lifecycle {
+        Lifecycle::open_with_paths(root.join("state/lifecycle.json"), runtime_paths(root)).unwrap()
+    }
+
+    fn write(root: &Path, relative: &str, value: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value).unwrap();
+    }
+
+    #[test]
+    fn startup_is_default_and_every_policy_round_trips_privately() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Startup);
+        lifecycle.set_load_policy(LoadPolicy::Controller).unwrap();
+
+        let restored = open_lifecycle(directory.path());
+        assert_eq!(restored.load_policy(), LoadPolicy::Controller);
+        let metadata = fs::metadata(directory.path().join("state/lifecycle.json")).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_dir(directory.path().join("state"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn malformed_settings_are_visible_and_replaced_only_by_an_explicit_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/lifecycle.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, b"not json").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let lifecycle = open_lifecycle(directory.path());
+        assert!(lifecycle.status(false).settings_error.is_some());
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Manual);
+        lifecycle.set_load_policy(LoadPolicy::Manual).unwrap();
+        assert!(lifecycle.status(false).settings_error.is_none());
+        assert_eq!(
+            open_lifecycle(directory.path()).load_policy(),
+            LoadPolicy::Manual
+        );
+    }
+
+    #[test]
+    fn symlinked_settings_file_is_rejected_and_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = directory.path().join("elsewhere.json");
+        fs::write(&elsewhere, br#"{"schema":1,"load_policy":"startup"}"#).unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("lifecycle.json")).unwrap();
+
+        let lifecycle = open_lifecycle(directory.path());
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Manual);
+        assert!(lifecycle.status(false).settings_error.is_some());
+    }
+
+    #[test]
+    fn a_non_startup_policy_reports_that_an_active_bridge_must_stop_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        lifecycle.set_load_policy(LoadPolicy::Controller).unwrap();
+
+        assert!(!lifecycle.status(false).applies_when_idle);
+        assert!(lifecycle.status(true).applies_when_idle);
+    }
+
+    #[test]
+    fn symlinked_settings_directory_is_never_followed() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), directory.path().join("state")).unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        assert!(lifecycle.set_load_policy(LoadPolicy::Manual).is_err());
+        assert!(fs::read_dir(elsewhere.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn both_runtime_abis_are_required_and_reported_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        write(
+            directory.path(),
+            "sys/module/ds5bridge_vhci/parameters/abi_version",
+            "4\n",
+        );
+        write(
+            directory.path(),
+            "sys/module/ds5bridge_vhci/version",
+            "0.10.0\n",
+        );
+        write(
+            directory.path(),
+            "sys/module/ds5bridge_gadget/parameters/abi_version",
+            "1\n",
+        );
+        write(
+            directory.path(),
+            "sys/module/ds5bridge_gadget/version",
+            "0.1.0\n",
+        );
+        let lifecycle = open_lifecycle(directory.path());
+        let bundle = lifecycle.runtime_bundle();
+        assert_eq!(bundle.state, RuntimeBundleState::Incompatible);
+        assert_eq!(bundle.modules[0].actual_abi, Some(4));
+        assert!(bundle.modules[0].compatible);
+        assert_eq!(bundle.modules[1].actual_abi, Some(1));
+        assert_eq!(bundle.modules[1].reason, Some("abi_mismatch"));
+    }
+
+    #[test]
+    fn module_and_native_node_readiness_are_separate_facts() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, abi) in [("ds5bridge_vhci", 4), ("ds5bridge_gadget", 2)] {
+            write(
+                directory.path(),
+                &format!("sys/module/{name}/parameters/abi_version"),
+                &format!("{abi}\n"),
+            );
+        }
+        let lifecycle = open_lifecycle(directory.path());
+        let bundle = lifecycle.runtime_bundle();
+        assert_eq!(bundle.state, RuntimeBundleState::LoadedCompatible);
+        assert!(!bundle.can_attach());
+
+        fs::create_dir_all(directory.path().join("sys/class/udc/ds5bridge-vhci-udc.0")).unwrap();
+        fs::create_dir_all(directory.path().join("sys/class/misc/ds5bridge-uac-state")).unwrap();
+        write(directory.path(), "dev/ds5bridge-uac-state", "fixture");
+        assert!(lifecycle.runtime_bundle().can_attach());
+    }
+}

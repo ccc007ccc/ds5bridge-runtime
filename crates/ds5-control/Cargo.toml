@@ -11,6 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 ds5-bridge = { path = "../ds5-bridge" }
 ds5-diagnostic = { path = "../ds5-diagnostic" }
+ds5-kernel-manager = { path = "../ds5-kernel-manager" }
 ds5-telemetry = { path = "../ds5-telemetry" }
 signal-hook.workspace = true
 rustix.workspace = true

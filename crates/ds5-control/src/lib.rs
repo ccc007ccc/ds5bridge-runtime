@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod lifecycle;
 pub mod message;
 pub mod server;
 pub mod settings;

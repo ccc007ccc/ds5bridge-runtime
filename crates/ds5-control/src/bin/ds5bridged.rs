@@ -169,6 +169,17 @@ fn main() -> ExitCode {
         ),
     }
 
+    let lifecycle_path = std::env::var_os("DS5BRIDGE_LIFECYCLE_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ds5_control::lifecycle::SETTINGS_PATH.into());
+    let lifecycle = match ds5_control::lifecycle::Lifecycle::open(&lifecycle_path) {
+        Ok(lifecycle) => Arc::new(lifecycle),
+        Err(error) => {
+            eprintln!("cannot initialize kernel lifecycle state: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let metrics = Arc::new(Metrics::new());
     // The native USB composite always includes HID and UAC. Failure of either
     // side aborts the whole session; there is no controller-only fallback.
@@ -214,8 +225,9 @@ fn main() -> ExitCode {
     let accept = {
         let server = Arc::clone(&server);
         let supervisor = Arc::clone(&supervisor);
+        let lifecycle = Arc::clone(&lifecycle);
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || server.serve(supervisor, stop))
+        std::thread::spawn(move || server.serve(supervisor, lifecycle, stop))
     };
 
     let start = Instant::now();
@@ -303,13 +315,14 @@ fn main() -> ExitCode {
         // is the exception: a user who just switched the bridge off must not
         // have it switched back on by a timer — stopping un-hides the
         // controller, which would otherwise re-arm this very condition.
-        if options.auto
-            && !supervisor.is_suspended()
-            && !supervisor.is_bridged()
-            && Instant::now() >= next_attach
-        {
+        if Instant::now() >= next_attach {
             next_attach = Instant::now() + RETRY_AFTER;
-            if let State::Available { .. } = ds5_bridge::probe_state() {
+            let attach_allowed = options.auto
+                && lifecycle.load_policy() != ds5_control::lifecycle::LoadPolicy::Manual
+                && lifecycle.runtime_bundle().can_attach()
+                && !supervisor.is_suspended()
+                && !supervisor.is_bridged();
+            if attach_allowed && matches!(ds5_bridge::probe_state(), State::Available { .. }) {
                 match supervisor.start() {
                     Ok(state) => ds5_diagnostic::record(
                         "supervisor",

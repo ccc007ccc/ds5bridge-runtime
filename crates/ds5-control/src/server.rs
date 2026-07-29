@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use ds5_bridge::Supervisor;
 use ds5_telemetry::Snapshot;
 use rustix::fs::{flock, open, renameat_with, FlockOperation, Mode, OFlags, RenameFlags, CWD};
+use rustix::net::sockopt::socket_peercred;
 
+use crate::lifecycle::{Lifecycle, LoadPolicy};
 use crate::message::{
     AudioStatus, ControllerStatus, Event, InputStatus, Request, Response, Status, Telemetry,
     DEFAULT_SUBSCRIBE_HZ, MAX_SUBSCRIBE_HZ,
@@ -160,7 +162,13 @@ pub struct ControlServer {
     path: PathBuf,
     socket_device: u64,
     socket_inode: u64,
+    owner: Option<u32>,
+    service_uid: u32,
     _ownership_lock: File,
+}
+
+fn peer_is_authorized(uid: u32, service_uid: u32, owner: Option<u32>) -> bool {
+    uid == service_uid || owner == Some(uid)
 }
 
 impl ControlServer {
@@ -230,6 +238,8 @@ impl ControlServer {
             path: path.to_owned(),
             socket_device: metadata.dev(),
             socket_inode: metadata.ino(),
+            owner,
+            service_uid: rustix::process::geteuid().as_raw(),
             _ownership_lock: ownership_lock,
         })
     }
@@ -239,15 +249,28 @@ impl ControlServer {
     }
 
     /// Accept clients until `stop` is set.
-    pub fn serve(&self, supervisor: Arc<Supervisor>, stop: Arc<AtomicBool>) {
+    pub fn serve(
+        &self,
+        supervisor: Arc<Supervisor>,
+        lifecycle: Arc<Lifecycle>,
+        stop: Arc<AtomicBool>,
+    ) {
         let mut clients = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             match self.listener.accept() {
                 Ok((stream, _)) => {
+                    let authorized = socket_peercred(&stream).is_ok_and(|credentials| {
+                        peer_is_authorized(credentials.uid.as_raw(), self.service_uid, self.owner)
+                    });
+                    if !authorized {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
                     let supervisor = Arc::clone(&supervisor);
+                    let lifecycle = Arc::clone(&lifecycle);
                     let stop = Arc::clone(&stop);
                     clients.push(std::thread::spawn(move || {
-                        serve_client(stream, supervisor, stop)
+                        serve_client(stream, supervisor, lifecycle, stop)
                     }));
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -395,7 +418,12 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
 }
 
 /// One connection: a reader on this thread, a writer on another.
-fn serve_client(stream: UnixStream, supervisor: Arc<Supervisor>, stop: Arc<AtomicBool>) {
+fn serve_client(
+    stream: UnixStream,
+    supervisor: Arc<Supervisor>,
+    lifecycle: Arc<Lifecycle>,
+    stop: Arc<AtomicBool>,
+) {
     let Ok(write_half) = stream.try_clone() else {
         return;
     };
@@ -416,9 +444,19 @@ fn serve_client(stream: UnixStream, supervisor: Arc<Supervisor>, stop: Arc<Atomi
 
     let writer = {
         let supervisor = Arc::clone(&supervisor);
+        let lifecycle = Arc::clone(&lifecycle);
         let subscription = Arc::clone(&subscription);
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || push_loop(write_half, incoming, supervisor, subscription, stop))
+        std::thread::spawn(move || {
+            push_loop(
+                write_half,
+                incoming,
+                supervisor,
+                lifecycle,
+                subscription,
+                stop,
+            )
+        })
     };
 
     // Kept so the reader can slam the socket shut when it exits: shutdown on
@@ -433,7 +471,7 @@ fn serve_client(stream: UnixStream, supervisor: Arc<Supervisor>, stop: Arc<Atomi
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(reply) = handle(&line, &supervisor, &subscription) {
+                if let Some(reply) = handle(&line, &supervisor, &lifecycle, &subscription) {
                     if outgoing.send(reply).is_err() {
                         break;
                     }
@@ -500,7 +538,7 @@ fn write_fully(stream: &mut UnixStream, bytes: &[u8], stop: &AtomicBool) -> bool
 }
 
 /// The status message, assembled the same way for every path that sends one.
-fn status_of(supervisor: &Supervisor) -> Status {
+fn status_of(supervisor: &Supervisor, lifecycle: &Lifecycle) -> Status {
     let state = supervisor.state();
     let uptime = supervisor.uptime().map(|value| value.as_millis() as u64);
     let input = InputStatus::from_mode(supervisor.hid_poll_mode());
@@ -508,7 +546,8 @@ fn status_of(supervisor: &Supervisor) -> Status {
     let controller =
         ControllerStatus::from_state(&audio_state, supervisor.idle_disconnect_minutes());
     let audio = AudioStatus::from_state(&audio_state);
-    Status::from_state(&state, uptime, input, controller, audio)
+    let system = lifecycle.status(supervisor.is_bridged());
+    Status::from_state(&state, uptime, input, controller, audio, system)
 }
 
 fn optional_bool(
@@ -540,7 +579,12 @@ fn optional_choice<T: std::str::FromStr>(
 }
 
 /// Answer one request. `None` means the client asked not to be answered.
-fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Option<Vec<u8>> {
+fn handle(
+    line: &str,
+    supervisor: &Supervisor,
+    lifecycle: &Lifecycle,
+    subscription: &AtomicU32,
+) -> Option<Vec<u8>> {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => {
@@ -556,7 +600,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
     let id = request.id;
 
     let response = match request.method.as_str() {
-        "status" => serde_json::to_value(status_of(supervisor))
+        "status" => serde_json::to_value(status_of(supervisor, lifecycle))
             .map(|value| Response::ok(id.unwrap_or(0), value))
             .unwrap_or_else(|error| {
                 Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -577,7 +621,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 });
             };
             match supervisor.set_hid_poll_mode(mode) {
-                Ok(()) => serde_json::to_value(status_of(supervisor))
+                Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -607,7 +651,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
             match parsed {
                 Ok((output_route, haptics, mic, microphone_source)) => {
                     supervisor.set_audio(output_route, haptics, mic, microphone_source);
-                    serde_json::to_value(status_of(supervisor))
+                    serde_json::to_value(status_of(supervisor, lifecycle))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
                             Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -645,7 +689,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 )
             } else {
                 supervisor.set_haptics_gain(percent);
-                serde_json::to_value(status_of(supervisor))
+                serde_json::to_value(status_of(supervisor, lifecycle))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -670,7 +714,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                         && trigger_reduction <= ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION =>
                 {
                     supervisor.set_controller_tuning(speaker_gain, trigger_reduction);
-                    serde_json::to_value(status_of(supervisor))
+                    serde_json::to_value(status_of(supervisor, lifecycle))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
                             Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -714,7 +758,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 )
             } else {
                 supervisor.set_idle_disconnect_minutes(minutes);
-                serde_json::to_value(status_of(supervisor))
+                serde_json::to_value(status_of(supervisor, lifecycle))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -789,7 +833,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 )
             } else {
                 supervisor.set_audio_trim(trim);
-                serde_json::to_value(status_of(supervisor))
+                serde_json::to_value(status_of(supervisor, lifecycle))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -862,8 +906,45 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
             subscription.store(0, Ordering::Relaxed);
             Response::ok(id.unwrap_or(0), serde_json::json!({"hz": 0}))
         }
+        "system.refresh" => {
+            lifecycle.refresh_platform();
+            serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                })
+        }
+        "system.load_policy" => {
+            let Some(policy) = request
+                .params
+                .get("policy")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.parse::<LoadPolicy>().ok())
+            else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "system.load_policy requires startup, controller or manual",
+                    ))
+                });
+            };
+            match lifecycle.set_load_policy(policy) {
+                Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    }),
+                Err(error) => Response::failed(id.unwrap_or(0), "persistence_failed", error),
+            }
+        }
+        "bridge.start" if !lifecycle.runtime_bundle().can_attach() => Response::failed(
+            id.unwrap_or(0),
+            "kernel_unavailable",
+            "the exact compatible kernel bundle is not loaded and ready",
+        ),
         "bridge.start" => match supervisor.start() {
-            Ok(_) => serde_json::to_value(status_of(supervisor))
+            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -871,7 +952,7 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
             Err(error) => Response::failed(id.unwrap_or(0), code_for(&error), error.to_string()),
         },
         "bridge.stop" => match supervisor.stop() {
-            Ok(was_running) => serde_json::to_value(status_of(supervisor))
+            Ok(was_running) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|mut value| {
                     if let Some(object) = value.as_object_mut() {
                         object.insert("was_running".into(), was_running.into());
@@ -920,6 +1001,7 @@ fn push_loop(
     mut stream: UnixStream,
     incoming: Receiver<Vec<u8>>,
     supervisor: Arc<Supervisor>,
+    lifecycle: Arc<Lifecycle>,
     subscription: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
 ) {
@@ -978,7 +1060,7 @@ fn push_loop(
 
         if now >= next_status {
             next_status = now + STATUS_POLL;
-            if let Ok(data) = serde_json::to_value(status_of(&supervisor)) {
+            if let Ok(data) = serde_json::to_value(status_of(&supervisor, &lifecycle)) {
                 // Uptime changes every tick and would make every status look
                 // new, so the comparison ignores it: what matters is whether the
                 // user's situation changed.
@@ -1055,6 +1137,14 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_service_or_selected_desktop_uid_is_authorized() {
+        assert!(peer_is_authorized(0, 0, Some(1000)));
+        assert!(peer_is_authorized(1000, 0, Some(1000)));
+        assert!(!peer_is_authorized(1001, 0, Some(1000)));
+        assert!(!peer_is_authorized(1000, 0, None));
+    }
     use std::io::BufRead;
 
     fn temp_socket(name: &str) -> PathBuf {
@@ -1065,7 +1155,10 @@ mod tests {
     }
 
     fn direct_request(supervisor: &Supervisor, request: &str) -> serde_json::Value {
-        let response = handle(request, supervisor, &AtomicU32::new(0)).expect("request has an id");
+        let lifecycle = Lifecycle::open(temp_socket("direct").with_file_name("lifecycle.json"))
+            .expect("lifecycle opens");
+        let response =
+            handle(request, supervisor, &lifecycle, &AtomicU32::new(0)).expect("request has an id");
         serde_json::from_slice(&response).expect("response is JSON")
     }
 
@@ -1128,6 +1221,41 @@ mod tests {
         assert_eq!(supervisor.idle_disconnect_minutes(), 0);
     }
 
+    #[test]
+    fn lifecycle_status_and_policy_share_the_versioned_control_protocol() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("state/lifecycle.json");
+        let lifecycle = Lifecycle::open(&settings_path).unwrap();
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let subscription = AtomicU32::new(0);
+
+        let request = |line: &str| {
+            let response =
+                handle(line, &supervisor, &lifecycle, &subscription).expect("request has an id");
+            serde_json::from_slice::<serde_json::Value>(&response).unwrap()
+        };
+        let status = request(r#"{"id":1,"method":"status"}"#);
+        assert_eq!(status["version"], crate::PROTOCOL_VERSION);
+        assert_eq!(status["result"]["system"]["load_policy"], "startup");
+        assert_eq!(
+            status["result"]["system"]["actions"]["install_prebuilt"]["available"],
+            false
+        );
+
+        let invalid =
+            request(r#"{"id":2,"method":"system.load_policy","params":{"policy":"sometimes"}}"#);
+        assert_eq!(invalid["error"]["code"], "bad_request");
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Startup);
+
+        let changed =
+            request(r#"{"id":3,"method":"system.load_policy","params":{"policy":"controller"}}"#);
+        assert_eq!(changed["result"]["system"]["load_policy"], "controller");
+        assert_eq!(
+            Lifecycle::open(settings_path).unwrap().load_policy(),
+            LoadPolicy::Controller
+        );
+    }
+
     struct Harness {
         stop: Arc<AtomicBool>,
         server: Arc<ControlServer>,
@@ -1141,13 +1269,17 @@ mod tests {
             let path = temp_socket(name);
             let server = Arc::new(ControlServer::bind(&path, None).expect("bind failed"));
             let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
+            let lifecycle = Arc::new(
+                Lifecycle::open(path.with_file_name("lifecycle.json")).expect("lifecycle opens"),
+            );
             let stop = Arc::new(AtomicBool::new(false));
 
             let thread = {
                 let server = Arc::clone(&server);
                 let supervisor = Arc::clone(&supervisor);
+                let lifecycle = Arc::clone(&lifecycle);
                 let stop = Arc::clone(&stop);
-                std::thread::spawn(move || server.serve(supervisor, stop))
+                std::thread::spawn(move || server.serve(supervisor, lifecycle, stop))
             };
             Harness {
                 stop,
