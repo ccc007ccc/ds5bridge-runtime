@@ -5,6 +5,7 @@ import { PROTOCOL_VERSION, stateLabel, t } from "@ds5bridge/core";
 
 import {
   AudioSection,
+  ControllerSection,
   ConnectionNotice,
   Diagnostics,
   Distribution,
@@ -184,6 +185,13 @@ export function BridgePanel({
               onPollMode={bridge.setPollMode}
               tokens={tokens}
             />
+            <ControllerSection
+              controller={bridge.status.controller}
+              busy={bridge.busy}
+              onTriggerFeedbackReduction={bridge.setTriggerFeedbackReduction}
+              onIdleDisconnect={bridge.setIdleDisconnect}
+              tokens={tokens}
+            />
             <LiveNumbers
               telemetry={bridge.telemetry}
               rateHz={bridge.rateHz}
@@ -201,8 +209,12 @@ export function BridgePanel({
             bridged={bridge.status.state === "bridged"}
             micLevel={bridge.telemetry?.mic_level ?? 0}
             busy={bridge.busy}
-            onSpeaker={bridge.setSpeaker}
+            onOutputRoute={bridge.setOutputRoute}
+            onHaptics={bridge.setHaptics}
+            onHapticsGain={bridge.setHapticsGain}
             onMic={bridge.setMic}
+            onMicrophoneSource={bridge.setMicrophoneSource}
+            onSpeakerHardwareGain={bridge.setSpeakerHardwareGain}
             onBuffer={bridge.setBuffer}
             onInterval={bridge.setAudioInterval}
             onTrim={bridge.setTrim}

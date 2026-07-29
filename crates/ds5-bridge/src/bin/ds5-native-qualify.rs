@@ -42,7 +42,7 @@ fn parse_arguments_from(arguments: impl IntoIterator<Item = String>) -> Result<A
                 let value = arguments.next().ok_or("--seconds needs a number")?;
                 result.seconds = Some(value.parse().map_err(|_| "--seconds needs a number")?);
             }
-            "--no-speaker" => result.options.speaker = false,
+            "--no-speaker" => result.options.output_route = ds5_bridge::AudioOutputRoute::Off,
             "--no-microphone" => result.options.microphone = false,
             "--buffer" => {
                 let value = arguments.next().ok_or("--buffer needs a number")?;

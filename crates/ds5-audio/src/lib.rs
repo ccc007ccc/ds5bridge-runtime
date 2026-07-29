@@ -39,13 +39,78 @@ use std::sync::{Arc, Mutex};
 use ds5_telemetry::Metrics;
 use ds5_transport::{Message, ReportSink, Transmitter};
 
-pub use ds5_transport::{DEFAULT_AUDIO_BUFFER_LEN, DEFAULT_AUDIO_INTERVAL_US};
+pub use ds5_protocol::output::{
+    MicrophoneSource, MAX_SPEAKER_HARDWARE_GAIN, MAX_TRIGGER_FEEDBACK_REDUCTION,
+};
+
+pub use ds5_transport::{
+    DEFAULT_AUDIO_BUFFER_LEN, DEFAULT_AUDIO_INTERVAL_US, MAX_AUDIO_BUFFER_LEN,
+    MAX_AUDIO_INTERVAL_US, MIN_AUDIO_BUFFER_LEN, MIN_AUDIO_INTERVAL_US,
+};
 pub use engine::{Shared, SINK_FRAME_BYTES};
 pub use gain::{AudioTrim, MAX_TRIM_MILLIBELS, MIN_TRIM_MILLIBELS, TRIM_STEP_MILLIBELS};
 pub use ring::{ByteRing, MicRing, Waker};
 
 use engine::{Command, Engine};
 use ring::ByteRing as Ring;
+
+pub const MIN_HAPTICS_GAIN_PERCENT: u16 = 100;
+pub const MAX_HAPTICS_GAIN_PERCENT: u16 = 200;
+pub const HAPTICS_GAIN_STEP_PERCENT: u16 = 5;
+
+/// Destination for the audible Opus block in each controller audio report.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AudioOutputRoute {
+    #[default]
+    Auto,
+    BuiltIn,
+    Headset,
+    Off,
+}
+
+impl AudioOutputRoute {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::BuiltIn => "builtin",
+            Self::Headset => "headset",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::BuiltIn => 1,
+            Self::Headset => 2,
+            Self::Off => 3,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Auto),
+            1 => Some(Self::BuiltIn),
+            2 => Some(Self::Headset),
+            3 => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for AudioOutputRoute {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "builtin" => Ok(Self::BuiltIn),
+            "headset" => Ok(Self::Headset),
+            "off" => Ok(Self::Off),
+            _ => Err(()),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct MicGateState {
@@ -306,8 +371,30 @@ impl Audio {
         self.command(Command::HostPlayback(active));
     }
 
-    pub fn set_speaker(&self, enabled: bool) {
-        self.command(Command::Speaker(enabled));
+    pub fn set_output_route(&self, route: AudioOutputRoute) {
+        self.command(Command::OutputRoute(route));
+    }
+
+    pub fn set_haptics(&self, enabled: bool) {
+        self.command(Command::Haptics(enabled));
+    }
+
+    pub fn set_haptics_gain(&self, percent: u16) {
+        self.command(Command::HapticsGain(percent));
+    }
+
+    pub fn set_microphone_source(&self, source: MicrophoneSource) {
+        let _ = self.outbox.send(Message::SetMicrophoneSource(source));
+    }
+
+    pub fn set_speaker_hardware_gain(&self, gain: u8) {
+        let _ = self.outbox.send(Message::SetSpeakerHardwareGain(gain));
+    }
+
+    pub fn set_trigger_feedback_reduction(&self, reduction: u8) {
+        let _ = self
+            .outbox
+            .send(Message::SetTriggerFeedbackReduction(reduction));
     }
 
     /// Set the optional bridge-side calibration. Unity is bit-exact and is the
@@ -411,8 +498,30 @@ impl AudioHandle {
         self.command(Command::HostPlayback(active));
     }
 
-    pub fn set_speaker(&self, enabled: bool) {
-        self.command(Command::Speaker(enabled));
+    pub fn set_output_route(&self, route: AudioOutputRoute) {
+        self.command(Command::OutputRoute(route));
+    }
+
+    pub fn set_haptics(&self, enabled: bool) {
+        self.command(Command::Haptics(enabled));
+    }
+
+    pub fn set_haptics_gain(&self, percent: u16) {
+        self.command(Command::HapticsGain(percent));
+    }
+
+    pub fn set_microphone_source(&self, source: MicrophoneSource) {
+        let _ = self.outbox.send(Message::SetMicrophoneSource(source));
+    }
+
+    pub fn set_speaker_hardware_gain(&self, gain: u8) {
+        let _ = self.outbox.send(Message::SetSpeakerHardwareGain(gain));
+    }
+
+    pub fn set_trigger_feedback_reduction(&self, reduction: u8) {
+        let _ = self
+            .outbox
+            .send(Message::SetTriggerFeedbackReduction(reduction));
     }
 
     pub fn set_trim(&self, trim: AudioTrim) {
@@ -456,7 +565,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{tone_frames, AudioHandle, Command};
+    use super::{tone_frames, AudioHandle, AudioOutputRoute, Command};
 
     #[test]
     fn a_sixty_second_tone_is_not_capped_or_left_as_a_half_pair() {
@@ -478,8 +587,11 @@ mod tests {
             engine: Some(std::thread::current()),
         };
 
-        handle.set_speaker(false);
-        assert!(matches!(commands.try_recv(), Ok(Command::Speaker(false))));
+        handle.set_output_route(AudioOutputRoute::Off);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::OutputRoute(AudioOutputRoute::Off))
+        ));
         let started = Instant::now();
         std::thread::park_timeout(Duration::from_secs(1));
         assert!(started.elapsed() < Duration::from_millis(100));

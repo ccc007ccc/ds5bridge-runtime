@@ -90,6 +90,14 @@ impl FixedGain {
         };
         (rounded / i64::from(Q16_ONE)).clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
     }
+
+    fn scaled_percent(self, percent: u16) -> Self {
+        let percent = percent.clamp(
+            crate::MIN_HAPTICS_GAIN_PERCENT,
+            crate::MAX_HAPTICS_GAIN_PERCENT,
+        );
+        Self(((i64::from(self.0) * i64::from(percent) + 50) / 100) as i32)
+    }
 }
 
 /// Fixed-point form cached by the codec engine.
@@ -104,12 +112,20 @@ pub(crate) struct ChannelGains {
 
 impl From<AudioTrim> for ChannelGains {
     fn from(trim: AudioTrim) -> Self {
+        Self::new(trim, crate::MIN_HAPTICS_GAIN_PERCENT)
+    }
+}
+
+impl ChannelGains {
+    pub(crate) fn new(trim: AudioTrim, haptics_gain_percent: u16) -> Self {
         let trim = trim.clamped();
         Self {
             speaker_left: FixedGain::from_millibels(trim.speaker_left_mb),
             speaker_right: FixedGain::from_millibels(trim.speaker_right_mb),
-            haptics_left: FixedGain::from_millibels(trim.haptics_left_mb),
-            haptics_right: FixedGain::from_millibels(trim.haptics_right_mb),
+            haptics_left: FixedGain::from_millibels(trim.haptics_left_mb)
+                .scaled_percent(haptics_gain_percent),
+            haptics_right: FixedGain::from_millibels(trim.haptics_right_mb)
+                .scaled_percent(haptics_gain_percent),
             microphone: FixedGain::from_millibels(trim.microphone_mb),
         }
     }
@@ -186,5 +202,15 @@ mod tests {
         assert!(gains.speaker_right(1_000) < 1_000);
         assert_eq!(gains.haptics_left(1_000), 1_000);
         assert_eq!(gains.microphone(-1_000), -1_000);
+    }
+
+    #[test]
+    fn haptics_master_gain_scales_only_the_actuator_pair() {
+        let gains = ChannelGains::new(AudioTrim::UNITY, 150);
+        assert_eq!(gains.speaker_left(1_000), 1_000);
+        assert_eq!(gains.speaker_right(-1_000), -1_000);
+        assert_eq!(gains.haptics_left(1_000), 1_500);
+        assert_eq!(gains.haptics_right(-1_000), -1_500);
+        assert_eq!(gains.microphone(1_000), 1_000);
     }
 }

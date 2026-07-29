@@ -15,6 +15,9 @@ ds5-telemetry = { path = "../ds5-telemetry" }
 signal-hook.workspace = true
 rustix.workspace = true
 
+[dev-dependencies]
+tempfile = "3"
+
 [[bin]]
 name = "ds5bridged"
 path = "src/bin/ds5bridged.rs"

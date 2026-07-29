@@ -5,7 +5,7 @@ application. The whole point is that a feature is written once.
 
 Status: implemented as `ui/core`, `ui/components`, `ui/decky` and `ui/desktop`.
 Both bundles build and typecheck and all UI tests pass. Neither rebuilt shell
-has yet been run against the protocol-v4 daemon on this machine -- see
+has yet been run against the protocol-v6 daemon on this machine -- see
 "Where each shell can actually run" below.
 
 ## Why the shapes are what they are
@@ -76,17 +76,30 @@ realtime is labelled as fresh-report delivery rather than 1000 Hz.
 The live numbers that say whether the link is healthy are:
 
 * report rate in Hz, from measured arrival times, not the advertised interval;
-* interval p50 and p99, because an average hides the stutter a player feels;
+* interval p50 and p99, because an average hides the stutter a player feels.
+
+The controller section below it contains adaptive-trigger feedback reduction
+and idle disconnect. Zero is automatic/off respectively, and the UI states that
+idle disconnect affects only this controller; the controller reconnects by the
+normal user-initiated PS-button path.
+
 **Audio** groups routes, latency and stability, calibration and self-test. It
-contains speaker/microphone switches, buffer depth, Bluetooth audio report
-interval, a microphone meter, five independent channel trims and tone/rumble
-self-tests. Sliders update locally while dragged and commit after 150 ms, so
-Decky's narrow panel does not flood the daemon. Every trim defaults to 0 dB /
-1.0x and reset restores exact unity.
+contains audible-output routing, independent HD haptics and haptics master gain,
+microphone permission and source, controller speaker hardware gain, buffer
+depth, Bluetooth audio report interval, a microphone meter, five independent
+channel trims and tone/rumble self-tests. Sliders update locally while dragged
+and commit after 150 ms, so Decky's narrow panel does not flood the daemon.
+Every trim defaults to 0 dB / 1.0x and reset restores exact unity.
 
 **Diagnostics** is selectable text containing dropped reports, audio errors,
 bridge latency percentiles, claimed node paths, daemon and protocol versions.
-It also includes effective polling, buffer and audio interval settings.
+It also includes every effective controller/audio setting, including polling,
+routes, switches, gains, idle timeout, buffer, interval and calibration trims.
+
+All labels, hints, choices and status text are supplied by the shared English
+and Simplified Chinese locale catalogs. A control cannot exist in only one shell
+or one locale because the shells render the same component tree and translation
+keys.
 
 ## Update model
 
@@ -102,8 +115,10 @@ rate that flickers between 498 and 502 reads as instability that is not there.
 ## Testing
 
 A shared-panel test renders compact and wide layouts, navigates every page and
-asserts that both expose the same polling, audio, calibration, self-test and
-diagnostic controls. Component snapshots still cover both token sets.
+asserts that both expose the same polling, controller, route, gain, audio,
+calibration, self-test and diagnostic controls. Callback tests verify each
+control issues the matching protocol-v6 method. Component snapshots still cover
+both token sets.
 
 `core/` is tested without a DOM: given two snapshots and a time delta, the
 derived rate is exact; given buckets, the percentile is within the bucket width.

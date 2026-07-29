@@ -119,6 +119,12 @@ DualSense receives those controls in firmware; guessing a second software gain
 attenuates both audio and haptics. DS5Bridge's optional per-channel calibration
 is separate, defaults to exact unity and is explicit in the UI.
 
+Audible output and HD haptics are independent gates. Output and microphone
+routes may follow the headset jack or be forced to a specific controller path.
+Controller speaker hardware gain and trigger feedback reduction are applied at
+send time to a copy of the newest host state; automatic `0` leaves host-owned
+fields untouched.
+
 ## Ownership and shutdown
 
 `Supervisor` owns the reconnect-safe controller claim. `NativeSession` owns the
@@ -130,6 +136,17 @@ the USB composite but retains the standing claim for an active reconnect. An
 explicit stop destroys the composite first, then releases the claim. Runtime
 objects live under ConfigFS or `/run`; no permanent SteamOS device or audio
 configuration is written.
+
+The only persistent application state is the user's global tuning file at
+`/var/lib/ds5bridge/settings.json`. It is private, versioned and replaced
+atomically; it contains preferences, never claimed nodes or kernel/session
+state. Both front ends operate on the same daemon settings.
+
+Optional idle disconnect observes only meaningful controls (buttons, sticks,
+triggers and active touch contacts), not sensor or sequence noise. On expiry the
+daemon asks BlueZ to disconnect the exact active controller. It never suspends
+the machine or forces a Bluetooth reconnect; the standing claim lets a normal
+PS-button reconnect attach again.
 
 If teardown cannot prove that the project USB and ALSA objects disappeared,
 the Supervisor reports `blocked` and suspends automatic attachment. An explicit

@@ -12,6 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BridgeClient,
   DEFAULT_AUDIO_STATUS,
+  DEFAULT_CONTROLLER_STATUS,
   DEFAULT_INPUT_STATUS,
   Smoothed,
   type Connection,
@@ -19,7 +20,9 @@ import {
   type Telemetry,
   type TransportFactory,
   type AudioTrimChannel,
+  type AudioOutputRoute,
   type HidPollMode,
+  type MicrophoneSource,
 } from "@ds5bridge/core";
 
 export interface Bridge {
@@ -33,8 +36,14 @@ export interface Bridge {
   /** The last command that failed, cleared by the next one. */
   lastError: string | null;
   toggle: (on: boolean) => void;
-  setSpeaker: (on: boolean) => void;
+  setOutputRoute: (route: AudioOutputRoute) => void;
+  setHaptics: (on: boolean) => void;
+  setHapticsGain: (percent: number) => void;
   setMic: (on: boolean) => void;
+  setMicrophoneSource: (source: MicrophoneSource) => void;
+  setSpeakerHardwareGain: (gain: number) => void;
+  setTriggerFeedbackReduction: (reduction: number) => void;
+  setIdleDisconnect: (minutes: number) => void;
   /** Host-visible virtual USB HID input delivery policy. */
   setPollMode: (mode: HidPollMode) => void;
   /** Controller-side buffer depth, applied without interrupting playback. */
@@ -53,6 +62,7 @@ export interface Bridge {
 const UNKNOWN: Status = {
   state: "no_controller",
   input: DEFAULT_INPUT_STATUS,
+  controller: DEFAULT_CONTROLLER_STATUS,
   audio: DEFAULT_AUDIO_STATUS,
 };
 
@@ -103,18 +113,107 @@ export function useBridge(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const setAudio = useCallback((options: { speaker?: boolean; mic?: boolean }) => {
+  const setAudio = useCallback((options: {
+    output_route?: AudioOutputRoute;
+    haptics?: boolean;
+    mic?: boolean;
+    microphone_source?: MicrophoneSource;
+  }) => {
     const client = clientRef.current;
     if (!client) return;
     client.setAudio(options).then(setStatus, (error: unknown) => {
       setLastError(error instanceof Error ? error.message : String(error));
     });
   }, []);
-  const setSpeaker = useCallback(
-    (on: boolean) => setAudio({ speaker: on }),
+  const setOutputRoute = useCallback(
+    (output_route: AudioOutputRoute) => setAudio({ output_route }),
+    [setAudio],
+  );
+  const setHaptics = useCallback(
+    (haptics: boolean) => setAudio({ haptics }),
     [setAudio],
   );
   const setMic = useCallback((on: boolean) => setAudio({ mic: on }), [setAudio]);
+  const setMicrophoneSource = useCallback(
+    (microphone_source: MicrophoneSource) => setAudio({ microphone_source }),
+    [setAudio],
+  );
+
+  const updateAudioStatus = useCallback(
+    (change: Partial<Status["audio"]>, request: Promise<Status>) => {
+      setLastError(null);
+      setStatus((current) => ({
+        ...current,
+        audio: { ...current.audio, ...change },
+      }));
+      request.then(setStatus, (error: unknown) => {
+        setLastError(error instanceof Error ? error.message : String(error));
+      });
+    },
+    [],
+  );
+
+  const updateControllerStatus = useCallback(
+    (change: Partial<Status["controller"]>, request: Promise<Status>) => {
+      setLastError(null);
+      setStatus((current) => ({
+        ...current,
+        controller: { ...current.controller, ...change },
+      }));
+      request.then(setStatus, (error: unknown) => {
+        setLastError(error instanceof Error ? error.message : String(error));
+      });
+    },
+    [],
+  );
+
+  const setHapticsGain = useCallback(
+    (percent: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      updateAudioStatus(
+        { haptics_gain_percent: percent },
+        client.setHapticsGain(percent),
+      );
+    },
+    [updateAudioStatus],
+  );
+
+  const setSpeakerHardwareGain = useCallback(
+    (gain: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      updateAudioStatus(
+        { speaker_hardware_gain: gain },
+        client.setControllerTuning({ speaker_hardware_gain: gain }),
+      );
+    },
+    [updateAudioStatus],
+  );
+
+  const setTriggerFeedbackReduction = useCallback(
+    (reduction: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      updateControllerStatus(
+        { trigger_feedback_reduction: reduction },
+        client.setControllerTuning({ trigger_feedback_reduction: reduction }),
+      );
+    },
+    [updateControllerStatus],
+  );
+
+  const setIdleDisconnect = useCallback(
+    (minutes: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      updateControllerStatus(
+        { idle_disconnect_minutes: minutes },
+        client.setIdleDisconnect(minutes),
+      );
+    },
+    [updateControllerStatus],
+  );
 
   const setPollMode = useCallback((mode: HidPollMode) => {
     const client = clientRef.current;
@@ -260,7 +359,13 @@ export function useBridge(
     busy,
     lastError,
     toggle,
-    setSpeaker,
+    setOutputRoute,
+    setHaptics,
+    setHapticsGain,
     setMic,
+    setMicrophoneSource,
+    setSpeakerHardwareGain,
+    setTriggerFeedbackReduction,
+    setIdleDisconnect,
   };
 }

@@ -75,6 +75,8 @@ repository. Do not install host headers or DKMS into SteamOS for this project.
 - The bridge does not force Bluetooth reconnect, pairing, suspend or reboot.
 - Project runtime ownership is exact and volatile under ConfigFS and `/run`.
   Foreign objects are never adopted or removed.
+- User tuning is the sole persistent runtime state, stored privately in
+  `/var/lib/ds5bridge/settings.json` and replaced atomically.
 - A teardown failure blocks automatic retry until ownership-checked cleanup
   succeeds, preventing duplicate USB or audio objects from accumulating.
 

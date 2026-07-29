@@ -29,8 +29,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ds5_protocol::output::{
-    self, AUDIO_MUTE, AUDIO_RT_LEN, AUDIO_STATUS_LEN, HAPTICS_BLOCK_LEN, MUTE_LIGHT,
-    SET_STATE_BLOCK_LEN, SET_STATE_LEN, SPEAKER_OPUS_LEN,
+    self, ControllerTuning, MicrophoneSource, AUDIO_MUTE, AUDIO_RT_LEN, AUDIO_STATUS_LEN,
+    HAPTICS_BLOCK_LEN, MUTE_LIGHT, SET_STATE_BLOCK_LEN, SET_STATE_LEN, SPEAKER_OPUS_LEN,
 };
 use ds5_telemetry::Metrics;
 
@@ -85,6 +85,8 @@ const MIC_SILENCE: Duration = Duration::from_millis(1000);
 /// per Opus frame; sending every 20 ms therefore hands the controller 6.67%
 /// more audio than it plays.
 pub const DEFAULT_AUDIO_INTERVAL_US: u32 = 21_333;
+pub const MIN_AUDIO_INTERVAL_US: u32 = 15_000;
+pub const MAX_AUDIO_INTERVAL_US: u32 = 30_000;
 const AUDIO_INTERVAL: Duration = Duration::from_micros(DEFAULT_AUDIO_INTERVAL_US as u64);
 
 /// How far the audio interval may bend to track the producer's clock.
@@ -157,6 +159,8 @@ const MAX_QUEUE: usize = 12;
 /// default, not a constant: `DS5_AUDIO_BUFFER_LEN` overrides it and it is
 /// what the interface exposes as the audio buffer control.
 pub const DEFAULT_AUDIO_BUFFER_LEN: u8 = 96;
+pub const MIN_AUDIO_BUFFER_LEN: u8 = 16;
+pub const MAX_AUDIO_BUFFER_LEN: u8 = u8::MAX;
 
 /// Where reports go. `HidRaw` in production, a buffer in tests.
 pub trait ReportSink: Send {
@@ -195,10 +199,12 @@ pub enum Message {
     Output(Vec<u8>),
     /// Turn the controller's microphone stream on or off.
     SetMic(bool),
-    /// Turn the speaker path on or off. Handled by the engine, which owns the
-    /// encoder; it travels on this channel only so that both switches reach
-    /// the pipeline the same way.
-    SetSpeaker(bool),
+    /// Select the controller microphone hardware used by an active stream.
+    SetMicrophoneSource(MicrophoneSource),
+    /// Override the controller's hardware speaker pre-gain; zero is automatic.
+    SetSpeakerHardwareGain(u8),
+    /// Reduce adaptive-trigger motor power; zero follows the game.
+    SetTriggerFeedbackReduction(u8),
     /// The gap between audio reports, in microseconds, changed while running.
     ///
     /// 20 000 is the arithmetic answer: a 480-sample frame at 48 kHz is 10 ms,
@@ -262,6 +268,9 @@ pub struct Transmitter<S: ReportSink> {
     sequence: u8,
     packet_counter: u8,
     state: [u8; SET_STATE_BLOCK_LEN],
+    tuning: ControllerTuning,
+    microphone_source_pending: bool,
+    mic_handshake_after_state: bool,
 
     queue: VecDeque<Box<AudioPair>>,
     audio_due: Option<Instant>,
@@ -272,6 +281,7 @@ pub struct Transmitter<S: ReportSink> {
     state_dirty: bool,
     state_due: Option<Instant>,
 
+    mic_requested: bool,
     mic_active: bool,
     /// Whether the controller has been told anything at all yet. Distinct
     /// from `mic_active == false`: at startup neither side knows.
@@ -351,6 +361,9 @@ impl<S: ReportSink> Transmitter<S> {
             sequence: 0,
             packet_counter: 0,
             state: output::DEFAULT_SET_STATE,
+            tuning: ControllerTuning::default(),
+            microphone_source_pending: false,
+            mic_handshake_after_state: false,
             queue: VecDeque::with_capacity(MAX_QUEUE + 1),
             audio_due: None,
             audio_started: false,
@@ -358,6 +371,7 @@ impl<S: ReportSink> Transmitter<S> {
             audio_last_sent: None,
             state_dirty: false,
             state_due: None,
+            mic_requested: false,
             mic_active: false,
             mic_known: false,
             handshake_due: None,
@@ -516,9 +530,29 @@ impl<S: ReportSink> Transmitter<S> {
                     self.state_dirty = true;
                 }
             }
-            // The speaker switch is the engine's, not ours: we send whatever
-            // pairs arrive and stop when they stop.
-            Message::SetSpeaker(_) => {}
+            Message::SetMicrophoneSource(source) => {
+                if self.tuning.microphone_source != source {
+                    self.tuning.microphone_source = source;
+                    self.state_dirty = true;
+                    self.microphone_source_pending = true;
+                    self.refresh_microphone();
+                    self.defer_mic_handshake_until_source_state();
+                }
+            }
+            Message::SetSpeakerHardwareGain(gain) => {
+                let gain = gain.min(output::MAX_SPEAKER_HARDWARE_GAIN);
+                if self.tuning.speaker_hardware_gain != gain {
+                    self.tuning.speaker_hardware_gain = gain;
+                    self.state_dirty = true;
+                }
+            }
+            Message::SetTriggerFeedbackReduction(reduction) => {
+                let reduction = reduction.min(output::MAX_TRIGGER_FEEDBACK_REDUCTION);
+                if self.tuning.trigger_feedback_reduction != reduction {
+                    self.tuning.trigger_feedback_reduction = reduction;
+                    self.state_dirty = true;
+                }
+            }
             Message::SetKeepalive(on) => {
                 self.keepalive = on;
                 if on && self.mic_active {
@@ -529,7 +563,9 @@ impl<S: ReportSink> Transmitter<S> {
             }
             Message::SetBufferLen(len) => self.audio_buffer_len = len,
             Message::SetAudioInterval(micros) => {
-                self.audio_interval = Duration::from_micros(micros.clamp(15_000, 30_000) as u64);
+                self.audio_interval = Duration::from_micros(
+                    micros.clamp(MIN_AUDIO_INTERVAL_US, MAX_AUDIO_INTERVAL_US) as u64,
+                );
             }
             Message::RumbleTest { millis, strength } => {
                 // Straight into the state block, because rumble *is* state.
@@ -545,24 +581,38 @@ impl<S: ReportSink> Transmitter<S> {
                 ds5_diagnostic::record(
                     "transport",
                     format_args!(
-                        "mic_set requested={} previous={} known={}",
-                        active, self.mic_active, self.mic_known
+                        "mic_set requested={} previous={} source={} known={}",
+                        active,
+                        self.mic_requested,
+                        self.tuning.microphone_source.as_str(),
+                        self.mic_known
                     ),
                 );
-                if !self.mic_known || self.mic_active != active {
-                    self.mic_active = active;
-                    self.mic_last_frame = None;
-                    // Take the baseline at the request, not after dispatch.
-                    // Otherwise frames left over from the previous active
-                    // stream look like an answer to the new handshake and can
-                    // cancel it before it is sent, delaying restart until the
-                    // one-second silence recovery path.
-                    self.mic_frames_seen = self.metrics.snapshot(0).mic_frames;
-                    self.mic_recovery_sent = false;
-                    self.handshake_due = Some(Instant::now());
-                }
+                self.mic_requested = active;
+                self.refresh_microphone();
+                self.defer_mic_handshake_until_source_state();
             }
             Message::Stop => unreachable!("handled by run()"),
+        }
+    }
+
+    fn refresh_microphone(&mut self) {
+        let active = self.mic_requested && self.tuning.microphone_source != MicrophoneSource::Off;
+        if self.mic_known && self.mic_active == active {
+            return;
+        }
+        self.mic_active = active;
+        self.mic_last_frame = None;
+        // Take the baseline at the request, not after dispatch. Otherwise
+        // frames left over from the previous stream can cancel a new request.
+        self.mic_frames_seen = self.metrics.snapshot(0).mic_frames;
+        self.mic_recovery_sent = false;
+        self.handshake_due = Some(Instant::now());
+    }
+
+    fn defer_mic_handshake_until_source_state(&mut self) {
+        if self.microphone_source_pending && self.handshake_due.take().is_some() {
+            self.mic_handshake_after_state = true;
         }
     }
 
@@ -782,13 +832,22 @@ impl<S: ReportSink> Transmitter<S> {
     }
 
     fn send_state(&mut self, now: Instant) {
+        let mut effective = self.state;
+        output::apply_controller_tuning(&mut effective, self.tuning);
         let mut report = [0u8; SET_STATE_LEN];
-        output::build_set_state(&self.state, self.sequence, &mut report);
+        output::build_set_state(&effective, self.sequence, &mut report);
         if self.sink.send_report(&report).is_ok() {
             self.note_write_success();
             self.sequence = self.sequence.wrapping_add(1);
             self.state_dirty = false;
             self.state_due = None;
+            if self.microphone_source_pending {
+                self.microphone_source_pending = false;
+                if self.mic_handshake_after_state {
+                    self.mic_handshake_after_state = false;
+                    self.handshake_due = Some(Instant::now());
+                }
+            }
         } else {
             self.note_write_failure();
             self.metrics.record_write_error();
@@ -952,6 +1011,28 @@ mod tests {
         assert_eq!(cleared[3 + 21], 0x00);
         assert!(crc::verify(&enabled));
         assert!(crc::verify(&cleared));
+    }
+
+    #[test]
+    fn controller_tuning_is_applied_live_and_auto_reveals_game_state() {
+        let (mut t, _tx, reports) = transmitter();
+        t.accept(Message::SetSpeakerHardwareGain(99));
+        t.accept(Message::SetTriggerFeedbackReduction(99));
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let overridden = reports.try_recv().expect("tuning 0x31");
+        assert_eq!(overridden[3 + 37] & 0x07, 7);
+        assert_eq!(overridden[3 + 36] >> 4, 10);
+        assert!(crc::verify(&overridden));
+
+        t.accept(Message::SetSpeakerHardwareGain(0));
+        t.accept(Message::SetTriggerFeedbackReduction(0));
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let automatic = reports.try_recv().expect("automatic 0x31");
+        assert_eq!(
+            automatic[3 + 37] & 0x07,
+            output::DEFAULT_SET_STATE[37] & 0x07
+        );
+        assert_eq!(automatic[3 + 36], output::DEFAULT_SET_STATE[36]);
     }
 
     #[test]
@@ -1122,6 +1203,32 @@ mod tests {
             t.handshake_due.is_none(),
             "an inactive microphone needs no keepalive"
         );
+    }
+
+    #[test]
+    fn microphone_source_off_suspends_and_restoring_it_resumes_a_requested_stream() {
+        let (mut t, _tx, reports) = transmitter();
+        t.accept(Message::SetMic(true));
+        assert_eq!(t.dispatch(), Some(Sent::Handshake));
+        assert_eq!(reports.try_recv().unwrap()[4], 0xFF);
+
+        t.accept(Message::SetMicrophoneSource(MicrophoneSource::Off));
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let off_state = reports.try_recv().unwrap();
+        assert_eq!(off_state[3 + 7] & 0x03, MicrophoneSource::Off as u8);
+        assert_eq!(t.dispatch(), Some(Sent::Handshake));
+        assert_eq!(reports.try_recv().unwrap()[4], 0xFE);
+
+        t.accept(Message::SetMicrophoneSource(MicrophoneSource::Auto));
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let automatic_state = reports.try_recv().unwrap();
+        assert_eq!(
+            automatic_state[3 + 7],
+            output::DEFAULT_SET_STATE[7],
+            "automatic reveals the game-owned state"
+        );
+        assert_eq!(t.dispatch(), Some(Sent::Handshake));
+        assert_eq!(reports.try_recv().unwrap()[4], 0xFF);
     }
 
     #[test]

@@ -14,9 +14,12 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 
 import {
   type AudioStatus,
+  type AudioOutputRoute,
   type AudioTrimChannel,
+  type ControllerStatus,
   type HidPollMode,
   type InputStatus,
+  type MicrophoneSource,
   burstExplanation,
   burstShare,
   distribution,
@@ -405,6 +408,70 @@ function Subheading({ children, tokens }: { children: ReactNode; tokens: Tokens 
   );
 }
 
+function ChoiceSetting<T extends string>({
+  label,
+  hint,
+  value,
+  choices,
+  choiceLabel,
+  disabled,
+  testId,
+  onChange,
+  tokens,
+}: {
+  label: string;
+  hint: string;
+  value: T;
+  choices: readonly T[];
+  choiceLabel: (choice: T) => string;
+  disabled: boolean;
+  testId: string;
+  onChange: (choice: T) => void;
+  tokens: Tokens;
+}) {
+  return (
+    <label
+      style={{
+        display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr) minmax(112px, 42%)",
+        alignItems: "center",
+        gap: tokens.gap,
+        minHeight: 48,
+      }}
+    >
+      <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+        <span>{label}</span>
+        <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.8 }}>
+          {hint}
+        </span>
+      </span>
+      <select
+        value={value}
+        disabled={disabled}
+        data-testid={testId}
+        onChange={(event) => onChange(event.target.value as T)}
+        style={{
+          width: "100%",
+          minWidth: 0,
+          minHeight: 40,
+          padding: `0 ${tokens.gap / 2}px`,
+          border: `1px solid ${tokens.border}`,
+          borderRadius: tokens.radius,
+          background: tokens.surfaceRaised,
+          color: tokens.text,
+          fontSize: tokens.fontSize * 0.9,
+        }}
+      >
+        {choices.map((choice) => (
+          <option key={choice} value={choice}>
+            {choiceLabel(choice)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function RangeSetting({
   label,
   hint,
@@ -554,6 +621,67 @@ export function InputSection({
   );
 }
 
+export function ControllerSection({
+  controller,
+  busy = false,
+  onTriggerFeedbackReduction,
+  onIdleDisconnect,
+  tokens = defaultTokens,
+}: Themed & {
+  controller: ControllerStatus;
+  busy?: boolean;
+  onTriggerFeedbackReduction?: (reduction: number) => void;
+  onIdleDisconnect?: (minutes: number) => void;
+}) {
+  return (
+    <Section title={t("section.controller")} tokens={tokens}>
+      <Subheading tokens={tokens}>{t("controller.response")}</Subheading>
+      {onTriggerFeedbackReduction ? (
+        <RangeSetting
+          label={t("controller.triggerReduction")}
+          hint={t("controller.triggerReductionHint")}
+          value={controller.trigger_feedback_reduction}
+          min={0}
+          max={controller.trigger_feedback_reduction_max}
+          step={1}
+          format={(value) =>
+            value === 0
+              ? t("value.automatic")
+              : t("controller.reductionLevel", {
+                  value,
+                  max: controller.trigger_feedback_reduction_max,
+                })
+          }
+          disabled={busy}
+          testId="controller-trigger-reduction"
+          onCommit={onTriggerFeedbackReduction}
+          tokens={tokens}
+        />
+      ) : null}
+      <Subheading tokens={tokens}>{t("controller.power")}</Subheading>
+      {onIdleDisconnect ? (
+        <RangeSetting
+          label={t("controller.idleDisconnect")}
+          hint={t("controller.idleDisconnectHint")}
+          value={controller.idle_disconnect_minutes}
+          min={controller.idle_disconnect_min_minutes}
+          max={controller.idle_disconnect_max_minutes}
+          step={controller.idle_disconnect_step_minutes}
+          format={(value) =>
+            value === 0
+              ? t("value.off")
+              : t("controller.idleMinutes", { value })
+          }
+          disabled={busy}
+          testId="controller-idle-disconnect"
+          onCommit={onIdleDisconnect}
+          tokens={tokens}
+        />
+      ) : null}
+    </Section>
+  );
+}
+
 /**
  * The speaker and microphone switches, and the microphone level meter.
  *
@@ -566,8 +694,12 @@ export function AudioSection({
   bridged,
   micLevel = 0,
   busy = false,
-  onSpeaker,
+  onOutputRoute,
+  onHaptics,
+  onHapticsGain,
   onMic,
+  onMicrophoneSource,
+  onSpeakerHardwareGain,
   onBuffer,
   onInterval,
   onTrim,
@@ -580,8 +712,12 @@ export function AudioSection({
   bridged: boolean;
   micLevel?: number;
   busy?: boolean;
-  onSpeaker: (on: boolean) => void;
+  onOutputRoute: (route: AudioOutputRoute) => void;
+  onHaptics: (on: boolean) => void;
+  onHapticsGain?: (percent: number) => void;
   onMic: (on: boolean) => void;
+  onMicrophoneSource: (source: MicrophoneSource) => void;
+  onSpeakerHardwareGain?: (gain: number) => void;
   onBuffer?: (len: number) => void;
   onInterval?: (intervalUs: number) => void;
   onTrim?: (channel: AudioTrimChannel, millibels: number) => void;
@@ -595,15 +731,41 @@ export function AudioSection({
         <p style={{ margin: 0, color: tokens.textDim }}>{t("audio.idle")}</p>
       ) : null}
       <Subheading tokens={tokens}>{t("audio.routing")}</Subheading>
-      <ToggleRow
-        label={t("audio.speaker")}
-        hint={t("audio.speakerHint")}
-        on={audio.speaker}
+      <ChoiceSetting
+        label={t("audio.outputRoute")}
+        hint={t("audio.outputRouteHint")}
+        value={audio.output_route}
+        choices={audio.output_route_choices}
+        choiceLabel={(route) => t(`audio.outputRouteChoice.${route}`)}
         disabled={busy}
-        onToggle={onSpeaker}
+        testId="audio-output-route"
+        onChange={onOutputRoute}
         tokens={tokens}
-        testId="audio-speaker"
       />
+      <ToggleRow
+        label={t("audio.haptics")}
+        hint={t("audio.hapticsHint")}
+        on={audio.haptics}
+        disabled={busy}
+        onToggle={onHaptics}
+        tokens={tokens}
+        testId="audio-haptics"
+      />
+      {onHapticsGain ? (
+        <RangeSetting
+          label={t("audio.hapticsGain")}
+          hint={t("audio.hapticsGainHint")}
+          value={audio.haptics_gain_percent}
+          min={audio.haptics_gain_min_percent}
+          max={audio.haptics_gain_max_percent}
+          step={audio.haptics_gain_step_percent}
+          format={(value) => `${value}%`}
+          disabled={busy || !audio.haptics}
+          testId="audio-haptics-gain"
+          onCommit={onHapticsGain}
+          tokens={tokens}
+        />
+      ) : null}
       <ToggleRow
         label={t("audio.mic")}
         hint={t("audio.micHint")}
@@ -613,7 +775,18 @@ export function AudioSection({
         tokens={tokens}
         testId="audio-mic"
       />
-      {bridged && audio.mic ? (
+      <ChoiceSetting
+        label={t("audio.microphoneSource")}
+        hint={t("audio.microphoneSourceHint")}
+        value={audio.microphone_source}
+        choices={audio.microphone_source_choices}
+        choiceLabel={(source) => t(`audio.microphoneSourceChoice.${source}`)}
+        disabled={busy}
+        testId="audio-microphone-source"
+        onChange={onMicrophoneSource}
+        tokens={tokens}
+      />
+      {bridged && audio.mic && audio.microphone_source !== "off" ? (
         <div style={{ display: "flex", alignItems: "center", gap: tokens.gap }}>
           <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.85 }}>
             {t("audio.level")}
@@ -639,14 +812,37 @@ export function AudioSection({
           </div>
         </div>
       ) : null}
+      <Subheading tokens={tokens}>{t("audio.hardware")}</Subheading>
+      {onSpeakerHardwareGain ? (
+        <RangeSetting
+          label={t("audio.speakerHardwareGain")}
+          hint={t("audio.speakerHardwareGainHint")}
+          value={audio.speaker_hardware_gain}
+          min={0}
+          max={audio.speaker_hardware_gain_max}
+          step={1}
+          format={(value) =>
+            value === 0
+              ? t("value.automatic")
+              : t("audio.hardwareGainLevel", {
+                  value,
+                  max: audio.speaker_hardware_gain_max,
+                })
+          }
+          disabled={busy}
+          testId="audio-speaker-hardware-gain"
+          onCommit={onSpeakerHardwareGain}
+          tokens={tokens}
+        />
+      ) : null}
       <Subheading tokens={tokens}>{t("audio.timing")}</Subheading>
       {onBuffer ? (
         <RangeSetting
           label={t("audio.buffer")}
           hint={t("audio.bufferHint")}
           value={audio.buffer_len}
-          min={16}
-          max={255}
+          min={audio.buffer_len_min}
+          max={audio.buffer_len_max}
           step={1}
           format={(value) => t("audio.bufferUnit", { value })}
           disabled={busy}
@@ -660,8 +856,8 @@ export function AudioSection({
           label={t("audio.interval")}
           hint={t("audio.intervalHint")}
           value={audio.interval_us}
-          min={15_000}
-          max={30_000}
+          min={audio.interval_us_min}
+          max={audio.interval_us_max}
           step={1}
           format={(value) => t("audio.intervalUnit", { value: (value / 1000).toFixed(3) })}
           disabled={busy}
@@ -817,6 +1013,20 @@ export function Diagnostics({
       status.input.poll_mode === "realtime"
         ? t("input.realtime")
         : `${status.input.poll_mode} Hz`,
+    ],
+    [t("diagnostics.outputRoute"), status.audio.output_route],
+    [t("diagnostics.haptics"), String(status.audio.haptics)],
+    [t("diagnostics.hapticsGain"), `${status.audio.haptics_gain_percent}%`],
+    [t("diagnostics.microphone"), String(status.audio.mic)],
+    [t("diagnostics.microphoneSource"), status.audio.microphone_source],
+    [t("diagnostics.speakerHardwareGain"), String(status.audio.speaker_hardware_gain)],
+    [
+      t("diagnostics.triggerReduction"),
+      String(status.controller.trigger_feedback_reduction),
+    ],
+    [
+      t("diagnostics.idleDisconnect"),
+      `${status.controller.idle_disconnect_minutes} min`,
     ],
     [t("diagnostics.audioBuffer"), String(status.audio.buffer_len)],
     [t("diagnostics.audioInterval"), `${status.audio.interval_us} us`],

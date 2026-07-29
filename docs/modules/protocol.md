@@ -4,15 +4,14 @@ Byte layouts for everything that crosses the Bluetooth link, and the merge
 rules for controller state. Pure functions over byte slices: no I/O, no state
 that outlives a call.
 
-Status: implemented as `crates/ds5-protocol`. This document is the
-specification it is checked against, taken from a module-by-module reading of
-the DS5Dongle firmware's `dualsense_output.c` and `dualsense_parser.c`, which
-were verified on real hardware.
+Status: implemented as `crates/ds5-protocol`. Real-controller captures and
+qualified report vectors are the source of truth. Community firmware, including
+DS5Dongle's `dualsense_output.c` and `dualsense_parser.c`, corroborates private
+fields only where it agrees with those measurements.
 
-Every layout here cites the firmware. That is not ceremony: a report the
-controller does not accept looks exactly like one it does — no error, no log,
-nothing happening — so the only way to be right is to match the bytes of an
-implementation known to work.
+A controller gives no useful error for a rejected report, so each layout needs
+more than an implementation guess: captured bytes, a qualified hardware result,
+or both.
 
 ## Reports are tagged blocks, not fixed structs
 

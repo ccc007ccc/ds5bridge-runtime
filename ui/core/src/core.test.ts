@@ -8,6 +8,7 @@ import enUS from "./locales/en-US.json" with { type: "json" };
 import zhCN from "./locales/zh-CN.json" with { type: "json" };
 import {
   DEFAULT_AUDIO_STATUS,
+  DEFAULT_CONTROLLER_STATUS,
   DEFAULT_INPUT_STATUS,
   PROTOCOL_VERSION,
   type Status,
@@ -373,6 +374,7 @@ describe("format", () => {
       state: "blocked",
       reason: "access is granted by membership of input",
       input: DEFAULT_INPUT_STATUS,
+      controller: DEFAULT_CONTROLLER_STATUS,
       audio: DEFAULT_AUDIO_STATUS,
     });
     expect(advice).toContain("input");

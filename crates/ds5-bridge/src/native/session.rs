@@ -1,13 +1,13 @@
 //! One controller-to-composite Stage 8 session.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{ffi::OsStr, path::Path, process::Command};
 
-use ds5_audio::{Audio, AudioHandle};
+use ds5_audio::{Audio, AudioHandle, AudioOutputRoute, MicrophoneSource};
 use ds5_gadget_hid::functionfs::{Error as FunctionFsError, Event};
 use ds5_hidraw::HidRaw;
 use ds5_telemetry::Metrics;
@@ -27,11 +27,60 @@ const WIRED_OUTPUT_ID: u8 = 0x02;
 const WIRED_JACK_OFFSET: usize = 54;
 const UAC_STATE_DEVICE: &str = "/dev/ds5bridge-uac-state";
 const INPUT_QUEUE_DEPTH: usize = 4;
+const STICK_ACTIVITY_DEADZONE: u8 = 20;
+const TRIGGER_ACTIVITY_DEADZONE: u8 = 8;
+
+struct ActivityClock {
+    started: Instant,
+    last_ns: AtomicU64,
+}
+
+impl ActivityClock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn observe(&self, report: &[u8]) {
+        if input_has_user_activity(report) {
+            self.last_ns
+                .store(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn idle_for(&self) -> Duration {
+        let now = self.started.elapsed();
+        now.saturating_sub(Duration::from_nanos(self.last_ns.load(Ordering::Relaxed)))
+    }
+}
+
+fn input_has_user_activity(report: &[u8]) -> bool {
+    if report.len() != WIRED_INPUT_LENGTH || report.first() != Some(&WIRED_INPUT_ID) {
+        return false;
+    }
+
+    let stick_active = report[1..=4]
+        .iter()
+        .any(|value| value.abs_diff(128) > STICK_ACTIVITY_DEADZONE);
+    let trigger_active =
+        report[5] > TRIGGER_ACTIVITY_DEADZONE || report[6] > TRIGGER_ACTIVITY_DEADZONE;
+    let buttons_active = report[8] != 0x08 || report[9] != 0 || report[10] & 0xF7 != 0;
+    let touch_active = report[33] & 0x80 == 0 || report[37] & 0x80 == 0;
+
+    stick_active || trigger_active || buttons_active || touch_active
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Options {
-    pub speaker: bool,
+    pub output_route: AudioOutputRoute,
+    pub haptics: bool,
+    pub haptics_gain_percent: u16,
     pub microphone: bool,
+    pub microphone_source: MicrophoneSource,
+    pub speaker_hardware_gain: u8,
+    pub trigger_feedback_reduction: u8,
     pub buffer_len: u8,
     pub interval_us: u32,
     pub hid_poll_mode: ds5_usb::HidPollMode,
@@ -41,8 +90,13 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            speaker: true,
-            microphone: true,
+            output_route: AudioOutputRoute::Auto,
+            haptics: true,
+            haptics_gain_percent: ds5_audio::MIN_HAPTICS_GAIN_PERCENT,
+            microphone: false,
+            microphone_source: MicrophoneSource::Auto,
+            speaker_hardware_gain: 0,
+            trigger_feedback_reduction: 0,
             buffer_len: ds5_audio::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: ds5_audio::DEFAULT_AUDIO_INTERVAL_US,
             hid_poll_mode: ds5_usb::DEFAULT_HID_POLL_MODE,
@@ -207,6 +261,7 @@ pub struct NativeSession {
     real_mac: String,
     virtual_mac: String,
     unavailable_features: Vec<u8>,
+    activity: Arc<ActivityClock>,
 }
 
 struct PreparedSession {
@@ -271,8 +326,9 @@ impl NativeSession {
         ds5_diagnostic::record(
             "native",
             format_args!(
-                "start speaker={} mic={} buffer_len={} interval_us={} hid_poll_mode={} sony_identity={} external_claim={}",
-                options.speaker,
+                "start output_route={} haptics={} mic={} buffer_len={} interval_us={} hid_poll_mode={} sony_identity={} external_claim={}",
+                options.output_route.as_str(),
+                options.haptics,
                 options.microphone,
                 options.buffer_len,
                 options.interval_us,
@@ -398,6 +454,7 @@ impl NativeSession {
             virtual_mac,
             unavailable_features,
         } = prepared;
+        let activity = Arc::new(ActivityClock::new());
         let mut session = Self {
             stop: Arc::new(AtomicBool::new(false)),
             usb_enabled: Arc::new(AtomicBool::new(false)),
@@ -411,6 +468,7 @@ impl NativeSession {
             real_mac,
             virtual_mac,
             unavailable_features,
+            activity,
         };
         let startup = (|| -> Result<()> {
             session
@@ -446,19 +504,35 @@ impl NativeSession {
                     "an audio worker stopped during startup".into()
                 })));
             }
-            audio.set_speaker(options.speaker);
+            audio.set_output_route(options.output_route);
+            audio.set_haptics(options.haptics);
+            audio.set_haptics_gain(options.haptics_gain_percent);
+            audio.set_microphone_source(options.microphone_source);
             audio.set_mic(options.microphone);
+            audio.set_speaker_hardware_gain(options.speaker_hardware_gain);
+            audio.set_trigger_feedback_reduction(options.trigger_feedback_reduction);
             audio.set_trim(options.trim);
             audio.set_buffer_len(options.buffer_len);
-            audio.set_audio_interval(options.interval_us.clamp(15_000, 30_000));
+            audio.set_audio_interval(options.interval_us.clamp(
+                ds5_audio::MIN_AUDIO_INTERVAL_US,
+                ds5_audio::MAX_AUDIO_INTERVAL_US,
+            ));
             ds5_diagnostic::record(
                 "native",
                 format_args!(
-                    "audio_configured speaker={} mic={} buffer_len={} interval_us={}",
-                    options.speaker,
+                    "audio_configured output_route={} haptics={} haptics_gain={} mic={} mic_source={} speaker_hardware_gain={} trigger_feedback_reduction={} buffer_len={} interval_us={}",
+                    options.output_route.as_str(),
+                    options.haptics,
+                    options.haptics_gain_percent,
                     options.microphone,
+                    options.microphone_source.as_str(),
+                    options.speaker_hardware_gain,
+                    options.trigger_feedback_reduction,
                     options.buffer_len,
-                    options.interval_us.clamp(15_000, 30_000)
+                    options.interval_us.clamp(
+                        ds5_audio::MIN_AUDIO_INTERVAL_US,
+                        ds5_audio::MAX_AUDIO_INTERVAL_US
+                    )
                 ),
             );
             let transport = session
@@ -529,6 +603,7 @@ impl NativeSession {
         let input_mailbox = Arc::new(InputMailbox::new());
         let input_reader_mailbox = Arc::clone(&input_mailbox);
         let input_started = Instant::now();
+        let input_activity = Arc::clone(&self.activity);
         let uac_handle = handle.clone();
 
         self.spawn("FunctionFS control", move |stop| {
@@ -547,6 +622,7 @@ impl NativeSession {
                 shared,
                 input_reader_metrics,
                 input_started,
+                input_activity,
                 stop,
             )
         })?;
@@ -612,15 +688,44 @@ impl NativeSession {
         &self.unavailable_features
     }
 
-    pub fn set_audio(&self, speaker: Option<bool>, microphone: Option<bool>) {
+    pub fn idle_for(&self) -> Duration {
+        self.activity.idle_for()
+    }
+
+    pub fn set_audio(
+        &self,
+        output_route: Option<AudioOutputRoute>,
+        haptics: Option<bool>,
+        microphone: Option<bool>,
+        microphone_source: Option<MicrophoneSource>,
+    ) {
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
-        if let Some(enabled) = speaker {
-            audio.set_speaker(enabled);
+        if let Some(route) = output_route {
+            audio.set_output_route(route);
+        }
+        if let Some(enabled) = haptics {
+            audio.set_haptics(enabled);
+        }
+        if let Some(source) = microphone_source {
+            audio.set_microphone_source(source);
         }
         if let Some(enabled) = microphone {
             audio.set_mic(enabled);
+        }
+    }
+
+    pub fn set_haptics_gain(&self, percent: u16) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.set_haptics_gain(percent);
+        }
+    }
+
+    pub fn set_controller_tuning(&self, speaker_hardware_gain: u8, trigger_reduction: u8) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.set_speaker_hardware_gain(speaker_hardware_gain);
+            audio.set_trigger_feedback_reduction(trigger_reduction);
         }
     }
 
@@ -632,7 +737,10 @@ impl NativeSession {
 
     pub fn set_audio_interval(&self, micros: u32) {
         if let Some(audio) = self.audio.as_ref() {
-            audio.set_audio_interval(micros.clamp(15_000, 30_000));
+            audio.set_audio_interval(micros.clamp(
+                ds5_audio::MIN_AUDIO_INTERVAL_US,
+                ds5_audio::MAX_AUDIO_INTERVAL_US,
+            ));
         }
     }
 
@@ -917,6 +1025,7 @@ fn run_input_reader(
     shared: Arc<ds5_audio::Shared>,
     metrics: Arc<Metrics>,
     started: Instant,
+    activity: Arc<ActivityClock>,
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let mut report = [0u8; ds5_hidraw::MAX_REPORT];
@@ -931,6 +1040,7 @@ fn run_input_reader(
             Err(error) => return Err(error.to_string()),
         };
         let arrival = started.elapsed().as_nanos() as u64;
+        activity.observe(&report[..length]);
         match mailbox.publish(&report[..length], arrival) {
             Some(dropped) => window_dropped += u64::from(dropped),
             None => {
@@ -1104,6 +1214,48 @@ mod tests {
     fn one_controller_is_selected_without_rewriting_its_address() {
         let selected = exactly_one(vec![controller("7c:66:ef:4c:62:97")]).unwrap();
         assert_eq!(selected.address, "7c:66:ef:4c:62:97");
+    }
+
+    fn neutral_input() -> [u8; WIRED_INPUT_LENGTH] {
+        let mut report = [0u8; WIRED_INPUT_LENGTH];
+        report[0] = WIRED_INPUT_ID;
+        report[1..=4].fill(128);
+        report[8] = 0x08;
+        report[33] = 0x80;
+        report[37] = 0x80;
+        report
+    }
+
+    #[test]
+    fn sensor_noise_and_sequence_changes_do_not_count_as_user_activity() {
+        let mut report = neutral_input();
+        report[7] = 99;
+        report[16..=31].fill(0x7F);
+        assert!(!input_has_user_activity(&report));
+    }
+
+    #[test]
+    fn controls_and_active_touch_count_as_user_activity() {
+        let mut report = neutral_input();
+        report[1] = 160;
+        assert!(input_has_user_activity(&report));
+
+        report = neutral_input();
+        report[9] = 0x10;
+        assert!(input_has_user_activity(&report));
+
+        report = neutral_input();
+        report[33] = 0x01;
+        assert!(input_has_user_activity(&report));
+    }
+
+    #[test]
+    fn small_stick_and_trigger_noise_stays_inside_the_idle_deadzone() {
+        let mut report = neutral_input();
+        report[1] = 128 - STICK_ACTIVITY_DEADZONE;
+        report[4] = 128 + STICK_ACTIVITY_DEADZONE;
+        report[5] = TRIGGER_ACTIVITY_DEADZONE;
+        assert!(!input_has_user_activity(&report));
     }
 
     #[test]

@@ -19,8 +19,9 @@ nothing in it that can disagree with the desktop side.
 
 ## Transport
 
-`/run/ds5bridge/control.sock`, `SOCK_STREAM`, owner root, mode `0660`, group
-chosen at install time so the desktop user can connect without being root.
+`/run/ds5bridge/control.sock`, `SOCK_STREAM`, mode `0600`, owned by the active
+desktop-session uid. If no unambiguous desktop session can be found, it remains
+root-owned instead of widening access.
 
 `/run` because the daemon already writes its udev rule there and neither should
 survive a reboot. A socket in `/run` also disappears if the daemon dies, so a
@@ -39,11 +40,14 @@ small; the hot path never touches this socket, so the parsing cost is irrelevant
 {"id": 2, "method": "subscribe", "params": {"hz": 10}}
 {"id": 3, "method": "bridge.start"}
 {"id": 4, "method": "bridge.stop"}
-{"id": 5, "method": "audio.set", "params": {"speaker": true, "mic": false}}
+{"id": 5, "method": "audio.set", "params": {"output_route": "auto", "haptics": true, "mic": false, "microphone_source": "auto"}}
 {"id": 6, "method": "input.poll", "params": {"mode": "realtime"}}
 {"id": 7, "method": "audio.buffer", "params": {"len": 96}}
 {"id": 8, "method": "audio.pace", "params": {"interval_us": 21333}}
 {"id": 9, "method": "audio.trim", "params": {"haptics_left_mb": 0}}
+{"id": 10, "method": "audio.haptics_gain", "params": {"percent": 125}}
+{"id": 11, "method": "controller.tuning", "params": {"speaker_hardware_gain": 0, "trigger_feedback_reduction": 0}}
+{"id": 12, "method": "controller.idle_disconnect", "params": {"minutes": 0}}
 ```
 
 ### Responses and events
@@ -83,10 +87,24 @@ Status distinguishes states that need different actions from the user:
 | `blocked` | cannot proceed safely, with the exact reason |
 
 Status also carries the effective input delivery mode and its accepted choices,
-plus every runtime audio setting. `input.poll` accepts only `250`, `500` or
-`realtime`; an invalid value or failed kernel write leaves the previous setting unchanged.
-Buffer, report pace and five calibration trims apply to the active session
-without restarting it.
+plus every runtime controller and audio setting with the daemon-accepted bounds.
+`input.poll` accepts only `250`, `500` or `realtime`; an invalid value or failed
+kernel write leaves the previous setting unchanged. Output and microphone
+routes, independent haptics, haptics gain, controller hardware gain, trigger
+feedback reduction, idle disconnect, buffer, report pace and five calibration
+trims all apply to an active session without USB re-enumeration.
+
+Idle disconnect asks the normal BlueZ command client (`bluetoothctl`) to
+disconnect only the active controller's exact Bluetooth address. It is an
+optional runtime dependency: when unavailable or unsuccessful the daemon
+reports the failure and leaves host power state and every other Bluetooth
+device untouched.
+
+The values are global daemon settings, not front-end preferences. They are
+persisted atomically in `/var/lib/ds5bridge/settings.json` with mode `0600`, so
+Decky and the desktop application read and change the same state and a daemon
+restart restores it. An unsupported or malformed file is preserved and rejected
+rather than partially applied.
 
 `blocked` covers any condition where guessing would be unsafe: ambiguous
 controller selection, an access policy the bridge will not override, a foreign
@@ -115,9 +133,11 @@ does not understand says so plainly rather than rendering a broken panel; this
 matters because the Decky plugin and the daemon are packaged separately and can
 be updated independently.
 
-Protocol version 5 replaces the ambiguous numeric 1000 Hz tier with explicit
-realtime fresh-report delivery. It is an intentional compatibility break: an
-older UI reports the mismatch instead of presenting a false sampling rate.
+Protocol version 6 adds complete controller/audio tuning, route selection and
+idle-disconnect status. It retains the version 5 definition of `realtime` as
+fresh-report delivery rather than a claimed 1000 Hz radio rate. This is an
+intentional compatibility break: an older UI reports the mismatch instead of
+silently omitting controls or presenting stale state.
 
 ## Decisions the implementation closed
 

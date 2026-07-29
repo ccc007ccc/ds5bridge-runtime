@@ -16,7 +16,7 @@ use ds5_telemetry::{LinkQuality, Snapshot};
 /// The daemon and the plugin are packaged separately and updated independently,
 /// so a front end must be able to recognise a daemon it cannot talk to and say
 /// so, rather than rendering a panel full of blanks.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Fastest telemetry a client can subscribe to.
 ///
@@ -118,6 +118,7 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime_ms: Option<u64>,
     pub input: InputStatus,
+    pub controller: ControllerStatus,
     /// Native USB always exposes UAC alongside HID.
     pub audio: AudioStatus,
 }
@@ -137,19 +138,59 @@ impl InputStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct ControllerStatus {
+    /// Zero leaves the latest game-owned value untouched.
+    pub trigger_feedback_reduction: u8,
+    pub trigger_feedback_reduction_max: u8,
+    /// Zero disables automatic idle disconnection.
+    pub idle_disconnect_minutes: u16,
+    pub idle_disconnect_min_minutes: u16,
+    pub idle_disconnect_max_minutes: u16,
+    pub idle_disconnect_step_minutes: u16,
+}
+
+impl ControllerStatus {
+    pub fn from_state(state: &AudioState, idle_disconnect_minutes: u16) -> Self {
+        Self {
+            trigger_feedback_reduction: state.trigger_feedback_reduction,
+            trigger_feedback_reduction_max: ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION,
+            idle_disconnect_minutes,
+            idle_disconnect_min_minutes: ds5_bridge::MIN_IDLE_DISCONNECT_MINUTES,
+            idle_disconnect_max_minutes: ds5_bridge::MAX_IDLE_DISCONNECT_MINUTES,
+            idle_disconnect_step_minutes: ds5_bridge::IDLE_DISCONNECT_STEP_MINUTES,
+        }
+    }
+}
+
 /// Runtime choices for the mandatory native USB audio path.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioStatus {
-    pub speaker: bool,
+    pub output_route: &'static str,
+    pub output_route_choices: [&'static str; 4],
+    pub haptics: bool,
+    pub haptics_gain_percent: u16,
+    pub haptics_gain_min_percent: u16,
+    pub haptics_gain_max_percent: u16,
+    pub haptics_gain_step_percent: u16,
     pub mic: bool,
+    pub microphone_source: &'static str,
+    pub microphone_source_choices: [&'static str; 4],
+    /// Zero leaves the latest game-owned value untouched.
+    pub speaker_hardware_gain: u8,
+    pub speaker_hardware_gain_max: u8,
     /// How much the controller is asked to buffer. Reported because it is the
     /// one audio setting the user is expected to tune by ear, and a front end
     /// cannot show a slider for a value it cannot read back.
     pub buffer_len: u8,
+    pub buffer_len_min: u8,
+    pub buffer_len_max: u8,
     /// Microseconds between audio reports. Exposed because the controller's
     /// true consumption rate has never been verified against hardware, so it
     /// is tuned by ear rather than asserted.
     pub interval_us: u32,
+    pub interval_us_min: u32,
+    pub interval_us_max: u32,
     /// Optional DS5Bridge calibration. These integer millibel values are not
     /// the native UAC volume controls; every zero is 0 dB / exact 1.0x.
     pub trim: AudioTrimStatus,
@@ -185,10 +226,24 @@ impl From<AudioTrim> for AudioTrimStatus {
 impl AudioStatus {
     pub fn from_state(state: &AudioState) -> Self {
         AudioStatus {
-            speaker: state.speaker,
+            output_route: state.output_route.as_str(),
+            output_route_choices: ["auto", "builtin", "headset", "off"],
+            haptics: state.haptics,
+            haptics_gain_percent: state.haptics_gain_percent,
+            haptics_gain_min_percent: ds5_bridge::MIN_HAPTICS_GAIN_PERCENT,
+            haptics_gain_max_percent: ds5_bridge::MAX_HAPTICS_GAIN_PERCENT,
+            haptics_gain_step_percent: ds5_bridge::HAPTICS_GAIN_STEP_PERCENT,
             mic: state.mic,
+            microphone_source: state.microphone_source.as_str(),
+            microphone_source_choices: ["auto", "builtin", "headset", "off"],
+            speaker_hardware_gain: state.speaker_hardware_gain,
+            speaker_hardware_gain_max: ds5_bridge::MAX_SPEAKER_HARDWARE_GAIN,
             buffer_len: state.buffer_len,
+            buffer_len_min: ds5_bridge::MIN_AUDIO_BUFFER_LEN,
+            buffer_len_max: ds5_bridge::MAX_AUDIO_BUFFER_LEN,
             interval_us: state.interval_us,
+            interval_us_min: ds5_bridge::MIN_AUDIO_INTERVAL_US,
+            interval_us_max: ds5_bridge::MAX_AUDIO_INTERVAL_US,
             trim: state.trim.into(),
         }
     }
@@ -199,6 +254,7 @@ impl Status {
         state: &State,
         uptime_ms: Option<u64>,
         input: InputStatus,
+        controller: ControllerStatus,
         audio: AudioStatus,
     ) -> Self {
         let mut status = Status {
@@ -209,6 +265,7 @@ impl Status {
             reason: None,
             uptime_ms,
             input,
+            controller,
             audio,
         };
         match state {
@@ -346,6 +403,7 @@ mod tests {
             &State::NoController,
             None,
             InputStatus::from_mode(ds5_bridge::DEFAULT_HID_POLL_MODE),
+            ControllerStatus::from_state(&audio_state(), 0),
             AudioStatus::from_state(&audio_state()),
         ))
         .unwrap();
@@ -363,6 +421,7 @@ mod tests {
             &state,
             None,
             InputStatus::from_mode(ds5_bridge::DEFAULT_HID_POLL_MODE),
+            ControllerStatus::from_state(&audio_state(), 0),
             AudioStatus::from_state(&audio_state()),
         ))
         .unwrap();
@@ -375,12 +434,20 @@ mod tests {
         let state = AudioState {
             buffer_len: 96,
             interval_us: ds5_bridge::DEFAULT_AUDIO_INTERVAL_US,
-            speaker: true,
+            output_route: ds5_bridge::AudioOutputRoute::Headset,
+            haptics: true,
+            haptics_gain_percent: 125,
             mic: true,
+            microphone_source: ds5_bridge::MicrophoneSource::BuiltIn,
+            speaker_hardware_gain: 4,
+            trigger_feedback_reduction: 3,
             trim: AudioTrim::UNITY,
         };
         let status = AudioStatus::from_state(&state);
         assert!(status.mic);
+        assert_eq!(status.output_route, "headset");
+        assert_eq!(status.haptics_gain_percent, 125);
+        assert_eq!(status.microphone_source, "builtin");
         assert_eq!(status.trim.speaker_left_mb, 0);
         assert_eq!(status.trim.min_mb, ds5_bridge::MIN_TRIM_MILLIBELS);
         assert_eq!(status.trim.max_mb, ds5_bridge::MAX_TRIM_MILLIBELS);
@@ -390,8 +457,13 @@ mod tests {
         AudioState {
             buffer_len: 96,
             interval_us: ds5_bridge::DEFAULT_AUDIO_INTERVAL_US,
-            speaker: true,
+            output_route: ds5_bridge::AudioOutputRoute::Auto,
+            haptics: true,
+            haptics_gain_percent: ds5_bridge::MIN_HAPTICS_GAIN_PERCENT,
             mic: false,
+            microphone_source: ds5_bridge::MicrophoneSource::Auto,
+            speaker_hardware_gain: 0,
+            trigger_feedback_reduction: 0,
             trim: AudioTrim::UNITY,
         }
     }

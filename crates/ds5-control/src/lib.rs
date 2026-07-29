@@ -11,6 +11,7 @@
 
 pub mod message;
 pub mod server;
+pub mod settings;
 
 pub use message::{
     ApiError, Event, InputStatus, Request, Response, Status, Telemetry, DEFAULT_SUBSCRIBE_HZ,

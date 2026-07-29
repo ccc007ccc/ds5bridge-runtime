@@ -1,6 +1,6 @@
 //! Own the native USB bridge lifecycle and the reconnect-safe hooked claim.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use ds5_telemetry::Metrics;
 use crate::native::gadget::{GadgetPaths, NativeGadget};
 use crate::native::session::{NativeSession, Options as NativeOptions};
 use crate::native::{discover_hooked, sony_identity_token, SonyIdentityAuthorization};
-use crate::{AudioTrim, Error, Result, State};
+use crate::{AudioOutputRoute, AudioTrim, Error, MicrophoneSource, Result, State};
 
 struct Running {
     session: NativeSession,
@@ -36,16 +36,27 @@ enum Phase {
 pub struct AudioState {
     pub buffer_len: u8,
     pub interval_us: u32,
-    pub speaker: bool,
+    pub output_route: AudioOutputRoute,
+    pub haptics: bool,
+    pub haptics_gain_percent: u16,
     pub mic: bool,
+    pub microphone_source: MicrophoneSource,
+    pub speaker_hardware_gain: u8,
+    pub trigger_feedback_reduction: u8,
     pub trim: AudioTrim,
 }
 
 pub struct Supervisor {
     phase: Mutex<Phase>,
     metrics: Arc<Metrics>,
-    speaker_wanted: AtomicBool,
+    output_route: AtomicU8,
+    haptics_wanted: AtomicBool,
+    haptics_gain_percent: AtomicU16,
     mic_wanted: AtomicBool,
+    microphone_source: AtomicU8,
+    speaker_hardware_gain: AtomicU8,
+    trigger_feedback_reduction: AtomicU8,
+    idle_disconnect_minutes: AtomicU16,
     buffer_len: AtomicU8,
     audio_interval: AtomicU32,
     hid_poll_mode: AtomicU8,
@@ -65,8 +76,14 @@ impl Supervisor {
         Self {
             phase: Mutex::new(Phase::Idle),
             metrics,
-            speaker_wanted: AtomicBool::new(true),
+            output_route: AtomicU8::new(AudioOutputRoute::Auto.code()),
+            haptics_wanted: AtomicBool::new(true),
+            haptics_gain_percent: AtomicU16::new(ds5_audio::MIN_HAPTICS_GAIN_PERCENT),
             mic_wanted: AtomicBool::new(false),
+            microphone_source: AtomicU8::new(MicrophoneSource::Auto.code()),
+            speaker_hardware_gain: AtomicU8::new(0),
+            trigger_feedback_reduction: AtomicU8::new(0),
+            idle_disconnect_minutes: AtomicU16::new(0),
             buffer_len: AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
             audio_interval: AtomicU32::new(ds5_audio::DEFAULT_AUDIO_INTERVAL_US),
             hid_poll_mode: AtomicU8::new(ds5_usb::DEFAULT_HID_POLL_MODE.code()),
@@ -187,26 +204,107 @@ impl Supervisor {
         Ok(true)
     }
 
-    pub fn set_audio(&self, speaker: Option<bool>, mic: Option<bool>) {
-        if let Some(value) = speaker {
-            self.speaker_wanted.store(value, Ordering::Relaxed);
+    pub fn set_audio(
+        &self,
+        output_route: Option<AudioOutputRoute>,
+        haptics: Option<bool>,
+        mic: Option<bool>,
+        microphone_source: Option<MicrophoneSource>,
+    ) {
+        if let Some(value) = output_route {
+            self.output_route.store(value.code(), Ordering::Relaxed);
+        }
+        if let Some(value) = haptics {
+            self.haptics_wanted.store(value, Ordering::Relaxed);
         }
         if let Some(value) = mic {
             self.mic_wanted.store(value, Ordering::Relaxed);
         }
+        if let Some(value) = microphone_source {
+            self.microphone_source
+                .store(value.code(), Ordering::Relaxed);
+        }
         if let Phase::Active(running) = &*self.lock() {
-            running.session.set_audio(speaker, mic);
+            running
+                .session
+                .set_audio(output_route, haptics, mic, microphone_source);
         }
         ds5_diagnostic::record(
             "supervisor",
             format_args!(
-                "audio_set speaker={:?} mic={:?} effective_speaker={} effective_mic={}",
-                speaker,
+                "audio_set output_route={:?} haptics={:?} mic={:?} mic_source={:?} effective_output_route={} effective_haptics={} effective_mic={} effective_mic_source={}",
+                output_route,
+                haptics,
                 mic,
-                self.speaker_wanted.load(Ordering::Relaxed),
-                self.mic_wanted.load(Ordering::Relaxed)
+                microphone_source,
+                self.audio_output_route().as_str(),
+                self.haptics_wanted.load(Ordering::Relaxed),
+                self.mic_wanted.load(Ordering::Relaxed),
+                self.microphone_source().as_str()
             ),
         );
+    }
+
+    pub fn audio_output_route(&self) -> AudioOutputRoute {
+        AudioOutputRoute::from_code(self.output_route.load(Ordering::Relaxed))
+            .expect("the supervisor stores only valid audio output routes")
+    }
+
+    pub fn microphone_source(&self) -> MicrophoneSource {
+        MicrophoneSource::from_code(self.microphone_source.load(Ordering::Relaxed))
+            .expect("the supervisor stores only valid microphone sources")
+    }
+
+    pub fn set_haptics_gain(&self, percent: u16) {
+        let percent = percent.clamp(
+            ds5_audio::MIN_HAPTICS_GAIN_PERCENT,
+            ds5_audio::MAX_HAPTICS_GAIN_PERCENT,
+        );
+        self.haptics_gain_percent.store(percent, Ordering::Relaxed);
+        if let Phase::Active(running) = &*self.lock() {
+            running.session.set_haptics_gain(percent);
+        }
+    }
+
+    pub fn set_controller_tuning(&self, speaker_gain: u8, trigger_reduction: u8) {
+        let speaker_gain = speaker_gain.min(ds5_audio::MAX_SPEAKER_HARDWARE_GAIN);
+        let trigger_reduction = trigger_reduction.min(ds5_audio::MAX_TRIGGER_FEEDBACK_REDUCTION);
+        self.speaker_hardware_gain
+            .store(speaker_gain, Ordering::Relaxed);
+        self.trigger_feedback_reduction
+            .store(trigger_reduction, Ordering::Relaxed);
+        if let Phase::Active(running) = &*self.lock() {
+            running
+                .session
+                .set_controller_tuning(speaker_gain, trigger_reduction);
+        }
+    }
+
+    pub fn set_idle_disconnect_minutes(&self, minutes: u16) {
+        self.idle_disconnect_minutes.store(
+            minutes.min(crate::MAX_IDLE_DISCONNECT_MINUTES),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn idle_disconnect_minutes(&self) -> u16 {
+        self.idle_disconnect_minutes.load(Ordering::Relaxed)
+    }
+
+    /// Address of the active controller once the configured input-idle period
+    /// has elapsed. This is read-only: the daemon owns the BlueZ disconnect so
+    /// the session can fail and follow the ordinary reconnect-safe teardown.
+    pub fn idle_disconnect_due(&self) -> Option<String> {
+        let minutes = self.idle_disconnect_minutes();
+        if minutes == 0 {
+            return None;
+        }
+        let timeout = std::time::Duration::from_secs(u64::from(minutes) * 60);
+        let phase = self.lock();
+        let Phase::Active(running) = &*phase else {
+            return None;
+        };
+        (running.session.idle_for() >= timeout).then(|| running.session.real_mac().to_owned())
     }
 
     pub fn self_test(&self, tone_ms: Option<u32>, rumble_ms: Option<u32>, strength: u8) -> bool {
@@ -229,7 +327,10 @@ impl Supervisor {
     }
 
     pub fn set_audio_interval(&self, micros: u32) {
-        let micros = micros.clamp(15_000, 30_000);
+        let micros = micros.clamp(
+            ds5_audio::MIN_AUDIO_INTERVAL_US,
+            ds5_audio::MAX_AUDIO_INTERVAL_US,
+        );
         self.audio_interval.store(micros, Ordering::Relaxed);
         if let Phase::Active(running) = &*self.lock() {
             running.session.set_audio_interval(micros);
@@ -276,8 +377,13 @@ impl Supervisor {
         AudioState {
             buffer_len: self.buffer_len.load(Ordering::Relaxed),
             interval_us: self.audio_interval.load(Ordering::Relaxed),
-            speaker: self.speaker_wanted.load(Ordering::Relaxed),
+            output_route: self.audio_output_route(),
+            haptics: self.haptics_wanted.load(Ordering::Relaxed),
+            haptics_gain_percent: self.haptics_gain_percent.load(Ordering::Relaxed),
             mic: self.mic_wanted.load(Ordering::Relaxed),
+            microphone_source: self.microphone_source(),
+            speaker_hardware_gain: self.speaker_hardware_gain.load(Ordering::Relaxed),
+            trigger_feedback_reduction: self.trigger_feedback_reduction.load(Ordering::Relaxed),
             trim: self.audio_trim(),
         }
     }
@@ -403,8 +509,13 @@ impl Supervisor {
 
     fn build(&self, address: &str) -> Result<Running> {
         let options = NativeOptions {
-            speaker: self.speaker_wanted.load(Ordering::Relaxed),
+            output_route: self.audio_output_route(),
+            haptics: self.haptics_wanted.load(Ordering::Relaxed),
+            haptics_gain_percent: self.haptics_gain_percent.load(Ordering::Relaxed),
             microphone: self.mic_wanted.load(Ordering::Relaxed),
+            microphone_source: self.microphone_source(),
+            speaker_hardware_gain: self.speaker_hardware_gain.load(Ordering::Relaxed),
+            trigger_feedback_reduction: self.trigger_feedback_reduction.load(Ordering::Relaxed),
             buffer_len: self.buffer_len.load(Ordering::Relaxed),
             interval_us: self.audio_interval.load(Ordering::Relaxed),
             hid_poll_mode: self.hid_poll_mode(),
@@ -413,9 +524,14 @@ impl Supervisor {
         ds5_diagnostic::record(
             "supervisor",
             format_args!(
-                "build address={address} speaker={} mic={} buffer_len={} interval_us={} hid_poll_mode={} trim={:?}",
-                options.speaker,
+                "build address={address} output_route={} haptics={} haptics_gain={} mic={} mic_source={} speaker_hardware_gain={} trigger_feedback_reduction={} buffer_len={} interval_us={} hid_poll_mode={} trim={:?}",
+                options.output_route.as_str(),
+                options.haptics,
+                options.haptics_gain_percent,
                 options.microphone,
+                options.microphone_source.as_str(),
+                options.speaker_hardware_gain,
+                options.trigger_feedback_reduction,
                 options.buffer_len,
                 options.interval_us,
                 options.hid_poll_mode,

@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 export type BridgeState =
   | "no_controller"
@@ -25,6 +25,7 @@ export interface Status {
   reason?: string;
   uptime_ms?: number;
   input: InputStatus;
+  controller: ControllerStatus;
   /** Native USB always exposes UAC alongside HID. */
   audio: AudioStatus;
 }
@@ -41,6 +42,26 @@ export const DEFAULT_INPUT_STATUS: InputStatus = {
   poll_mode_choices: ["250", "500", "realtime"],
 };
 
+export interface ControllerStatus {
+  /** Zero preserves the latest value requested by the game. */
+  trigger_feedback_reduction: number;
+  trigger_feedback_reduction_max: number;
+  /** Zero disables idle disconnection. */
+  idle_disconnect_minutes: number;
+  idle_disconnect_min_minutes: number;
+  idle_disconnect_max_minutes: number;
+  idle_disconnect_step_minutes: number;
+}
+
+export const DEFAULT_CONTROLLER_STATUS: ControllerStatus = {
+  trigger_feedback_reduction: 0,
+  trigger_feedback_reduction_max: 10,
+  idle_disconnect_minutes: 0,
+  idle_disconnect_min_minutes: 0,
+  idle_disconnect_max_minutes: 60,
+  idle_disconnect_step_minutes: 1,
+};
+
 /** Runtime choices for the mandatory native USB audio path. */
 export interface AudioStatus {
   /**
@@ -52,12 +73,30 @@ export interface AudioStatus {
    * thing being judged.
    */
   buffer_len: number;
-  speaker: boolean;
+  buffer_len_min: number;
+  buffer_len_max: number;
+  output_route: AudioOutputRoute;
+  output_route_choices: AudioOutputRoute[];
+  haptics: boolean;
+  haptics_gain_percent: number;
+  haptics_gain_min_percent: number;
+  haptics_gain_max_percent: number;
+  haptics_gain_step_percent: number;
   mic: boolean;
+  microphone_source: MicrophoneSource;
+  microphone_source_choices: MicrophoneSource[];
+  /** Zero lets the game's latest value pass through unchanged. */
+  speaker_hardware_gain: number;
+  speaker_hardware_gain_max: number;
   interval_us: number;
+  interval_us_min: number;
+  interval_us_max: number;
   /** Optional DS5Bridge calibration; zero mB is exact 0 dB / 1.0x. */
   trim: AudioTrimStatus;
 }
+
+export type AudioOutputRoute = "auto" | "builtin" | "headset" | "off";
+export type MicrophoneSource = "auto" | "builtin" | "headset" | "off";
 
 /** 1 millibel (mB) is 0.01 dB. */
 export interface AudioTrimStatus {
@@ -74,9 +113,23 @@ export interface AudioTrimStatus {
 /** Placeholder until the daemon's first status arrives. */
 export const DEFAULT_AUDIO_STATUS: AudioStatus = {
   buffer_len: 96,
+  buffer_len_min: 16,
+  buffer_len_max: 255,
   interval_us: 21_333,
-  speaker: true,
+  interval_us_min: 15_000,
+  interval_us_max: 30_000,
+  output_route: "auto",
+  output_route_choices: ["auto", "builtin", "headset", "off"],
+  haptics: true,
+  haptics_gain_percent: 100,
+  haptics_gain_min_percent: 100,
+  haptics_gain_max_percent: 200,
+  haptics_gain_step_percent: 5,
   mic: false,
+  microphone_source: "auto",
+  microphone_source_choices: ["auto", "builtin", "headset", "off"],
+  speaker_hardware_gain: 0,
+  speaker_hardware_gain_max: 7,
   trim: {
     speaker_left_mb: 0,
     speaker_right_mb: 0,

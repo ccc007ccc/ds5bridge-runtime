@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_AUDIO_STATUS,
+  DEFAULT_CONTROLLER_STATUS,
   DEFAULT_INPUT_STATUS,
   PROTOCOL_VERSION,
   setLocale,
@@ -18,6 +19,7 @@ import {
   LiveNumbers,
   StatusHeader,
   AudioSection,
+  ControllerSection,
   InputSection,
 } from "./panel.js";
 import { BridgePanel } from "./bridgePanel.js";
@@ -43,6 +45,7 @@ const bridged: Status = {
   virtual_mac: "a2:fa:9c:35:29:6f",
   uptime_ms: 125_000,
   input: DEFAULT_INPUT_STATUS,
+  controller: DEFAULT_CONTROLLER_STATUS,
   audio: DEFAULT_AUDIO_STATUS,
 };
 
@@ -81,8 +84,14 @@ function bridgeFixture(): Bridge {
     busy: false,
     lastError: null,
     toggle: vi.fn(),
-    setSpeaker: vi.fn(),
+    setOutputRoute: vi.fn(),
+    setHaptics: vi.fn(),
+    setHapticsGain: vi.fn(),
     setMic: vi.fn(),
+    setMicrophoneSource: vi.fn(),
+    setSpeakerHardwareGain: vi.fn(),
+    setTriggerFeedbackReduction: vi.fn(),
+    setIdleDisconnect: vi.fn(),
     setPollMode: vi.fn(),
     setBuffer: vi.fn(),
     setAudioInterval: vi.fn(),
@@ -147,11 +156,17 @@ describe("the shared operational panel", () => {
       }
       fireEvent.click(screen.getByTestId("input-poll-500"));
       expect(bridge.setPollMode).toHaveBeenCalledWith("500");
+      expect(screen.getByTestId("controller-trigger-reduction")).toBeTruthy();
+      expect(screen.getByTestId("controller-idle-disconnect")).toBeTruthy();
 
       fireEvent.click(screen.getByTestId("page-audio"));
       for (const control of [
-        "audio-speaker",
+        "audio-output-route",
+        "audio-haptics",
+        "audio-haptics-gain",
         "audio-mic",
+        "audio-microphone-source",
+        "audio-speaker-hardware-gain",
         "audio-buffer",
         "audio-interval",
         "audio-trim",
@@ -184,6 +199,30 @@ describe("the input section", () => {
   });
 });
 
+describe("the controller settings section", () => {
+  it("commits trigger reduction and idle timeout independently", () => {
+    vi.useFakeTimers();
+    const trigger = vi.fn();
+    const idle = vi.fn();
+    render(
+      <ControllerSection
+        controller={DEFAULT_CONTROLLER_STATUS}
+        onTriggerFeedbackReduction={trigger}
+        onIdleDisconnect={idle}
+      />,
+    );
+    fireEvent.change(screen.getByTestId("controller-trigger-reduction"), {
+      target: { value: "4" },
+    });
+    fireEvent.change(screen.getByTestId("controller-idle-disconnect"), {
+      target: { value: "17" },
+    });
+    act(() => vi.advanceTimersByTime(150));
+    expect(trigger).toHaveBeenCalledWith(4);
+    expect(idle).toHaveBeenCalledWith(17);
+  });
+});
+
 describe("the switch", () => {
   it("is off and offered when a controller is available", () => {
     const toggled = vi.fn();
@@ -193,6 +232,7 @@ describe("the switch", () => {
           state: "available",
           hidraw: "/dev/hidraw6",
           input: DEFAULT_INPUT_STATUS,
+          controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
         }}
         onToggle={toggled}
@@ -218,6 +258,7 @@ describe("the switch", () => {
         status={{
           state: "no_controller",
           input: DEFAULT_INPUT_STATUS,
+          controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
         }}
         onToggle={() => {}}
@@ -235,6 +276,7 @@ describe("the switch", () => {
           state: "blocked",
           reason: "access is granted by membership of input",
           input: DEFAULT_INPUT_STATUS,
+          controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
         }}
         onToggle={() => {}}
@@ -353,6 +395,7 @@ describe("diagnostics", () => {
         status={{
           state: "no_controller",
           input: DEFAULT_INPUT_STATUS,
+          controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
         }}
         telemetry={null}
@@ -484,33 +527,42 @@ describe("translation", () => {
 
 
 describe("the audio section", () => {
-  const audio = {
-    buffer_len: 96,
-    interval_us: 21_333,
-    speaker: true,
-    mic: false,
-    trim: {
-      speaker_left_mb: 0,
-      speaker_right_mb: 0,
-      haptics_left_mb: 0,
-      haptics_right_mb: 0,
-      microphone_mb: 0,
-      min_mb: -2_400,
-      max_mb: 1_200,
-      step_mb: 50,
-    },
+  const audio = DEFAULT_AUDIO_STATUS;
+
+  const requiredAudioHandlers = {
+    onOutputRoute: () => {},
+    onHaptics: () => {},
+    onMic: () => {},
+    onMicrophoneSource: () => {},
   };
 
-  it("offers both switches while bridged", () => {
-    const speaker = vi.fn();
+  it("keeps audible output, haptics and microphone controls independent", () => {
+    const route = vi.fn();
+    const haptics = vi.fn();
     const mic = vi.fn();
+    const microphoneSource = vi.fn();
     render(
-      <AudioSection audio={audio} bridged onSpeaker={speaker} onMic={mic} />,
+      <AudioSection
+        audio={audio}
+        bridged
+        onOutputRoute={route}
+        onHaptics={haptics}
+        onMic={mic}
+        onMicrophoneSource={microphoneSource}
+      />,
     );
-    fireEvent.click(screen.getByTestId("audio-speaker"));
-    expect(speaker).toHaveBeenCalledWith(false);
+    fireEvent.change(screen.getByTestId("audio-output-route"), {
+      target: { value: "headset" },
+    });
+    expect(route).toHaveBeenCalledWith("headset");
+    fireEvent.click(screen.getByTestId("audio-haptics"));
+    expect(haptics).toHaveBeenCalledWith(false);
     fireEvent.click(screen.getByTestId("audio-mic"));
     expect(mic).toHaveBeenCalledWith(true);
+    fireEvent.change(screen.getByTestId("audio-microphone-source"), {
+      target: { value: "builtin" },
+    });
+    expect(microphoneSource).toHaveBeenCalledWith("builtin");
   });
 
   it("shows the level meter only while the mic is on and bridged", () => {
@@ -520,14 +572,13 @@ describe("the audio section", () => {
         audio={live}
         bridged
         micLevel={0.5}
-        onSpeaker={() => {}}
-        onMic={() => {}}
+        {...requiredAudioHandlers}
       />,
     );
     expect(screen.getByTestId("mic-meter")).toBeTruthy();
     cleanup();
     render(
-      <AudioSection audio={live} bridged={false} onSpeaker={() => {}} onMic={() => {}} />,
+      <AudioSection audio={live} bridged={false} {...requiredAudioHandlers} />,
     );
     expect(screen.queryByTestId("mic-meter")).toBeNull();
   });
@@ -543,8 +594,7 @@ describe("the audio section", () => {
       <AudioSection
         audio={audio}
         bridged
-        onSpeaker={() => {}}
-        onMic={() => {}}
+        {...requiredAudioHandlers}
         onBuffer={buffer}
       />,
     );
@@ -556,14 +606,37 @@ describe("the audio section", () => {
     expect(buffer).toHaveBeenCalledWith(160);
   });
 
+  it("commits haptics and hardware gain without coupling them", () => {
+    vi.useFakeTimers();
+    const hapticsGain = vi.fn();
+    const hardwareGain = vi.fn();
+    render(
+      <AudioSection
+        audio={audio}
+        bridged
+        {...requiredAudioHandlers}
+        onHapticsGain={hapticsGain}
+        onSpeakerHardwareGain={hardwareGain}
+      />,
+    );
+    fireEvent.change(screen.getByTestId("audio-haptics-gain"), {
+      target: { value: "135" },
+    });
+    fireEvent.change(screen.getByTestId("audio-speaker-hardware-gain"), {
+      target: { value: "6" },
+    });
+    act(() => vi.advanceTimersByTime(150));
+    expect(hapticsGain).toHaveBeenCalledWith(135);
+    expect(hardwareGain).toHaveBeenCalledWith(6);
+  });
+
   it("offers a self test that does not need a game to hear it", () => {
     const test = vi.fn();
     render(
       <AudioSection
         audio={audio}
         bridged
-        onSpeaker={() => {}}
-        onMic={() => {}}
+        {...requiredAudioHandlers}
         onSelfTest={test}
       />,
     );
@@ -581,8 +654,7 @@ describe("the audio section", () => {
       <AudioSection
         audio={audio}
         bridged={false}
-        onSpeaker={() => {}}
-        onMic={() => {}}
+        {...requiredAudioHandlers}
         onSelfTest={test}
       />,
     );
@@ -602,8 +674,7 @@ describe("the audio section", () => {
           trim: { ...audio.trim, speaker_left_mb: 300, haptics_right_mb: -600 },
         }}
         bridged
-        onSpeaker={() => {}}
-        onMic={() => {}}
+        {...requiredAudioHandlers}
         onTrim={trim}
         onResetTrim={reset}
       />,
@@ -626,8 +697,7 @@ describe("the audio section", () => {
         audio={{ ...audio, mic: true }}
         bridged
         micLevel={0.2}
-        onSpeaker={() => {}}
-        onMic={() => {}}
+        {...requiredAudioHandlers}
       />,
     );
     const latinWords = (container.textContent ?? "").match(/[A-Za-z]{4,}/g) ?? [];

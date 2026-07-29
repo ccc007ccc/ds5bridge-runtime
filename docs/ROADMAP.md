@@ -48,6 +48,11 @@ modules are never forced into a different kernel.
 - Teardown failure now reports `blocked` and suspends automatic retry; explicit
   retry must first pass exact stale-object recovery. Concurrent start/stop can
   no longer undo a user's stop request.
+- Protocol 6 and the shared Decky/desktop component tree expose persistent
+  polling, output/microphone routing, independent HD haptics, haptics and
+  controller hardware gain, trigger-feedback reduction, audio timing and idle
+  disconnect. Source-level tests cover validation, persistence and callback
+  parity; hardware acceptance remains in the gates below.
 
 ## Remaining gate 1 — host lifecycle
 

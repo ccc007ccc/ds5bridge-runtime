@@ -28,8 +28,8 @@ use ds5_telemetry::Snapshot;
 use rustix::fs::{flock, open, renameat_with, FlockOperation, Mode, OFlags, RenameFlags, CWD};
 
 use crate::message::{
-    AudioStatus, Event, InputStatus, Request, Response, Status, Telemetry, DEFAULT_SUBSCRIBE_HZ,
-    MAX_SUBSCRIBE_HZ,
+    AudioStatus, ControllerStatus, Event, InputStatus, Request, Response, Status, Telemetry,
+    DEFAULT_SUBSCRIBE_HZ, MAX_SUBSCRIBE_HZ,
 };
 
 /// Where the socket lives.
@@ -504,8 +504,39 @@ fn status_of(supervisor: &Supervisor) -> Status {
     let state = supervisor.state();
     let uptime = supervisor.uptime().map(|value| value.as_millis() as u64);
     let input = InputStatus::from_mode(supervisor.hid_poll_mode());
-    let audio = AudioStatus::from_state(&supervisor.audio_state());
-    Status::from_state(&state, uptime, input, audio)
+    let audio_state = supervisor.audio_state();
+    let controller =
+        ControllerStatus::from_state(&audio_state, supervisor.idle_disconnect_minutes());
+    let audio = AudioStatus::from_state(&audio_state);
+    Status::from_state(&state, uptime, input, controller, audio)
+}
+
+fn optional_bool(
+    params: &serde_json::Value,
+    key: &str,
+) -> std::result::Result<Option<bool>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a boolean")),
+    }
+}
+
+fn optional_choice<T: std::str::FromStr>(
+    params: &serde_json::Value,
+    key: &str,
+    choices: &str,
+) -> std::result::Result<Option<T>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .and_then(|value| value.parse::<T>().ok())
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be one of {choices}")),
+    }
 }
 
 /// Answer one request. `None` means the client asked not to be answered.
@@ -557,14 +588,138 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
             }
         }
         "audio.set" => {
-            let speaker = request.params.get("speaker").and_then(|v| v.as_bool());
-            let mic = request.params.get("mic").and_then(|v| v.as_bool());
-            supervisor.set_audio(speaker, mic);
-            serde_json::to_value(status_of(supervisor))
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                })
+            let parsed = (|| {
+                Ok::<_, String>((
+                    optional_choice::<ds5_bridge::AudioOutputRoute>(
+                        &request.params,
+                        "output_route",
+                        "auto, builtin, headset or off",
+                    )?,
+                    optional_bool(&request.params, "haptics")?,
+                    optional_bool(&request.params, "mic")?,
+                    optional_choice::<ds5_bridge::MicrophoneSource>(
+                        &request.params,
+                        "microphone_source",
+                        "auto, builtin, headset or off",
+                    )?,
+                ))
+            })();
+            match parsed {
+                Ok((output_route, haptics, mic, microphone_source)) => {
+                    supervisor.set_audio(output_route, haptics, mic, microphone_source);
+                    serde_json::to_value(status_of(supervisor))
+                        .map(|value| Response::ok(id.unwrap_or(0), value))
+                        .unwrap_or_else(|error| {
+                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                        })
+                }
+                Err(error) => Response::failed(id.unwrap_or(0), "bad_request", error),
+            }
+        }
+        "audio.haptics_gain" => {
+            let Some(percent) = request
+                .params
+                .get("percent")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u16::try_from(value).ok())
+            else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "audio.haptics_gain requires an integer percent",
+                    ))
+                });
+            };
+            if !(ds5_bridge::MIN_HAPTICS_GAIN_PERCENT..=ds5_bridge::MAX_HAPTICS_GAIN_PERCENT)
+                .contains(&percent)
+            {
+                Response::failed(
+                    id.unwrap_or(0),
+                    "bad_request",
+                    format!(
+                        "percent must be {}..={}",
+                        ds5_bridge::MIN_HAPTICS_GAIN_PERCENT,
+                        ds5_bridge::MAX_HAPTICS_GAIN_PERCENT
+                    ),
+                )
+            } else {
+                supervisor.set_haptics_gain(percent);
+                serde_json::to_value(status_of(supervisor))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    })
+            }
+        }
+        "controller.tuning" => {
+            let current = supervisor.audio_state();
+            let speaker_gain = request
+                .params
+                .get("speaker_hardware_gain")
+                .map(|value| value.as_u64().and_then(|value| u8::try_from(value).ok()))
+                .unwrap_or(Some(current.speaker_hardware_gain));
+            let trigger_reduction = request
+                .params
+                .get("trigger_feedback_reduction")
+                .map(|value| value.as_u64().and_then(|value| u8::try_from(value).ok()))
+                .unwrap_or(Some(current.trigger_feedback_reduction));
+            match (speaker_gain, trigger_reduction) {
+                (Some(speaker_gain), Some(trigger_reduction))
+                    if speaker_gain <= ds5_bridge::MAX_SPEAKER_HARDWARE_GAIN
+                        && trigger_reduction <= ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION =>
+                {
+                    supervisor.set_controller_tuning(speaker_gain, trigger_reduction);
+                    serde_json::to_value(status_of(supervisor))
+                        .map(|value| Response::ok(id.unwrap_or(0), value))
+                        .unwrap_or_else(|error| {
+                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                        })
+                }
+                _ => Response::failed(
+                    id.unwrap_or(0),
+                    "bad_request",
+                    format!(
+                        "speaker_hardware_gain must be 0..={} and trigger_feedback_reduction must be 0..={}",
+                        ds5_bridge::MAX_SPEAKER_HARDWARE_GAIN,
+                        ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION
+                    ),
+                ),
+            }
+        }
+        "controller.idle_disconnect" => {
+            let Some(minutes) = request
+                .params
+                .get("minutes")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u16::try_from(value).ok())
+            else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "controller.idle_disconnect requires integer minutes",
+                    ))
+                });
+            };
+            if minutes > ds5_bridge::MAX_IDLE_DISCONNECT_MINUTES {
+                Response::failed(
+                    id.unwrap_or(0),
+                    "bad_request",
+                    format!(
+                        "minutes must be {}..={}",
+                        ds5_bridge::MIN_IDLE_DISCONNECT_MINUTES,
+                        ds5_bridge::MAX_IDLE_DISCONNECT_MINUTES
+                    ),
+                )
+            } else {
+                supervisor.set_idle_disconnect_minutes(minutes);
+                serde_json::to_value(status_of(supervisor))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    })
+            }
         }
         // The buffer depth is the one audio setting with no correct value, so
         // it is tuned by ear — and tuning by ear needs the sound not to stop.
@@ -575,7 +730,10 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 .get("len")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(u64::from(supervisor.audio_buffer()));
-            let len = len.clamp(16, 255) as u8;
+            let len = len.clamp(
+                u64::from(ds5_bridge::MIN_AUDIO_BUFFER_LEN),
+                u64::from(ds5_bridge::MAX_AUDIO_BUFFER_LEN),
+            ) as u8;
             supervisor.set_audio_buffer(len);
             Response::ok(id.unwrap_or(0), serde_json::json!({ "len": len }))
         }
@@ -585,7 +743,10 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 .get("interval_us")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(u64::from(supervisor.audio_interval()));
-            let micros = micros.clamp(15_000, 30_000) as u32;
+            let micros = micros.clamp(
+                u64::from(ds5_bridge::MIN_AUDIO_INTERVAL_US),
+                u64::from(ds5_bridge::MAX_AUDIO_INTERVAL_US),
+            ) as u32;
             supervisor.set_audio_interval(micros);
             Response::ok(
                 id.unwrap_or(0),
@@ -901,6 +1062,70 @@ mod tests {
         path.push(format!("ds5bridge-test-{name}-{}", std::process::id()));
         path.push("control.sock");
         path
+    }
+
+    fn direct_request(supervisor: &Supervisor, request: &str) -> serde_json::Value {
+        let response = handle(request, supervisor, &AtomicU32::new(0)).expect("request has an id");
+        serde_json::from_slice(&response).expect("response is JSON")
+    }
+
+    #[test]
+    fn runtime_control_methods_update_every_advertised_setting() {
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let response = direct_request(
+            &supervisor,
+            r#"{"id":1,"method":"audio.set","params":{"output_route":"headset","haptics":false,"mic":true,"microphone_source":"builtin"}}"#,
+        );
+        assert_eq!(response["result"]["audio"]["output_route"], "headset");
+        assert_eq!(response["result"]["audio"]["haptics"], false);
+        assert_eq!(response["result"]["audio"]["mic"], true);
+        assert_eq!(response["result"]["audio"]["microphone_source"], "builtin");
+
+        let response = direct_request(
+            &supervisor,
+            r#"{"id":2,"method":"audio.haptics_gain","params":{"percent":145}}"#,
+        );
+        assert_eq!(response["result"]["audio"]["haptics_gain_percent"], 145);
+
+        let response = direct_request(
+            &supervisor,
+            r#"{"id":3,"method":"controller.tuning","params":{"speaker_hardware_gain":6,"trigger_feedback_reduction":4}}"#,
+        );
+        assert_eq!(response["result"]["audio"]["speaker_hardware_gain"], 6);
+        assert_eq!(
+            response["result"]["controller"]["trigger_feedback_reduction"],
+            4
+        );
+
+        let response = direct_request(
+            &supervisor,
+            r#"{"id":4,"method":"controller.idle_disconnect","params":{"minutes":17}}"#,
+        );
+        assert_eq!(
+            response["result"]["controller"]["idle_disconnect_minutes"],
+            17
+        );
+    }
+
+    #[test]
+    fn invalid_runtime_control_values_leave_the_previous_state_intact() {
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let response = direct_request(
+            &supervisor,
+            r#"{"id":1,"method":"audio.set","params":{"output_route":"telepathy"}}"#,
+        );
+        assert_eq!(response["error"]["code"], "bad_request");
+        assert_eq!(
+            supervisor.audio_state().output_route,
+            ds5_bridge::AudioOutputRoute::Auto
+        );
+
+        let response = direct_request(
+            &supervisor,
+            r#"{"id":2,"method":"controller.idle_disconnect","params":{"minutes":61}}"#,
+        );
+        assert_eq!(response["error"]["code"], "bad_request");
+        assert_eq!(supervisor.idle_disconnect_minutes(), 0);
     }
 
     struct Harness {

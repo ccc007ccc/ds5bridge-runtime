@@ -19,7 +19,9 @@ import {
   type Status,
   type Telemetry,
   type AudioTrimUpdate,
+  type AudioOutputRoute,
   type HidPollMode,
+  type MicrophoneSource,
 } from "./types.js";
 
 /** A byte pipe to the daemon. Line-oriented, because the protocol is. */
@@ -143,8 +145,28 @@ export class BridgeClient {
     return this.request<Status>("input.poll", { mode });
   }
 
-  setAudio(options: { speaker?: boolean; mic?: boolean }): Promise<Status> {
+  setAudio(options: {
+    output_route?: AudioOutputRoute;
+    haptics?: boolean;
+    mic?: boolean;
+    microphone_source?: MicrophoneSource;
+  }): Promise<Status> {
     return this.request<Status>("audio.set", options);
+  }
+
+  setHapticsGain(percent: number): Promise<Status> {
+    return this.request<Status>("audio.haptics_gain", { percent });
+  }
+
+  setControllerTuning(options: {
+    speaker_hardware_gain?: number;
+    trigger_feedback_reduction?: number;
+  }): Promise<Status> {
+    return this.request<Status>("controller.tuning", options);
+  }
+
+  setIdleDisconnect(minutes: number): Promise<Status> {
+    return this.request<Status>("controller.idle_disconnect", { minutes });
   }
 
   /** Change the controller-side buffer depth while the audio keeps playing. */

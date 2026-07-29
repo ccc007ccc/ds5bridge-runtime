@@ -6,8 +6,9 @@
 //! and what lets the whole protocol be tested against recorded captures with no
 //! controller present.
 //!
-//! Layouts and constants are taken from the firmware in `DS5Dongle`, which was
-//! verified against real hardware on both Linux and Windows.
+//! Measured native USB/Bluetooth captures and controller qualification vectors
+//! are the source of truth. Community firmware is useful only as corroboration
+//! for private fields that have also been verified against real hardware.
 
 #![forbid(unsafe_code)]
 
@@ -251,6 +252,80 @@ pub mod output {
     pub const HAPTICS_BLOCK_LEN: usize = 64;
     pub const SPEAKER_OPUS_LEN: usize = 200;
 
+    pub const MAX_SPEAKER_HARDWARE_GAIN: u8 = 7;
+    pub const MAX_TRIGGER_FEEDBACK_REDUCTION: u8 = 10;
+
+    /// Controller microphone routing encoded in `AudioControl.MicSelect`.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum MicrophoneSource {
+        #[default]
+        Auto = 0,
+        BuiltIn = 1,
+        Headset = 2,
+        Off = 3,
+    }
+
+    impl MicrophoneSource {
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Auto => "auto",
+                Self::BuiltIn => "builtin",
+                Self::Headset => "headset",
+                Self::Off => "off",
+            }
+        }
+
+        pub const fn code(self) -> u8 {
+            self as u8
+        }
+
+        pub const fn from_code(code: u8) -> Option<Self> {
+            match code {
+                0 => Some(Self::Auto),
+                1 => Some(Self::BuiltIn),
+                2 => Some(Self::Headset),
+                3 => Some(Self::Off),
+                _ => None,
+            }
+        }
+    }
+
+    impl std::str::FromStr for MicrophoneSource {
+        type Err = ();
+
+        fn from_str(value: &str) -> Result<Self, Self::Err> {
+            match value {
+                "auto" => Ok(Self::Auto),
+                "builtin" => Ok(Self::BuiltIn),
+                "headset" => Ok(Self::Headset),
+                "off" => Ok(Self::Off),
+                _ => Err(()),
+            }
+        }
+    }
+
+    /// Overrides applied to a copy of the game-owned state immediately before
+    /// transmission. Zero gain/reduction means leave those game fields alone.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct ControllerTuning {
+        pub speaker_hardware_gain: u8,
+        pub trigger_feedback_reduction: u8,
+        pub microphone_source: MicrophoneSource,
+    }
+
+    impl ControllerTuning {
+        pub fn clamped(self) -> Self {
+            Self {
+                speaker_hardware_gain: self.speaker_hardware_gain.min(MAX_SPEAKER_HARDWARE_GAIN),
+                trigger_feedback_reduction: self
+                    .trigger_feedback_reduction
+                    .min(MAX_TRIGGER_FEEDBACK_REDUCTION),
+                microphone_source: self.microphone_source,
+            }
+        }
+    }
+
     /// The state block every output report starts from, byte for byte the
     /// firmware's template (`s_ds5_set_state_default`). Flags claim every
     /// section valid, volumes are at 100, and the audio-control bytes carry the
@@ -317,6 +392,31 @@ pub mod output {
     const ALLOW_LIGHT_FADE: u8 = 0x02;
     const ENABLE_IMPROVED_RUMBLE: u8 = 0x04;
     const USE_RUMBLE_NOT_HAPTICS2: u8 = 0x08;
+
+    /// Apply bridge-owned hardware policy without mutating the persistent
+    /// game state. This is called on a copy immediately before `0x31` is built,
+    /// so returning a setting to automatic reveals the latest game value.
+    pub fn apply_controller_tuning(
+        state: &mut [u8; SET_STATE_BLOCK_LEN],
+        tuning: ControllerTuning,
+    ) {
+        let tuning = tuning.clamped();
+
+        if tuning.speaker_hardware_gain != 0 {
+            state[FLAGS1] |= ALLOW_AUDIO_CONTROL2;
+            state[AUDIO_CONTROL2] = (state[AUDIO_CONTROL2] & !0x07) | tuning.speaker_hardware_gain;
+        }
+        if tuning.trigger_feedback_reduction != 0 {
+            state[FLAGS1] |= ALLOW_MOTOR_POWER_LEVEL;
+            state[MOTOR_POWER_LEVEL] =
+                (state[MOTOR_POWER_LEVEL] & 0x0F) | (tuning.trigger_feedback_reduction << 4);
+        }
+
+        if tuning.microphone_source != MicrophoneSource::Auto {
+            state[FLAGS0] |= ALLOW_AUDIO_CONTROL;
+            state[AUDIO_CONTROL] = (state[AUDIO_CONTROL] & !0x03) | tuning.microphone_source as u8;
+        }
+    }
 
     /// Merge a wired output payload from the game into a persistent state
     /// block, honouring the payload's own valid flags.
@@ -925,6 +1025,52 @@ mod tests {
         wired[46] = 0x30;
         assert!(output::merge_wired_output(&mut state, &wired));
         assert_eq!(&state[44..47], &[0x10, 0x20, 0x30]);
+    }
+
+    #[test]
+    fn controller_tuning_changes_only_its_documented_bitfields() {
+        let mut state = output::DEFAULT_SET_STATE;
+        state[1] = 0x04;
+        state[7] = 0xFC;
+        state[36] = 0x05;
+        state[37] = 0xA8;
+        let before = state;
+
+        output::apply_controller_tuning(
+            &mut state,
+            output::ControllerTuning {
+                speaker_hardware_gain: 7,
+                trigger_feedback_reduction: 10,
+                microphone_source: output::MicrophoneSource::Headset,
+            },
+        );
+
+        assert_eq!(state[0], before[0] | 0x80, "allow audio control");
+        assert_eq!(state[1], before[1] | 0xC0, "allow both override fields");
+        assert_eq!(state[7], 0xFE, "preserve every non-MicSelect bit");
+        assert_eq!(state[36], 0xA5, "preserve rumble reduction nibble");
+        assert_eq!(state[37], 0xAF, "preserve upper AudioControl2 bits");
+        for index in (0..state.len()).filter(|index| ![0, 1, 7, 36, 37].contains(index)) {
+            assert_eq!(state[index], before[index], "unexpected byte {index}");
+        }
+    }
+
+    #[test]
+    fn automatic_gain_and_trigger_settings_leave_game_values_unchanged() {
+        let mut state = output::DEFAULT_SET_STATE;
+        state[36] = 0x76;
+        state[37] = 0xB5;
+        state[7] = 0xFE;
+        let before = state;
+        output::apply_controller_tuning(
+            &mut state,
+            output::ControllerTuning {
+                speaker_hardware_gain: 0,
+                trigger_feedback_reduction: 0,
+                microphone_source: output::MicrophoneSource::Auto,
+            },
+        );
+        assert_eq!(state, before);
     }
 
     #[test]

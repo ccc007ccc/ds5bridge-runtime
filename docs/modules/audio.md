@@ -100,18 +100,39 @@ audio mode.
 
 ## Runtime controls
 
-The daemon can change speaker enable, microphone streaming, controller buffer
-byte, report interval and per-channel calibration without rebuilding USB. A
-self-test tone bypasses host playback and checks codec/radio output; the rumble
+The daemon can change all of the following without rebuilding or re-enumerating
+USB:
+
+- audible output route: follow the jack, force the built-in speaker, force the
+  headset jack, or off;
+- HD haptics independently on/off and a 100-200% master gain;
+- microphone permission and source: follow the jack, built-in array, headset,
+  or off;
+- controller speaker hardware gain and adaptive-trigger feedback reduction;
+- controller buffer byte, report interval and five per-channel calibration
+  trims.
+
+Hardware gain and trigger reduction use `0` as automatic: the latest value
+requested by the host remains unchanged. Nonzero settings override only their
+documented controller fields in a copy of the current game state, so changing a
+preference cannot erase a pending trigger, rumble, LED or mute command.
+Automatic microphone routing follows the same ownership rule; a forced source
+changes `MicSelect`, while automatic reveals the latest host/controller state.
+
+A self-test tone bypasses host playback and checks codec/radio output; the rumble
 self-test checks the state-output path. These are diagnostics, not alternate
-application endpoints.
+application endpoints. All user controls are persisted by the daemon and shared
+by both front ends.
 
 The user microphone switch is permission, not a permanent radio stream. The
 effective state is `allowed && USB capture alt 1`; a kernel UAC event wakes the
 daemon and the measured event-to-successful-`0x32` path is tens of microseconds.
 The controller's first 10 ms Opus frame is separate from that control latency.
 
-Speaker and haptic packets are already demand-driven: no PCM means no `0x39`.
+Speaker and haptic channels are gated independently before encoding. Turning
+audible output off does not stop HD haptics, and turning haptics off does not
+mute the speaker or headset. The complete stream drains only when both are off.
+Packets remain demand-driven: no active PCM means no `0x39`.
 The first standard report needs two 512-frame USB epochs, about 21.33 ms of
 source audio. A `0x36` can carry one epoch, but costs the same three Bluetooth
 baseband slots while carrying half as much; using it continuously nearly

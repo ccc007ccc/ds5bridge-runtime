@@ -25,6 +25,7 @@
   },
   "section": {
     "bridge": "桥接",
+    "controller": "手柄",
     "input": "输入",
     "link": "链路",
     "intervals": "到达间隔",
@@ -43,6 +44,16 @@
     "realtime": "实时",
     "freshOnly": "仅新帧",
     "fixedInterval": "{milliseconds} 毫秒"
+  },
+  "controller": {
+    "response": "反馈响应",
+    "triggerReduction": "自适应扳机反馈削减",
+    "triggerReductionHint": "降低扳机马达力度。自动档会保留游戏请求的数值。",
+    "reductionLevel": "{value} / {max}",
+    "power": "电源管理",
+    "idleDisconnect": "闲置断连",
+    "idleDisconnectHint": "无按键、摇杆、扳机或触摸输入达到设定时间后断开这只手柄。再次按 PS 键即可正常回连。",
+    "idleMinutes": "{value} 分钟"
   },
   "reading": {
     "rate": "回报率",
@@ -77,7 +88,9 @@
     "milliseconds": "{value} 毫秒",
     "seconds": "{value} 秒",
     "minutesSeconds": "{minutes} 分 {seconds} 秒",
-    "hoursMinutes": "{hours} 小时 {minutes} 分"
+    "hoursMinutes": "{hours} 小时 {minutes} 分",
+    "automatic": "自动",
+    "off": "关闭"
   },
   "chart": {
     "barRange": "{from} 至 {to}",
@@ -106,21 +119,51 @@
     "micDecoded": "麦克风解码",
     "audioErrors": "音频错误",
     "pollMode": "USB 输入模式",
+    "outputRoute": "声音输出路由",
+    "haptics": "HD 触觉",
+    "hapticsGain": "触觉增益",
+    "microphone": "麦克风开关",
+    "microphoneSource": "麦克风来源",
+    "speakerHardwareGain": "扬声器硬件增益",
+    "triggerReduction": "扳机反馈削减",
+    "idleDisconnect": "闲置断连",
     "audioBuffer": "音频缓冲",
     "audioInterval": "音频间隔"
   },
   "audio": {
     "routing": "音频路由",
     "timing": "延迟与稳定性",
-    "speaker": "手柄音频",
-    "speakerHint": "扬声器、耳机口与 HD 触觉",
+    "hardware": "手柄硬件",
+    "outputRoute": "可听声音输出",
+    "outputRouteHint": "选择内置扬声器、耳机口，或跟随耳机插拔自动切换。",
+    "outputRouteChoice": {
+      "auto": "自动",
+      "builtin": "内置扬声器",
+      "headset": "耳机接口",
+      "off": "关闭"
+    },
+    "haptics": "HD 触觉",
+    "hapticsHint": "两个音圈马达声道",
+    "hapticsGain": "触觉总增益",
+    "hapticsGainHint": "在左右声道单独调校之后应用。",
     "mic": "麦克风",
-    "micHint": "开启后手柄会持续回传音频流",
+    "micHint": "允许程序录音时启用手柄音频流",
+    "microphoneSource": "麦克风来源",
+    "microphoneSourceHint": "选择内置阵列或耳机麦克风。自动档保留游戏或手柄请求的路由。",
+    "microphoneSourceChoice": {
+      "auto": "自动",
+      "builtin": "内置麦克风阵列",
+      "headset": "耳机麦克风",
+      "off": "关闭"
+    },
+    "speakerHardwareGain": "扬声器硬件增益",
+    "speakerHardwareGainHint": "手柄端前级增益。自动档会保留游戏请求的数值。",
+    "hardwareGainLevel": "{value} / {max}",
     "level": "麦克风电平",
     "idle": "桥接运行后音频设备才会出现。",
     "buffer": "音频缓冲",
-    "bufferHint": "手柄预留多少缓冲。越大越稳，但延迟也越大。",
-    "bufferUnit": "{value} 帧",
+    "bufferHint": "手柄缓冲提示值。调低可能降低延迟，调高可能减少卡顿。",
+    "bufferUnit": "提示值 {value}",
     "interval": "发送间隔",
     "intervalHint": "两帧蓝牙音频报告之间的发送周期。",
     "intervalUnit": "{value} 毫秒",

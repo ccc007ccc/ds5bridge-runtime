@@ -60,9 +60,12 @@ eligible as bridge input.
 | playback | 4-channel S16LE, 48 kHz, FL/FR/RL/RR | Opus speaker plus two-channel 3 kHz haptics in `0x39` |
 | capture | 2-channel S16LE, 48 kHz | private Bluetooth microphone Opus frames decoded from the hook side channel |
 
-The built-in speaker/headphone choice follows the controller jack state. UCM
-creates the normal speaker/headphone/haptic and microphone/headset routes from
-the shared USB parent.
+The default built-in speaker/headphone and microphone choices follow controller
+jack state. Runtime controls may force the built-in speaker, headset output,
+built-in microphone array or headset microphone, or disable either direction.
+Audible output and HD haptics are independent. UCM creates the normal
+speaker/headphone/haptic and microphone/headset routes from the shared USB
+parent.
 
 Linux-only non-haptic speaker/headphone convenience routes remain available to
 desktop clients but must not be registered as additional render interfaces in
@@ -83,6 +86,11 @@ down the complete USB parent. There is no input-only or synthetic-audio mode.
   trims.
 - Every trim defaults to `0 mB` (`0 dB`, exact `1.0x`). Unity must leave samples
   bit-exact; non-unity processing saturates rather than wrapping.
+- Haptics master gain defaults to `100%` and supports `100-200%` after
+  per-channel calibration.
+- Controller speaker hardware gain and trigger-feedback reduction default to
+  automatic `0`, which preserves the latest game-owned value. A nonzero override
+  modifies only its own controller field at send time.
 
 ## Scheduling contract
 
@@ -106,6 +114,10 @@ the default controller buffer byte is `96`. Both remain runtime-tunable for
 hardware qualification. Buffers are bounded by latency and accept a finite
 producer catch-up burst; no queue grows without limit.
 
+Every tuning control applies to the active session and persists across daemon
+restarts. Changing it must not re-enumerate the USB parent or discard unrelated
+host output state.
+
 ## Lifecycle contract
 
 - Claims and gadget objects are volatile under `/run` and ConfigFS.
@@ -120,6 +132,12 @@ producer catch-up burst; no queue grows without limit.
   adopted or deleted.
 - Missing, mismatched or unhealthy kernel modules produce a direct error. No
   older output backend is selected.
+- Idle disconnect is optional and disabled by default. It ignores sensor noise,
+  disconnects only the exact active Bluetooth controller and never suspends the
+  host or initiates a reconnect.
+- `/var/lib/ds5bridge/settings.json` is the only persistent runtime preference
+  file. It is versioned, private and atomically replaced; malformed settings are
+  rejected as a whole.
 
 ## SteamOS and Linux packaging
 

@@ -24,7 +24,7 @@ use ds5_transport::{AudioPair, Message};
 use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
 use crate::gain::ChannelGains;
 use crate::ring::{ByteRing, MicRing, Waker};
-use crate::AudioTrim;
+use crate::{AudioOutputRoute, AudioTrim, MAX_HAPTICS_GAIN_PERCENT, MIN_HAPTICS_GAIN_PERCENT};
 
 /// The sink's frame layout: four channels of S16 at 48 kHz.
 ///
@@ -150,8 +150,12 @@ impl Default for Shared {
 /// What the control plane can ask the engine to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// Turn the speaker path on or off.
-    Speaker(bool),
+    /// Select where audible audio is sent; HD haptics remain independent.
+    OutputRoute(AudioOutputRoute),
+    /// Enable or silence the two actuator channels.
+    Haptics(bool),
+    /// Master actuator gain in percent, applied after per-channel trim.
+    HapticsGain(u16),
     /// Follow the USB playback alternate setting without changing the user's
     /// speaker preference. Going idle discards partial old epochs.
     HostPlayback(bool),
@@ -169,10 +173,8 @@ pub enum Command {
 /// Encodes application audio into frame pairs and decodes the microphone.
 pub struct Engine {
     outbox: Sender<Message>,
-    /// The speaker switch. Its own channel rather than a shared enum, because
-    /// it is the only control this side owns and mixing it into the
-    /// transmitter's inbox would mean the transmitter forwarding messages it
-    /// has no use for.
+    /// Engine controls stay on their own channel so codec state never crosses
+    /// into the controller-output scheduler.
     speaker_switch: Receiver<Command>,
     shared: Arc<Shared>,
     metrics: Arc<Metrics>,
@@ -184,8 +186,11 @@ pub struct Engine {
     encoder: Option<SpeakerEncoder>,
     decoder: Option<MicDecoder>,
 
-    speaker_enabled: bool,
+    output_route: AudioOutputRoute,
+    haptics_enabled: bool,
     host_playback_active: bool,
+    trim: AudioTrim,
+    haptics_gain_percent: u16,
     gains: ChannelGains,
     /// Frames of self-test tone still to synthesise, and the phase to
     /// continue from.
@@ -386,11 +391,14 @@ impl Engine {
             mic_pcm,
             encoder: Some(SpeakerEncoder::new()?),
             decoder: Some(MicDecoder::new()?),
-            speaker_enabled: true,
+            output_route: AudioOutputRoute::Auto,
+            haptics_enabled: true,
             // The engine is also used without the native gadget in unit and
             // diagnostic fixtures. A live session immediately replaces this
             // with the kernel's initial UAC snapshot before USB connects.
             host_playback_active: true,
+            trim: AudioTrim::UNITY,
+            haptics_gain_percent: MIN_HAPTICS_GAIN_PERCENT,
             gains: ChannelGains::default(),
             tone_frames: 0,
             tone_phase: 0.0,
@@ -400,10 +408,39 @@ impl Engine {
         })
     }
 
-    pub fn set_speaker(&mut self, enabled: bool) {
-        self.speaker_enabled = enabled;
-        if !enabled {
+    pub fn set_output_route(&mut self, route: AudioOutputRoute) {
+        self.output_route = route;
+        self.pending = None;
+        if route == AudioOutputRoute::Off && !self.haptics_enabled {
             self.drain_stale_pcm();
+        }
+    }
+
+    pub fn set_haptics(&mut self, enabled: bool) {
+        self.haptics_enabled = enabled;
+        self.pending = None;
+        if !enabled && self.output_route == AudioOutputRoute::Off {
+            self.drain_stale_pcm();
+        }
+    }
+
+    fn set_haptics_gain(&mut self, percent: u16) {
+        self.haptics_gain_percent =
+            percent.clamp(MIN_HAPTICS_GAIN_PERCENT, MAX_HAPTICS_GAIN_PERCENT);
+        self.gains = ChannelGains::new(self.trim, self.haptics_gain_percent);
+    }
+
+    fn set_trim(&mut self, trim: AudioTrim) {
+        self.trim = trim.clamped();
+        self.gains = ChannelGains::new(self.trim, self.haptics_gain_percent);
+    }
+
+    fn output_headset(&self) -> Option<bool> {
+        match self.output_route {
+            AudioOutputRoute::Auto => Some(self.shared.headphones_connected()),
+            AudioOutputRoute::BuiltIn => Some(false),
+            AudioOutputRoute::Headset => Some(true),
+            AudioOutputRoute::Off => None,
         }
     }
 
@@ -416,14 +453,16 @@ impl Engine {
         while !stop.load(Ordering::Relaxed) {
             while let Ok(command) = self.speaker_switch.try_recv() {
                 match command {
-                    Command::Speaker(enabled) => self.set_speaker(enabled),
+                    Command::OutputRoute(route) => self.set_output_route(route),
+                    Command::Haptics(enabled) => self.set_haptics(enabled),
+                    Command::HapticsGain(percent) => self.set_haptics_gain(percent),
                     Command::HostPlayback(active) => {
                         self.host_playback_active = active;
                         if !active {
                             self.drain_stale_pcm();
                         }
                     }
-                    Command::Trim(trim) => self.gains = trim.into(),
+                    Command::Trim(trim) => self.set_trim(trim),
                     Command::Tone { frames } => {
                         self.tone_frames = frames;
                         self.tone_phase = 0.0;
@@ -462,7 +501,7 @@ impl Engine {
         if self.encoder.is_none() {
             return false;
         }
-        if !self.speaker_enabled {
+        if self.output_route == AudioOutputRoute::Off && !self.haptics_enabled {
             self.drain_stale_pcm();
             return false;
         }
@@ -482,7 +521,8 @@ impl Engine {
             }
         }
 
-        let headphones = self.shared.headphones_connected();
+        let output_headset = self.output_headset();
+        let headphones = output_headset.unwrap_or(false);
         let mut frame = [0u8; SINK_FRAME_BYTES];
         let mut worked = false;
 
@@ -498,6 +538,12 @@ impl Engine {
             let mut epoch = [0i16; EPOCH_FRAMES * 2];
             let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
             split_channels(&frame, &mut epoch, &mut haptics, self.gains);
+            gate_output_channels(
+                &mut epoch,
+                &mut haptics,
+                output_headset.is_some(),
+                self.haptics_enabled,
+            );
 
             // 512 host frames become the 480 an Opus frame holds. Without
             // this the controller is fed 6.67% more audio than it plays.
@@ -548,7 +594,8 @@ impl Engine {
         }
         self.tone_due = Some(due + tone_interval());
 
-        let headset = self.shared.headphones_connected();
+        let output_headset = self.output_headset();
+        let headset = output_headset.unwrap_or(false);
         let mut worked = false;
         for _ in 0..2 {
             if self.tone_frames == 0 {
@@ -568,6 +615,12 @@ impl Engine {
                 pair[0] = self.gains.haptics_left_i8(pair[0] as i8) as u8;
                 pair[1] = self.gains.haptics_right_i8(pair[1] as i8) as u8;
             }
+            gate_output_channels(
+                &mut epoch,
+                &mut haptics,
+                output_headset.is_some(),
+                self.haptics_enabled,
+            );
             let mut stereo = [0i16; FRAME_SAMPLES * 2];
             resample_epoch(&epoch, &mut stereo);
             if let Some(debug) = self.debug.as_mut() {
@@ -650,9 +703,8 @@ impl Engine {
         }
         // The haptic pair is silenced when asked, because "the audio stutters"
         // may be the voice coils rather than the speaker: they are driven from
-        // the same report, and this project's decimation assumes 3.2 kHz where
-        // SAxense paces the same 64-byte block at 3000 Hz. Two different
-        // faults would sound alike through a hand.
+        // the same report. Two different faults would sound alike through a
+        // hand, so the diagnostic must be able to isolate either path.
         if std::env::var_os("DS5_TONE_NO_HAPTICS").is_some() {
             return;
         }
@@ -777,7 +829,7 @@ fn resample_epoch(src: &[i16; EPOCH_FRAMES * 2], dst: &mut [i16; FRAME_SAMPLES *
 /// Split one interleaved 4-channel frame into the stereo speaker pair and the
 /// decimated haptics block.
 ///
-/// Haptics decimate to 3.2 kHz signed 8-bit, scaled `sample * 127 / 32768` —
+/// Haptics decimate to 3 kHz signed 8-bit, scaled `sample * 127 / 32768` —
 /// the firmware's `haptic_pcm16_to_i8` at unity gain. Its fixed-point rounding
 /// carries no wire meaning, because nothing downstream inspects sample values.
 fn split_channels(
@@ -806,6 +858,20 @@ fn split_channels(
 
 fn haptic_i8(sample: i16) -> i8 {
     ((sample as i32 * 127) / 32768).clamp(-128, 127) as i8
+}
+
+fn gate_output_channels(
+    audible: &mut [i16],
+    haptics: &mut [u8],
+    audible_enabled: bool,
+    haptics_enabled: bool,
+) {
+    if !audible_enabled {
+        audible.fill(0);
+    }
+    if !haptics_enabled {
+        haptics.fill(0);
+    }
 }
 
 #[cfg(test)]
@@ -879,6 +945,21 @@ mod tests {
             panic!("expected a pair");
         };
         assert!(pair.headset, "a plugged headset routes to the jack");
+    }
+
+    #[test]
+    fn audible_output_and_haptics_are_gated_independently() {
+        let mut audible = [100i16, -100];
+        let mut haptics = [0x11u8, 0x22];
+        gate_output_channels(&mut audible, &mut haptics, false, true);
+        assert_eq!(audible, [0, 0]);
+        assert_eq!(haptics, [0x11, 0x22]);
+
+        let mut audible = [100i16, -100];
+        let mut haptics = [0x11u8, 0x22];
+        gate_output_channels(&mut audible, &mut haptics, true, false);
+        assert_eq!(audible, [100, -100]);
+        assert_eq!(haptics, [0, 0]);
     }
 
     #[test]
@@ -1074,12 +1155,13 @@ mod tests {
     }
 
     #[test]
-    fn disabling_the_speaker_discards_what_was_buffered() {
+    fn disabling_all_playback_discards_what_was_buffered() {
         let (mut engine, outbox, _, speaker, _) = engine();
         for _ in 0..6 {
             speaker.push(&tone_frame());
         }
-        engine.set_speaker(false);
+        engine.set_output_route(AudioOutputRoute::Off);
+        engine.set_haptics(false);
         engine.pump_speaker();
         assert_eq!(speaker.len(), 0, "stale audio must not resume later");
         assert!(outbox.try_recv().is_err());

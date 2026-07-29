@@ -25,6 +25,7 @@
   },
   "section": {
     "bridge": "Bridge",
+    "controller": "Controller",
     "input": "Input",
     "link": "Link",
     "intervals": "Arrival intervals",
@@ -43,6 +44,16 @@
     "realtime": "Realtime",
     "freshOnly": "fresh only",
     "fixedInterval": "{milliseconds} ms"
+  },
+  "controller": {
+    "response": "Response",
+    "triggerReduction": "Adaptive-trigger feedback reduction",
+    "triggerReductionHint": "Reduces trigger motor force. Automatic preserves the value requested by the game.",
+    "reductionLevel": "{value} / {max}",
+    "power": "Power",
+    "idleDisconnect": "Idle disconnect",
+    "idleDisconnectHint": "Disconnects this controller after no button, stick, trigger or touch input. Press the PS button to reconnect normally.",
+    "idleMinutes": "{value} min"
   },
   "reading": {
     "rate": "Report rate",
@@ -77,7 +88,9 @@
     "milliseconds": "{value} ms",
     "seconds": "{value}s",
     "minutesSeconds": "{minutes}m {seconds}s",
-    "hoursMinutes": "{hours}h {minutes}m"
+    "hoursMinutes": "{hours}h {minutes}m",
+    "automatic": "Automatic",
+    "off": "Off"
   },
   "chart": {
     "barRange": "{from} to {to}",
@@ -106,21 +119,51 @@
     "micDecoded": "mic decoded",
     "audioErrors": "audio errors",
     "pollMode": "USB input mode",
+    "outputRoute": "audio output route",
+    "haptics": "HD haptics",
+    "hapticsGain": "haptics gain",
+    "microphone": "microphone",
+    "microphoneSource": "microphone source",
+    "speakerHardwareGain": "speaker hardware gain",
+    "triggerReduction": "trigger feedback reduction",
+    "idleDisconnect": "idle disconnect",
     "audioBuffer": "audio buffer",
     "audioInterval": "audio interval"
   },
   "audio": {
     "routing": "Routes",
     "timing": "Latency and stability",
-    "speaker": "Controller audio",
-    "speakerHint": "Speaker, headset jack and haptics",
+    "hardware": "Controller hardware",
+    "outputRoute": "Audible output",
+    "outputRouteHint": "Choose the built-in speaker, headset jack, or follow jack detection.",
+    "outputRouteChoice": {
+      "auto": "Automatic",
+      "builtin": "Built-in speaker",
+      "headset": "Headset jack",
+      "off": "Off"
+    },
+    "haptics": "HD haptics",
+    "hapticsHint": "The two voice-coil actuator channels",
+    "hapticsGain": "Haptics master gain",
+    "hapticsGainHint": "Applied after the individual left and right calibration.",
     "mic": "Microphone",
-    "micHint": "Enabling makes the controller stream audio",
+    "micHint": "Allows streaming while a program is recording",
+    "microphoneSource": "Microphone source",
+    "microphoneSourceHint": "Choose the internal array or headset microphone. Automatic preserves routing requested by the game/controller.",
+    "microphoneSourceChoice": {
+      "auto": "Automatic",
+      "builtin": "Built-in array",
+      "headset": "Headset microphone",
+      "off": "Off"
+    },
+    "speakerHardwareGain": "Speaker hardware gain",
+    "speakerHardwareGainHint": "Controller-side pre-gain. Automatic preserves the value requested by the game.",
+    "hardwareGainLevel": "{value} / {max}",
     "level": "Mic level",
     "idle": "Audio devices appear once the bridge is running.",
     "buffer": "Audio buffer",
-    "bufferHint": "How much the controller holds back. More is steadier, and later.",
-    "bufferUnit": "{value} frames",
+    "bufferHint": "Controller buffer hint. Lower can reduce latency; higher may resist stutter.",
+    "bufferUnit": "Hint {value}",
     "interval": "Report interval",
     "intervalHint": "Time between paired Bluetooth audio reports.",
     "intervalUnit": "{value} ms",

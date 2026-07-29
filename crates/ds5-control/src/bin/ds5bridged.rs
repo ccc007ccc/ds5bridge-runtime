@@ -18,7 +18,7 @@
 //!             [--diagnostic-log PATH] [--quiet]
 //! ```
 
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,12 +44,14 @@ const REPORT_EVERY: Duration = Duration::from_secs(2);
 /// already hidden when it reappears, so this is now belt to that braces
 /// rather than the only defence.
 const RETRY_AFTER: Duration = Duration::from_millis(500);
+const IDLE_DISCONNECT_RETRY: Duration = Duration::from_secs(5);
+const BLUEZ_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Options {
     seconds: Option<u64>,
     socket: std::path::PathBuf,
     auto: bool,
-    microphone: bool,
+    microphone: Option<bool>,
     diagnostic_log: Option<std::path::PathBuf>,
     quiet: bool,
 }
@@ -59,7 +61,7 @@ fn parse_options() -> Result<Options, String> {
         seconds: None,
         socket: ds5_control::SOCKET_PATH.into(),
         auto: true,
-        microphone: false,
+        microphone: None,
         diagnostic_log: None,
         quiet: false,
     };
@@ -74,7 +76,8 @@ fn parse_options() -> Result<Options, String> {
                 options.socket = args.next().ok_or("--socket needs a path")?.into();
             }
             "--no-auto" => options.auto = false,
-            "--mic" => options.microphone = true,
+            "--mic" => options.microphone = Some(true),
+            "--no-mic" => options.microphone = Some(false),
             "--diagnostic-log" => {
                 options.diagnostic_log =
                     Some(args.next().ok_or("--diagnostic-log needs a path")?.into());
@@ -100,7 +103,7 @@ fn main() -> ExitCode {
                 eprintln!("{message}");
             }
             eprintln!(
-                "usage: ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--mic] \
+                "usage: ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--mic|--no-mic] \
                  [--diagnostic-log PATH] [--quiet]"
             );
             return if message == "help" {
@@ -127,7 +130,7 @@ fn main() -> ExitCode {
     ds5_diagnostic::record(
         "daemon",
         format_args!(
-            "start auto={} mic={} socket={} kernel={} boot_id={}",
+            "start auto={} mic_override={:?} socket={} kernel={} boot_id={}",
             options.auto,
             options.microphone,
             options.socket.display(),
@@ -170,7 +173,43 @@ fn main() -> ExitCode {
     // The native USB composite always includes HID and UAC. Failure of either
     // side aborts the whole session; there is no controller-only fallback.
     let supervisor = Arc::new(Supervisor::new(Arc::clone(&metrics)));
-    supervisor.set_audio(None, Some(options.microphone));
+    let settings_path = std::env::var_os("DS5BRIDGE_SETTINGS_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ds5_control::settings::SETTINGS_PATH.into());
+    let mut saved_settings = match ds5_control::settings::load(&settings_path) {
+        Ok(Some(settings)) => match settings.apply(&supervisor) {
+            Ok(()) => {
+                ds5_diagnostic::record(
+                    "settings",
+                    format_args!("loaded path={}", settings_path.display()),
+                );
+                Some(ds5_control::settings::PersistedSettings::capture(
+                    &supervisor,
+                ))
+            }
+            Err(error) => {
+                eprintln!("cannot apply {}: {error}", settings_path.display());
+                ds5_diagnostic::record(
+                    "settings",
+                    format_args!("apply_error path={} error={error}", settings_path.display()),
+                );
+                Some(ds5_control::settings::PersistedSettings::capture(
+                    &supervisor,
+                ))
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("cannot load settings: {error}");
+            ds5_diagnostic::record("settings", format_args!("load_error error={error}"));
+            Some(ds5_control::settings::PersistedSettings::capture(
+                &supervisor,
+            ))
+        }
+    };
+    if let Some(microphone) = options.microphone {
+        supervisor.set_audio(None, None, Some(microphone), None);
+    }
 
     let accept = {
         let server = Arc::clone(&server);
@@ -187,6 +226,9 @@ fn main() -> ExitCode {
     let mut previous = first.clone();
     let mut next_line = Instant::now() + REPORT_EVERY;
     let mut next_attach = Instant::now();
+    let mut next_idle_disconnect = Instant::now();
+    let mut next_settings_retry = Instant::now();
+    let mut idle_disconnect_pending: Option<(String, Instant)> = None;
     let mut announced = String::new();
 
     let ending = loop {
@@ -212,6 +254,48 @@ fn main() -> ExitCode {
                 "supervisor",
                 format_args!("session_reaped state={}", describe(&supervisor.state())),
             );
+        }
+
+        if !supervisor.is_bridged()
+            || idle_disconnect_pending
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() >= IDLE_DISCONNECT_RETRY)
+        {
+            idle_disconnect_pending = None;
+        }
+
+        if idle_disconnect_pending.is_none() && Instant::now() >= next_idle_disconnect {
+            if let Some(address) = supervisor.idle_disconnect_due() {
+                next_idle_disconnect = Instant::now() + IDLE_DISCONNECT_RETRY;
+                ds5_diagnostic::record(
+                    "power",
+                    format_args!("idle_disconnect_requested address={address}"),
+                );
+                match disconnect_bluetooth(&address) {
+                    Ok(()) => {
+                        idle_disconnect_pending = Some((address.clone(), Instant::now()));
+                        ds5_diagnostic::record(
+                            "power",
+                            format_args!("idle_disconnect_sent address={address}"),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("cannot disconnect idle controller {address}: {error}");
+                        ds5_diagnostic::record(
+                            "power",
+                            format_args!("idle_disconnect_error address={address} error={error}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= next_settings_retry {
+            if let Err(error) = persist_settings(&settings_path, &supervisor, &mut saved_settings) {
+                next_settings_retry = Instant::now() + IDLE_DISCONNECT_RETRY;
+                eprintln!("cannot save settings: {error}");
+                ds5_diagnostic::record("settings", format_args!("save_error error={error}"));
+            }
         }
 
         // Attaching here rather than once at startup is what makes reconnecting
@@ -278,6 +362,10 @@ fn main() -> ExitCode {
         std::thread::sleep(TICK);
     };
 
+    if let Err(error) = persist_settings(&settings_path, &supervisor, &mut saved_settings) {
+        eprintln!("cannot save final settings: {error}");
+        ds5_diagnostic::record("settings", format_args!("final_save_error error={error}"));
+    }
     stop.store(true, Ordering::Relaxed);
     let _ = accept.join();
 
@@ -318,6 +406,50 @@ fn main() -> ExitCode {
         );
     }
     exit
+}
+
+fn disconnect_bluetooth(address: &str) -> Result<(), String> {
+    let mut child = Command::new("bluetoothctl")
+        .args(["disconnect", address])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("start bluetoothctl: {error}"))?;
+    let deadline = Instant::now() + BLUEZ_DISCONNECT_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("bluetoothctl exited with {status}")),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "bluetoothctl did not finish within {} seconds",
+                    BLUEZ_DISCONNECT_TIMEOUT.as_secs()
+                ));
+            }
+            Err(error) => return Err(format!("wait for bluetoothctl: {error}")),
+        }
+    }
+}
+
+fn persist_settings(
+    path: &std::path::Path,
+    supervisor: &Supervisor,
+    saved: &mut Option<ds5_control::settings::PersistedSettings>,
+) -> Result<bool, String> {
+    let current = ds5_control::settings::PersistedSettings::capture(supervisor);
+    if saved.as_ref() == Some(&current) {
+        return Ok(false);
+    }
+    ds5_control::settings::save(path, &current)?;
+    ds5_diagnostic::record("settings", format_args!("saved path={}", path.display()));
+    *saved = Some(current);
+    Ok(true)
 }
 
 fn read_trimmed(path: &str) -> String {
