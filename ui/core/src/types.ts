@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 10;
 
 export type BridgeState =
   | "no_controller"
@@ -57,6 +57,7 @@ export interface LifecycleStatus {
   applies_when_idle: boolean;
   bundle: RuntimeBundleStatus;
   candidates: CandidateStatuses;
+  release: ReleaseStatus;
   job: LifecycleJobStatus;
   release_trust_configured: boolean;
   settings_error?: string;
@@ -79,8 +80,31 @@ export interface CandidateStatus {
   detail?: string;
 }
 
+export type ReleaseState =
+  | "unconfigured"
+  | "not_refreshed"
+  | "exact"
+  | "no_exact"
+  | "revoked"
+  | "failed";
+
+export interface ReleaseStatus {
+  state: ReleaseState;
+  generated_at?: number;
+  index_sha256?: string;
+  release_tag?: string;
+  manifest_sha256?: string;
+  reason?: string;
+  detail?: string;
+}
+
 export type LifecycleJobState = "idle" | "running" | "succeeded" | "failed";
-export type LifecycleJobKind = "load_selected" | "load_last_known_good" | "unload";
+export type LifecycleJobKind =
+  | "refresh_releases"
+  | "install_prebuilt"
+  | "load_selected"
+  | "load_last_known_good"
+  | "unload";
 
 export interface LifecycleJobStatus {
   id: number;
@@ -204,6 +228,7 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
     selected: { state: "missing" },
     last_known_good: { state: "missing" },
   },
+  release: { state: "unconfigured", reason: "release_key_not_configured" },
   job: { id: 0, state: "idle" },
   release_trust_configured: false,
   actions: {

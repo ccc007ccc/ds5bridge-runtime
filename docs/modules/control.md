@@ -50,8 +50,9 @@ small; the hot path never touches this socket, so the parsing cost is irrelevant
 {"id": 12, "method": "controller.idle_disconnect", "params": {"minutes": 0}}
 {"id": 13, "method": "system.load_policy", "params": {"policy": "controller"}}
 {"id": 14, "method": "system.refresh"}
-{"id": 15, "method": "system.load"}
-{"id": 16, "method": "system.unload"}
+{"id": 15, "method": "system.install"}
+{"id": 16, "method": "system.load"}
+{"id": 17, "method": "system.unload"}
 ```
 
 ### Responses and events
@@ -110,6 +111,18 @@ Decky and the desktop application read and change the same state and a daemon
 restart restores it. An unsupported or malformed file is preserved and rejected
 rather than partially applied.
 
+The system status includes the last verified signed-release classification,
+stable-index checkpoint, exact release tag/manifest hash when present, the
+selected and last-known-good cache provenance, and the retained lifecycle job
+result. `system.refresh` always reprobes the host. It fetches signed release
+metadata only when the embedded contract contains a production public key;
+with the current empty key list it performs no network request and reports that
+remote installation is disabled. `system.install` accepts no URL, tag, asset
+name or path from the client. It can install only the exact in-memory verified
+snapshot for the complete running kernel, rechecks the durable index checkpoint
+before final selection and returns `release_key_not_configured` while production
+trust is absent.
+
 `blocked` covers any condition where guessing would be unsafe: ambiguous
 controller selection, an access policy the bridge will not override, a foreign
 owned object, or cleanup that could not prove the previous USB/audio objects
@@ -137,8 +150,10 @@ does not understand says so plainly rather than rendering a broken panel; this
 matters because the Decky plugin and the daemon are packaged separately and can
 be updated independently.
 
-Protocol version 9 adds exact selected/LKG candidate provenance, lifecycle job
-state and the serialized module load/unload methods. It retains the version 5
+Protocol version 10 adds signed-release status plus serialized release refresh
+and exact prebuilt-install jobs. Version 9 added selected/LKG candidate
+provenance, lifecycle job state and serialized module load/unload methods. It
+retains the version 5
 definition of `realtime` as fresh-report delivery rather than a claimed 1000 Hz
 radio rate and the version 6 controller/audio tuning surface. This is an
 intentional compatibility break: an older UI reports the mismatch instead of

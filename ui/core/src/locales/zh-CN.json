@@ -54,6 +54,7 @@
     "kernel": "运行中的内核",
     "provider": "适配来源",
     "security": "模块安全策略",
+    "release": "签名发布版",
     "ownership": "管理器所有权",
     "modules": "内核模块包",
     "modulesUnknown": "暂时无法读取模块状态。",
@@ -88,9 +89,19 @@
       "signed_release": "签名发布版",
       "explicit_local_build": "本地构建"
     },
+    "releaseState": {
+      "unconfigured": "未配置信任公钥",
+      "not_refreshed": "尚未检查",
+      "exact": "存在精确匹配模块包",
+      "no_exact": "没有精确匹配的预编译包",
+      "revoked": "精确匹配模块包已撤销",
+      "failed": "发布状态检查失败"
+    },
     "job": {
       "label": "内核操作",
       "kind": {
+        "refresh_releases": "检查签名发布版",
+        "install_prebuilt": "安装预编译模块包",
         "load_selected": "加载候选版本",
         "load_last_known_good": "加载已验收版本",
         "unload": "卸载模块"
@@ -136,8 +147,18 @@
     "reason": {
       "status_not_probed": "正在等待系统服务状态。",
       "not_implemented": "当前开发版本尚未开放此操作。",
-      "release_fetch_not_implemented": "当前开发版本尚未启用签名发布下载。",
       "release_key_not_configured": "尚未配置正式的内核发布签名公钥，远程安装已禁用。",
+      "release_not_refreshed": "安装预编译模块包前请先检查签名发布版。",
+      "release_no_exact_artifact": "没有签名预编译包精确匹配当前架构和完整内核版本。",
+      "release_artifact_revoked": "精确匹配的签名模块包已被撤销，不能安装或再次加载。",
+      "release_refresh_failed": "无法刷新签名发布状态。",
+      "release_fetch_failed": "无法下载或验证签名发布版。",
+      "release_index_rejected": "签名发布索引因回滚或内容冲突被拒绝。",
+      "release_install_blocked": "已有记录中的内核事务，当前不能更改所选模块包。",
+      "release_not_installable": "当前发布快照中没有可安装的精确模块包。",
+      "release_snapshot_stale": "发布快照已不匹配当前内核或已接受索引，请重新刷新。",
+      "release_install_failed": "无法安全准备或缓存预编译模块包。",
+      "kernel_state_invalid": "持久化内核管理器状态无效或路径不安全。",
       "local_build_not_implemented": "当前开发版本尚未启用经过验证的本地构建任务。",
       "module_lifecycle_not_implemented": "当前开发版本尚未启用安全的模块移除。",
       "lifecycle_busy": "另一个内核操作仍在执行。",
@@ -224,6 +245,8 @@
     "connection": "连接",
     "protocol": "协议版本",
     "loadPolicy": "加载策略",
+    "release": "签名发布版",
+    "releaseDetail": "发布详情",
     "selectedCandidate": "已选候选版本",
     "selectedCandidateDetail": "候选版本详情",
     "knownGoodCandidate": "已验收版本",

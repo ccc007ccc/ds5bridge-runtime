@@ -1,8 +1,8 @@
 //! Kernel-delivery status and settings owned by the always-available daemon.
 //!
-//! Acquisition and loading are intentionally absent until their verification
-//! gates exist. Capability fields make that absence explicit to every front
-//! end instead of exposing buttons backed by partial privileged operations.
+//! Signed acquisition, candidate selection and privileged module transactions
+//! share one operation boundary. Capability fields keep every front end on the
+//! same fail-closed state instead of exposing buttons backed by partial work.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,7 +15,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ds5_bridge::Supervisor;
+use ds5_kernel_manager::acquisition::{
+    self, AcquisitionError, AcquisitionPaths, ReleaseAvailability, ReleaseSnapshot,
+};
 use ds5_kernel_manager::artifact::CachedBundle;
+use ds5_kernel_manager::fetch::ReleaseFetcher;
 use ds5_kernel_manager::platform::{self, HostPlatform, UnsignedModulePolicy};
 use ds5_kernel_manager::transaction::linux::LinuxKernelModules;
 use ds5_kernel_manager::transaction::{
@@ -30,6 +34,7 @@ use serde::{Deserialize, Serialize};
 pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
 pub const KERNEL_STATE_PATH: &str = "/var/lib/ds5bridge/kernel/state/state.json";
 pub const KERNEL_CACHE_ROOT: &str = "/var/lib/ds5bridge/kernel/cache";
+pub const KERNEL_DOWNLOAD_ROOT: &str = "/var/lib/ds5bridge/kernel/downloads";
 const SETTINGS_SCHEMA: u32 = 1;
 const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
 const MAX_SYSFS_VALUE: u64 = 4 * 1024;
@@ -100,6 +105,7 @@ pub struct LifecycleStatus {
     pub applies_when_idle: bool,
     pub bundle: RuntimeBundleStatus,
     pub candidates: CandidateStatuses,
+    pub release: ReleaseStatus,
     pub job: LifecycleJobStatus,
     pub release_trust_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +133,7 @@ impl Default for LifecycleStatus {
                 ownership: RuntimeOwnershipStatus::missing(),
             },
             candidates: CandidateStatuses::default(),
+            release: ReleaseStatus::unconfigured(),
             job: LifecycleJobStatus::default(),
             release_trust_configured: false,
             settings_error: None,
@@ -142,6 +149,93 @@ impl Default for LifecycleStatus {
             },
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReleaseStatus {
+    pub state: ReleaseState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ReleaseStatus {
+    const fn unconfigured() -> Self {
+        Self {
+            state: ReleaseState::Unconfigured,
+            generated_at: None,
+            index_sha256: None,
+            release_tag: None,
+            manifest_sha256: None,
+            reason: Some("release_key_not_configured"),
+            detail: None,
+        }
+    }
+
+    const fn not_refreshed() -> Self {
+        Self {
+            state: ReleaseState::NotRefreshed,
+            generated_at: None,
+            index_sha256: None,
+            release_tag: None,
+            manifest_sha256: None,
+            reason: Some("release_not_refreshed"),
+            detail: None,
+        }
+    }
+
+    fn from_snapshot(snapshot: &ReleaseSnapshot) -> Self {
+        let artifact = snapshot.artifact();
+        Self {
+            state: match snapshot.availability() {
+                ReleaseAvailability::Exact => ReleaseState::Exact,
+                ReleaseAvailability::NoExact => ReleaseState::NoExact,
+                ReleaseAvailability::Revoked => ReleaseState::Revoked,
+            },
+            generated_at: Some(snapshot.generated_at()),
+            index_sha256: Some(snapshot.index_sha256().to_owned()),
+            release_tag: artifact.map(|artifact| artifact.release_tag.clone()),
+            manifest_sha256: artifact.map(|artifact| artifact.manifest_sha256.clone()),
+            reason: match snapshot.availability() {
+                ReleaseAvailability::Exact => None,
+                ReleaseAvailability::NoExact => Some("release_no_exact_artifact"),
+                ReleaseAvailability::Revoked => Some("release_artifact_revoked"),
+            },
+            detail: None,
+        }
+    }
+
+    fn failed(previous: &Self, error: &LifecycleOperationError) -> Self {
+        Self {
+            state: ReleaseState::Failed,
+            generated_at: previous.generated_at,
+            index_sha256: previous.index_sha256.clone(),
+            release_tag: previous.release_tag.clone(),
+            manifest_sha256: previous.manifest_sha256.clone(),
+            reason: Some(error.code()),
+            detail: Some(error.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseState {
+    Unconfigured,
+    NotRefreshed,
+    Exact,
+    NoExact,
+    Revoked,
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
@@ -239,6 +333,8 @@ pub enum LifecycleJobState {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleJobKind {
+    RefreshReleases,
+    InstallPrebuilt,
     LoadSelected,
     LoadLastKnownGood,
     Unload,
@@ -386,6 +482,25 @@ struct PlatformSnapshot {
     candidates: CandidateStatuses,
 }
 
+#[derive(Debug, Clone)]
+struct ReleaseRecord {
+    status: ReleaseStatus,
+    snapshot: Option<ReleaseSnapshot>,
+}
+
+impl ReleaseRecord {
+    fn new(trust_configured: bool) -> Self {
+        Self {
+            status: if trust_configured {
+                ReleaseStatus::not_refreshed()
+            } else {
+                ReleaseStatus::unconfigured()
+            },
+            snapshot: None,
+        }
+    }
+}
+
 impl PlatformSnapshot {
     fn probe(contract: &Contract, manager_paths: &ManagerPaths) -> Self {
         match platform::probe_host() {
@@ -455,6 +570,7 @@ struct RuntimePaths {
 struct ManagerPaths {
     state: PathBuf,
     cache_root: PathBuf,
+    download_root: PathBuf,
 }
 
 impl Default for ManagerPaths {
@@ -462,6 +578,7 @@ impl Default for ManagerPaths {
         Self {
             state: KERNEL_STATE_PATH.into(),
             cache_root: KERNEL_CACHE_ROOT.into(),
+            download_root: KERNEL_DOWNLOAD_ROOT.into(),
         }
     }
 }
@@ -543,6 +660,12 @@ pub enum LifecycleOperationError {
     PlatformUnavailable(String),
     #[error("the current kernel policy blocks unsigned project modules")]
     SecurityBlocked,
+    #[error("no production kernel-release signing key is configured")]
+    ReleaseTrustUnavailable,
+    #[error("no exact verified release snapshot is ready: {0}")]
+    ReleaseUnavailable(&'static str),
+    #[error("kernel release acquisition failed: {0}")]
+    Acquisition(#[source] AcquisitionError),
     #[error("the {candidate_source} kernel candidate is not ready: {reason}")]
     CandidateUnavailable {
         candidate_source: CandidateSource,
@@ -571,6 +694,9 @@ impl LifecycleOperationError {
             Self::OperationLockPoisoned => "lifecycle_restart_required",
             Self::PlatformUnavailable(_) => "platform_unavailable",
             Self::SecurityBlocked => "module_signature_required",
+            Self::ReleaseTrustUnavailable => "release_key_not_configured",
+            Self::ReleaseUnavailable(reason) => reason,
+            Self::Acquisition(error) => error.code(),
             Self::CandidateUnavailable { .. } => "candidate_unavailable",
             Self::NotOwned => "module_not_owned",
             Self::KernelBackend(_) => "kernel_backend_unavailable",
@@ -642,6 +768,7 @@ pub struct Lifecycle {
     settings: Mutex<Settings>,
     settings_error: Mutex<Option<String>>,
     platform: RwLock<PlatformSnapshot>,
+    release: RwLock<ReleaseRecord>,
     runtime_paths: RuntimePaths,
     manager_paths: ManagerPaths,
     operation: Mutex<()>,
@@ -677,12 +804,14 @@ impl Lifecycle {
             Err(error) => (Settings::fail_closed(), Some(error)),
         };
         let platform = PlatformSnapshot::probe(&contract, &manager_paths);
+        let release = ReleaseRecord::new(!contract.trusted_public_keys.is_empty());
         Ok(Self {
             contract,
             settings_path,
             settings: Mutex::new(settings),
             settings_error: Mutex::new(settings_error),
             platform: RwLock::new(platform),
+            release: RwLock::new(release),
             runtime_paths,
             manager_paths,
             operation: Mutex::new(()),
@@ -697,6 +826,118 @@ impl Lifecycle {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             PlatformSnapshot::probe(&self.contract, &self.manager_paths);
+    }
+
+    pub fn refresh_system(&self) -> Result<(), LifecycleOperationError> {
+        if self.contract.trusted_public_keys.is_empty() {
+            let _operation = self.try_operation_lock()?;
+            self.refresh_platform();
+            *self
+                .release
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = ReleaseRecord::new(false);
+            return Ok(());
+        }
+
+        self.run_lifecycle_job(
+            LifecycleJobKind::RefreshReleases,
+            None,
+            || {
+                self.refresh_platform();
+                let outcome = (|| {
+                    let platform = self.platform_for_operation(false)?;
+                    let fetcher = ReleaseFetcher::new(&self.contract)
+                        .map_err(AcquisitionError::from)
+                        .map_err(LifecycleOperationError::Acquisition)?;
+                    acquisition::refresh_release(
+                        &fetcher,
+                        &platform.target,
+                        &self.manager_paths.state,
+                    )
+                    .map_err(LifecycleOperationError::Acquisition)
+                })();
+                match &outcome {
+                    Ok(snapshot) => {
+                        *self
+                            .release
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ReleaseRecord {
+                            status: ReleaseStatus::from_snapshot(snapshot),
+                            snapshot: Some(snapshot.clone()),
+                        };
+                    }
+                    Err(error) => {
+                        let mut release = self
+                            .release
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let status = ReleaseStatus::failed(&release.status, error);
+                        *release = ReleaseRecord {
+                            status,
+                            snapshot: None,
+                        };
+                    }
+                }
+                outcome
+            },
+            |snapshot| {
+                snapshot
+                    .artifact()
+                    .map(|artifact| artifact.manifest_sha256.clone())
+            },
+        )
+        .map(|_| ())
+    }
+
+    pub fn install_prebuilt(&self) -> Result<CachedBundle, LifecycleOperationError> {
+        if self.contract.trusted_public_keys.is_empty() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        let manifest_sha256 = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status
+            .manifest_sha256
+            .clone();
+        self.run_lifecycle_job(
+            LifecycleJobKind::InstallPrebuilt,
+            manifest_sha256,
+            || {
+                let platform = self.platform_for_operation(false)?;
+                let snapshot = self.release_snapshot_for_install()?;
+                let fetcher = ReleaseFetcher::new(&self.contract)
+                    .map_err(AcquisitionError::from)
+                    .map_err(LifecycleOperationError::Acquisition)?;
+                let paths = AcquisitionPaths::new(
+                    &self.manager_paths.state,
+                    &self.manager_paths.cache_root,
+                    &self.manager_paths.download_root,
+                );
+                let result =
+                    acquisition::install_prebuilt(&fetcher, &platform.target, &paths, &snapshot)
+                        .map_err(LifecycleOperationError::Acquisition);
+                if result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.code(),
+                        "release_index_rejected" | "release_snapshot_stale"
+                    )
+                }) {
+                    let error = result.as_ref().unwrap_err();
+                    let mut release = self
+                        .release
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let status = ReleaseStatus::failed(&release.status, error);
+                    *release = ReleaseRecord {
+                        status,
+                        snapshot: None,
+                    };
+                }
+                result
+            },
+            |cached| Some(cached.bundle.manifest_sha256.clone()),
+        )
     }
 
     pub fn load_policy(&self) -> LoadPolicy {
@@ -768,31 +1009,37 @@ impl Lifecycle {
             CandidateSource::LastKnownGood => LifecycleJobKind::LoadLastKnownGood,
         };
         let manifest_sha256 = self.candidate_manifest(source);
-        self.run_kernel_job(kind, manifest_sha256, || {
-            let platform = self.platform_for_operation(true)?;
-            self.require_empty_runtime()?;
-            self.require_candidate(source)?;
-            let mut kernel =
-                LinuxKernelModules::discover().map_err(LifecycleOperationError::KernelBackend)?;
-            let mut health = NativeBundleHealth {
-                paths: self.runtime_paths.clone(),
-                timeout: NATIVE_HEALTH_TIMEOUT,
-                poll_interval: NATIVE_HEALTH_POLL_INTERVAL,
-            };
-            load_recorded_transaction(
-                RecordedLoad {
-                    state_path: &self.manager_paths.state,
-                    cache_root: &self.manager_paths.cache_root,
-                    contract: &self.contract,
-                    target: &platform.target,
-                    boot_id: &platform.boot_id,
-                    source,
-                },
-                &mut kernel,
-                &mut health,
-            )
-            .map_err(LifecycleOperationError::Transaction)
-        })
+        self.run_lifecycle_job(
+            kind,
+            manifest_sha256,
+            || {
+                let platform = self.platform_for_operation(true)?;
+                self.require_empty_runtime()?;
+                self.require_candidate(source)?;
+                self.require_candidate_not_revoked(source)?;
+                let mut kernel = LinuxKernelModules::discover()
+                    .map_err(LifecycleOperationError::KernelBackend)?;
+                let mut health = NativeBundleHealth {
+                    paths: self.runtime_paths.clone(),
+                    timeout: NATIVE_HEALTH_TIMEOUT,
+                    poll_interval: NATIVE_HEALTH_POLL_INTERVAL,
+                };
+                load_recorded_transaction(
+                    RecordedLoad {
+                        state_path: &self.manager_paths.state,
+                        cache_root: &self.manager_paths.cache_root,
+                        contract: &self.contract,
+                        target: &platform.target,
+                        boot_id: &platform.boot_id,
+                        source,
+                    },
+                    &mut kernel,
+                    &mut health,
+                )
+                .map_err(LifecycleOperationError::Transaction)
+            },
+            |attempt| Some(attempt.manifest_sha256.clone()),
+        )
     }
 
     pub fn unload_kernel(
@@ -800,24 +1047,29 @@ impl Lifecycle {
         supervisor: &Supervisor,
     ) -> Result<Attempt, LifecycleOperationError> {
         let manifest_sha256 = self.runtime_bundle().ownership.manifest_sha256;
-        self.run_kernel_job(LifecycleJobKind::Unload, manifest_sha256, || {
-            let platform = self.platform_for_operation(false)?;
-            if !self.runtime_bundle().ownership.current_boot_recorded {
-                return Err(LifecycleOperationError::NotOwned);
-            }
-            let mut kernel =
-                LinuxKernelModules::discover().map_err(LifecycleOperationError::KernelBackend)?;
-            let mut quiesce = SupervisorQuiesce { supervisor };
-            unload_owned_transaction(
-                &self.manager_paths.state,
-                &self.contract,
-                &platform.target,
-                &platform.boot_id,
-                &mut kernel,
-                &mut quiesce,
-            )
-            .map_err(LifecycleOperationError::Transaction)
-        })
+        self.run_lifecycle_job(
+            LifecycleJobKind::Unload,
+            manifest_sha256,
+            || {
+                let platform = self.platform_for_operation(false)?;
+                if !self.runtime_bundle().ownership.current_boot_recorded {
+                    return Err(LifecycleOperationError::NotOwned);
+                }
+                let mut kernel = LinuxKernelModules::discover()
+                    .map_err(LifecycleOperationError::KernelBackend)?;
+                let mut quiesce = SupervisorQuiesce { supervisor };
+                unload_owned_transaction(
+                    &self.manager_paths.state,
+                    &self.contract,
+                    &platform.target,
+                    &platform.boot_id,
+                    &mut kernel,
+                    &mut quiesce,
+                )
+                .map_err(LifecycleOperationError::Transaction)
+            },
+            |attempt| Some(attempt.manifest_sha256.clone()),
+        )
     }
 
     fn platform_for_operation(
@@ -870,6 +1122,33 @@ impl Lifecycle {
         }
     }
 
+    fn require_candidate_not_revoked(
+        &self,
+        source: CandidateSource,
+    ) -> Result<(), LifecycleOperationError> {
+        let manifest_sha256 = {
+            let snapshot = self
+                .platform
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let candidate = match source {
+                CandidateSource::Selected => &snapshot.candidates.selected,
+                CandidateSource::LastKnownGood => &snapshot.candidates.last_known_good,
+            };
+            candidate.manifest_sha256.clone()
+        };
+        let release = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if candidate_matches_revoked_release(manifest_sha256.as_deref(), &release.status) {
+            return Err(LifecycleOperationError::ReleaseUnavailable(
+                "release_artifact_revoked",
+            ));
+        }
+        Ok(())
+    }
+
     fn require_empty_runtime(&self) -> Result<(), LifecycleOperationError> {
         if self.runtime_bundle().empty_for_load() {
             Ok(())
@@ -878,12 +1157,31 @@ impl Lifecycle {
         }
     }
 
-    fn run_kernel_job(
+    fn release_snapshot_for_install(&self) -> Result<ReleaseSnapshot, LifecycleOperationError> {
+        let release = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if release.status.state != ReleaseState::Exact {
+            return Err(LifecycleOperationError::ReleaseUnavailable(
+                release.status.reason.unwrap_or("release_not_installable"),
+            ));
+        }
+        release
+            .snapshot
+            .clone()
+            .ok_or(LifecycleOperationError::ReleaseUnavailable(
+                "release_snapshot_stale",
+            ))
+    }
+
+    fn run_lifecycle_job<T>(
         &self,
         kind: LifecycleJobKind,
         manifest_sha256: Option<String>,
-        operation: impl FnOnce() -> Result<Attempt, LifecycleOperationError>,
-    ) -> Result<Attempt, LifecycleOperationError> {
+        operation: impl FnOnce() -> Result<T, LifecycleOperationError>,
+        success_manifest: impl FnOnce(&T) -> Option<String>,
+    ) -> Result<T, LifecycleOperationError> {
         let _operation = self.try_operation_lock()?;
         let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         *self
@@ -906,14 +1204,14 @@ impl Lifecycle {
         let result = operation();
         self.refresh_platform();
         match result {
-            Ok(attempt) => {
+            Ok(value) => {
                 completion.finish(
                     LifecycleJobState::Succeeded,
-                    Some(attempt.manifest_sha256.clone()),
+                    success_manifest(&value).or(manifest_sha256),
                     None,
                     None,
                 );
-                Ok(attempt)
+                Ok(value)
             }
             Err(error) => {
                 completion.finish(
@@ -952,6 +1250,17 @@ impl Lifecycle {
         let load_policy = self.load_policy();
         let bundle = runtime_bundle(&self.contract, &self.runtime_paths, &snapshot.ownership);
         let job = self.job_status();
+        let release_record = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let release_snapshot_ready = release_record.snapshot.is_some();
+        let release = release_record.status;
+        let selected_revoked = candidate_matches_revoked_release(
+            snapshot.candidates.selected.manifest_sha256.as_deref(),
+            &release,
+        );
         let release_trust_configured = !self.contract.trusted_public_keys.is_empty();
         let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
             platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
@@ -972,11 +1281,6 @@ impl Lifecycle {
                 RuntimeBundleState::LoadedCompatible => LifecycleState::ModuleUnowned,
             }
         };
-        let release_unavailable = if release_trust_configured {
-            ActionCapability::unavailable("release_fetch_not_implemented")
-        } else {
-            ActionCapability::unavailable("release_key_not_configured")
-        };
         let operation_busy = job.state == LifecycleJobState::Running;
         let set_load_policy = if operation_busy {
             ActionCapability::unavailable("lifecycle_busy")
@@ -988,12 +1292,46 @@ impl Lifecycle {
         } else {
             ActionCapability::available()
         };
+        let refresh_releases = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if snapshot.platform.is_none() {
+            ActionCapability::unavailable("platform_unavailable")
+        } else if !release_trust_configured {
+            ActionCapability::unavailable("release_key_not_configured")
+        } else {
+            ActionCapability::available()
+        };
+        let install_prebuilt = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if snapshot.platform.is_none() {
+            ActionCapability::unavailable("platform_unavailable")
+        } else if !release_trust_configured {
+            ActionCapability::unavailable("release_key_not_configured")
+        } else {
+            match release.state {
+                ReleaseState::Exact if release_snapshot_ready => ActionCapability::available(),
+                ReleaseState::Exact => ActionCapability::unavailable("release_snapshot_stale"),
+                ReleaseState::Unconfigured => {
+                    ActionCapability::unavailable("release_key_not_configured")
+                }
+                ReleaseState::NotRefreshed => {
+                    ActionCapability::unavailable("release_not_refreshed")
+                }
+                ReleaseState::NoExact => ActionCapability::unavailable("release_no_exact_artifact"),
+                ReleaseState::Revoked => ActionCapability::unavailable("release_artifact_revoked"),
+                ReleaseState::Failed => ActionCapability::unavailable(
+                    release.reason.unwrap_or("release_refresh_failed"),
+                ),
+            }
+        };
         let load = if operation_busy {
             ActionCapability::unavailable("lifecycle_busy")
         } else if snapshot.platform.is_none() {
             ActionCapability::unavailable("platform_unavailable")
         } else if security_blocked {
             ActionCapability::unavailable("module_signature_required")
+        } else if selected_revoked {
+            ActionCapability::unavailable("release_artifact_revoked")
         } else if bundle.ownership.current_boot_recorded {
             ActionCapability::unavailable("module_already_loaded")
         } else if !bundle.empty_for_load() {
@@ -1027,6 +1365,7 @@ impl Lifecycle {
             applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
             bundle,
             candidates: snapshot.candidates,
+            release,
             job,
             release_trust_configured,
             settings_error: self
@@ -1037,8 +1376,8 @@ impl Lifecycle {
             actions: LifecycleActions {
                 set_load_policy,
                 refresh_platform,
-                refresh_releases: release_unavailable.clone(),
-                install_prebuilt: release_unavailable,
+                refresh_releases,
+                install_prebuilt,
                 build_local: ActionCapability::unavailable("local_build_not_implemented"),
                 load,
                 unload,
@@ -1046,6 +1385,15 @@ impl Lifecycle {
             },
         }
     }
+}
+
+fn candidate_matches_revoked_release(
+    manifest_sha256: Option<&str>,
+    release: &ReleaseStatus,
+) -> bool {
+    release.state == ReleaseState::Revoked
+        && manifest_sha256.is_some()
+        && manifest_sha256 == release.manifest_sha256.as_deref()
 }
 
 fn runtime_bundle(
@@ -1526,6 +1874,7 @@ mod tests {
         ManagerPaths {
             state: root.join("kernel/state/state.json"),
             cache_root: root.join("kernel/cache"),
+            download_root: root.join("kernel/downloads"),
         }
     }
 
@@ -1642,15 +1991,105 @@ mod tests {
     #[test]
     fn candidate_and_job_status_are_available_without_runtime_modules() {
         let directory = tempfile::tempdir().unwrap();
-        let status = open_lifecycle(directory.path()).status(false);
+        let lifecycle = open_lifecycle(directory.path());
+        let status = lifecycle.status(false);
 
         assert_eq!(status.candidates.selected.state, CandidateState::Missing);
         assert_eq!(
             status.candidates.last_known_good.state,
             CandidateState::Missing
         );
+        assert_eq!(status.release.state, ReleaseState::Unconfigured);
+        assert_eq!(
+            status.actions.refresh_releases.reason,
+            Some("release_key_not_configured")
+        );
+        assert_eq!(
+            status.actions.install_prebuilt.reason,
+            Some("release_key_not_configured")
+        );
         assert_eq!(status.job, LifecycleJobStatus::default());
         assert_eq!(status.actions.unload.reason, Some("module_not_owned"));
+
+        lifecycle.refresh_system().unwrap();
+        assert_eq!(lifecycle.job_status(), LifecycleJobStatus::default());
+        assert!(matches!(
+            lifecycle.install_prebuilt(),
+            Err(LifecycleOperationError::ReleaseTrustUnavailable)
+        ));
+    }
+
+    #[test]
+    fn a_refreshed_revocation_blocks_matching_selected_and_known_good_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let revoked_manifest = "e".repeat(64);
+        {
+            let mut platform = lifecycle
+                .platform
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            platform
+                .platform
+                .as_mut()
+                .unwrap()
+                .security
+                .unsigned_module_policy = UnsignedModulePolicy::Allowed;
+            let candidate = CandidateStatus {
+                state: CandidateState::Ready,
+                manifest_sha256: Some(revoked_manifest.clone()),
+                origin: Some(ArtifactOrigin::SignedRelease),
+                reason: None,
+                detail: None,
+            };
+            platform.candidates.selected = candidate.clone();
+            platform.candidates.last_known_good = candidate;
+        }
+        {
+            let mut release = lifecycle
+                .release
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            release.status = ReleaseStatus {
+                state: ReleaseState::Revoked,
+                generated_at: Some(11),
+                index_sha256: Some("f".repeat(64)),
+                release_tag: Some("kernel-v0.10.0".into()),
+                manifest_sha256: Some(revoked_manifest),
+                reason: Some("release_artifact_revoked"),
+                detail: None,
+            };
+            release.snapshot = None;
+        }
+
+        assert_eq!(
+            lifecycle.status(false).actions.load.reason,
+            Some("release_artifact_revoked")
+        );
+        assert!(matches!(
+            lifecycle.require_candidate_not_revoked(CandidateSource::Selected),
+            Err(LifecycleOperationError::ReleaseUnavailable(
+                "release_artifact_revoked"
+            ))
+        ));
+        assert!(matches!(
+            lifecycle.require_candidate_not_revoked(CandidateSource::LastKnownGood),
+            Err(LifecycleOperationError::ReleaseUnavailable(
+                "release_artifact_revoked"
+            ))
+        ));
+
+        let error = lifecycle
+            .load_kernel(CandidateSource::Selected)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            LifecycleOperationError::ReleaseUnavailable("release_artifact_revoked")
+        ));
+        assert_eq!(
+            lifecycle.job_status().reason,
+            Some("release_artifact_revoked")
+        );
     }
 
     #[test]
@@ -1717,7 +2156,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let worker_lifecycle = Arc::clone(&lifecycle);
         let worker = std::thread::spawn(move || {
-            worker_lifecycle.run_kernel_job(
+            worker_lifecycle.run_lifecycle_job(
                 LifecycleJobKind::LoadSelected,
                 Some("candidate".into()),
                 || {
@@ -1725,6 +2164,7 @@ mod tests {
                     release_rx.recv().unwrap();
                     Ok(job_attempt())
                 },
+                |attempt| Some(attempt.manifest_sha256.clone()),
             )
         });
         started_rx.recv().unwrap();
@@ -1732,7 +2172,12 @@ mod tests {
         assert!(lifecycle.operation_running());
         assert_eq!(lifecycle.job_status().state, LifecycleJobState::Running);
         assert!(matches!(
-            lifecycle.run_kernel_job(LifecycleJobKind::Unload, None, || Ok(job_attempt())),
+            lifecycle.run_lifecycle_job(
+                LifecycleJobKind::Unload,
+                None,
+                || Ok(job_attempt()),
+                |attempt| Some(attempt.manifest_sha256.clone()),
+            ),
             Err(LifecycleOperationError::Busy)
         ));
         let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
@@ -1773,10 +2218,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let lifecycle = open_lifecycle(directory.path());
         let error = lifecycle
-            .run_kernel_job(
+            .run_lifecycle_job(
                 LifecycleJobKind::Unload,
                 Some("recorded-manifest".into()),
-                || Err(LifecycleOperationError::NotOwned),
+                || Err::<Attempt, _>(LifecycleOperationError::NotOwned),
+                |attempt| Some(attempt.manifest_sha256.clone()),
             )
             .unwrap_err();
 

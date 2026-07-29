@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acquisition;
 pub mod artifact;
 pub mod fetch;
 pub mod platform;

@@ -54,6 +54,7 @@
     "kernel": "Running kernel",
     "provider": "Provider",
     "security": "Module policy",
+    "release": "Signed release",
     "ownership": "Manager ownership",
     "modules": "Kernel bundle",
     "modulesUnknown": "Module state is not available.",
@@ -88,9 +89,19 @@
       "signed_release": "signed release",
       "explicit_local_build": "local build"
     },
+    "releaseState": {
+      "unconfigured": "Trust key not configured",
+      "not_refreshed": "Not checked",
+      "exact": "Exact bundle available",
+      "no_exact": "No exact prebuilt bundle",
+      "revoked": "Exact bundle revoked",
+      "failed": "Release check failed"
+    },
     "job": {
       "label": "Kernel operation",
       "kind": {
+        "refresh_releases": "Check signed releases",
+        "install_prebuilt": "Install prebuilt bundle",
         "load_selected": "Load selected",
         "load_last_known_good": "Load known good",
         "unload": "Unload modules"
@@ -136,8 +147,18 @@
     "reason": {
       "status_not_probed": "Waiting for the system service status.",
       "not_implemented": "This action is not available in the current development build.",
-      "release_fetch_not_implemented": "Signed release fetching is not enabled in this development build.",
       "release_key_not_configured": "No production kernel-release signing key is configured. Remote installation is disabled.",
+      "release_not_refreshed": "Check signed releases before installing a prebuilt bundle.",
+      "release_no_exact_artifact": "No signed prebuilt bundle matches this exact architecture and kernel release.",
+      "release_artifact_revoked": "The exact signed bundle is revoked and cannot be installed or newly loaded.",
+      "release_refresh_failed": "The signed release status could not be refreshed.",
+      "release_fetch_failed": "The signed release could not be downloaded or verified.",
+      "release_index_rejected": "The signed release index was rejected as stale or conflicting.",
+      "release_install_blocked": "A recorded kernel transaction prevents changing the selected bundle.",
+      "release_not_installable": "The current release snapshot has no installable exact bundle.",
+      "release_snapshot_stale": "The release snapshot no longer matches the running kernel or accepted index; refresh it.",
+      "release_install_failed": "The prebuilt bundle could not be safely prepared or cached.",
+      "kernel_state_invalid": "The persistent kernel-manager state is invalid or unsafe.",
       "local_build_not_implemented": "The verified local-build job is not enabled in this development build.",
       "module_lifecycle_not_implemented": "Safe module removal is not enabled in this development build.",
       "lifecycle_busy": "Another kernel operation is still running.",
@@ -224,6 +245,8 @@
     "connection": "connection",
     "protocol": "protocol",
     "loadPolicy": "load policy",
+    "release": "signed release",
+    "releaseDetail": "release detail",
     "selectedCandidate": "selected candidate",
     "selectedCandidateDetail": "selection detail",
     "knownGoodCandidate": "known-good bundle",

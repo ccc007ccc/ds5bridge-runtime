@@ -132,6 +132,33 @@ function candidateDiagnostic(candidate: LifecycleStatus["candidates"]["selected"
     .join(" ");
 }
 
+function releaseColour(state: LifecycleStatus["release"]["state"], tokens: Tokens): string {
+  switch (state) {
+    case "exact":
+      return tokens.good;
+    case "not_refreshed":
+    case "no_exact":
+      return tokens.fair;
+    case "revoked":
+    case "failed":
+      return tokens.poor;
+    default:
+      return tokens.textDim;
+  }
+}
+
+function releaseDiagnostic(release: LifecycleStatus["release"]): string {
+  return [
+    release.state,
+    release.release_tag,
+    release.manifest_sha256,
+    release.index_sha256,
+    release.reason,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 export function SystemSection({
   system,
   busy = false,
@@ -240,6 +267,21 @@ export function SystemSection({
           {platform
             ? t(`system.unsigned.${platform.security.unsigned_module_policy}`)
             : t("system.unavailable")}
+        </span>
+        <span style={{ color: tokens.textDim }}>{t("system.release")}</span>
+        <span style={{ minWidth: 0, color: releaseColour(system.release.state, tokens) }}>
+          {t(`system.releaseState.${system.release.state}`)}
+          {system.release.release_tag ? (
+            <span style={{ color: tokens.textDim }}> {system.release.release_tag}</span>
+          ) : null}
+          {system.release.manifest_sha256 ? (
+            <span
+              title={system.release.manifest_sha256}
+              style={{ display: "block", color: tokens.textDim, fontFamily: "monospace" }}
+            >
+              {system.release.manifest_sha256.slice(0, 12)}
+            </span>
+          ) : null}
         </span>
         <span style={{ color: tokens.textDim }}>{t("system.ownership")}</span>
         <span
@@ -1392,6 +1434,7 @@ export function Diagnostics({
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(daemonVersion)],
     [t("diagnostics.loadPolicy"), status.system.load_policy],
+    [t("diagnostics.release"), releaseDiagnostic(status.system.release)],
     [
       t("diagnostics.selectedCandidate"),
       candidateDiagnostic(status.system.candidates.selected),
@@ -1458,6 +1501,9 @@ export function Diagnostics({
   }
   if (status.system.job.detail) {
     rows.push([t("diagnostics.kernelJobDetail"), status.system.job.detail]);
+  }
+  if (status.system.release.detail) {
+    rows.push([t("diagnostics.releaseDetail"), status.system.release.detail]);
   }
   if (status.system.platform) {
     rows.push(

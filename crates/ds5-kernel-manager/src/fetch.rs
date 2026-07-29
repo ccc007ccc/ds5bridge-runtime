@@ -124,6 +124,10 @@ impl ReleaseFetcher {
         })
     }
 
+    pub fn contract(&self) -> &Contract {
+        &self.contract
+    }
+
     pub fn fetch_verified_index(&self) -> FetchResult<VerifiedIndex> {
         let document = self.fetch_stable_index_document()?;
         Ok(crate::parse_verified_index(

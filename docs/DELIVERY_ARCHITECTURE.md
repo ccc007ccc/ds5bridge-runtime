@@ -9,11 +9,13 @@ elsewhere.
 
 The product is **not yet installable end to end**. Exact-target metadata,
 crash-loop state, host/runtime inspection, lifecycle jobs, privileged module
-transactions, verified artifact acquisition/preparation/cache and the shared UI
-exist. Production signing, install/build orchestration, package integration and
-fresh-host acceptance do not. The progress table at the end of this document is
-part of the architecture: an item is not treated as implemented until its
-acceptance test passes.
+transactions, verified artifact acquisition/preparation/cache, exact prebuilt
+install orchestration and the shared UI exist. Production signing, local-build
+orchestration, package integration and fresh-host acceptance do not. The
+prebuilt path is therefore present but production-disabled by the empty embedded
+key list. The progress table at the end of this document is part of the
+architecture: an item is not treated as implemented until its acceptance test
+passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -168,11 +170,11 @@ or because the bridge is intentionally stopped; those are different states.
 
 ## Acquisition and verification
 
-After service startup and on an explicit refresh, the lifecycle component may
-fetch the signed stable index with strict timeouts, response-size limits and a
-bounded redirect policy.
-Fetching metadata is safe to do automatically; installing or locally building
-is not.
+On an explicit lifecycle refresh, the component reprobes the host and may fetch
+the signed stable index with strict timeouts, response-size limits and a bounded
+redirect policy. It does not attempt release networking when the embedded
+production key list is empty. Fetching verified metadata may later be scheduled
+automatically; installing or locally building is always an explicit action.
 
 The acquisition library constructs URLs only from the embedded `owner/repo`
 and signed safe asset names. It disables automatic redirects, compression and
@@ -200,7 +202,9 @@ For a prebuilt bundle the manager performs, in order:
    declared size and SHA-256;
 9. decompress with hard output limits and verify the uncompressed size/hash;
 10. inspect each module independently before either is loadable;
-11. atomically publish the complete pair into a content-addressed cache.
+11. atomically publish the complete pair into a content-addressed cache;
+12. recheck the accepted index and persist only that exact cache entry as the
+    selected candidate.
 
 Downloads and staging files are never executable and never accepted through a
 partial cache entry. Cache directories are root-owned, non-symlink, mode 0700;
@@ -211,10 +215,11 @@ replaced. Its strict receipt and every uncompressed module are independently
 revalidated against the current target and embedded consumer contract after a
 manager restart; missing, extra, linked or changed entries fail closed.
 
-Revocation prevents new loads immediately. An already loaded bundle is reported
-as revoked and is replaced at the next safe quiescent point; the manager does
-not rip an active controller out from under a game unless the release is marked
-critical and the user confirms.
+A freshly accepted revocation prevents a matching selected or last-known-good
+manifest from every new load. An already loaded bundle is reported through the
+release status but is not ripped out from under an active game. Automatic safe
+replacement and any future critical-revocation confirmation flow remain
+separate acceptance work.
 
 ## Explicit local build
 
@@ -477,13 +482,13 @@ They describe tested code in the repositories, not intent.
 | D04 | Atomic selection/pending/LKG/quarantine/index/ownership state | done | schema-5 locked state, exact-candidate and boot-recovery tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
-| D07 | Always-available lifecycle service and protocol | done | protocol-9 socket/status/candidate/job/ownership/policy tests run without project modules or a controller |
-| D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
+| D07 | Always-available lifecycle service and protocol | done | protocol-10 socket/status/release/candidate/job/ownership/policy tests run without project modules or a controller |
+| D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS plus end-to-end checkpoint/manifest/private-staging/cache/final-selection orchestration; rollback, interruption, tampering and hostile HTTP tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
 | D10 | Privileged load, health, unload and rollback | partial | serialized daemon jobs now call the locked same-fd Linux transactions, exact native-readiness probe and non-forced rollback/unload; exact-kernel hardware acceptance and cross-restart job history pending |
-| D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, and every attach requires current-boot ownership; reboot/reconnect acceptance pending |
+| D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, every attach requires current-boot ownership, and accepted revocations block matching new loads; reboot/reconnect acceptance pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
-| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show candidate provenance, retained job result and gated load/unload controls from one protocol-9 component tree; install/build flows and final viewport acceptance pending |
+| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-10 component tree; exact prebuilt install is capability-gated, while local build and final viewport acceptance remain pending |
 | D14 | SteamOS Decky bootstrap/install/uninstall | partial | audited root/API manifest and package guards exist; fixed bootstrap, service install/remove and fresh SteamOS acceptance pending |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |

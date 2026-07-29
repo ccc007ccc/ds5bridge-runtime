@@ -430,6 +430,46 @@ describe("kernel lifecycle controls", () => {
     expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
   });
 
+  it("shows an exact signed release and enables the explicit install action", () => {
+    const install = vi.fn();
+    const available = {
+      ...system,
+      release_trust_configured: true,
+      release: {
+        state: "exact" as const,
+        generated_at: 1_753_800_000,
+        index_sha256: "b".repeat(64),
+        release_tag: "kernel-v0.10.0",
+        manifest_sha256: "a".repeat(64),
+      },
+      actions: {
+        ...system.actions,
+        refresh_releases: { available: true },
+        install_prebuilt: { available: true },
+      },
+    };
+    render(
+      <SystemSection
+        system={available}
+        onRefresh={() => {}}
+        onLoadPolicy={() => {}}
+        onInstall={install}
+        onBuild={() => {}}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("Exact bundle available")).toBeTruthy();
+    expect(screen.getByText(/kernel-v0\.10\.0/)).toBeTruthy();
+    expect(screen.getByText("aaaaaaaaaaaa")).toBeTruthy();
+    const button = screen.getByTestId("system-install");
+    expect(button).toHaveProperty("disabled", false);
+    fireEvent.click(button);
+    expect(install).toHaveBeenCalledOnce();
+  });
+
   it("shows exact candidate provenance and disables actions during a kernel job", () => {
     const running = {
       ...system,

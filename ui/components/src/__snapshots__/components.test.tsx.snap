@@ -20,6 +20,7 @@ module ownershipmissing
 connection      connected
 protocol        1
 load policy     startup
+signed release  unconfigured release_key_not_configured
 selected candidatemissing
 known-good bundlemissing
 kernel job      id=0 idle
@@ -294,6 +295,7 @@ module ownershipmissing
 connection      connected
 protocol        1
 load policy     startup
+signed release  unconfigured release_key_not_configured
 selected candidatemissing
 known-good bundlemissing
 kernel job      id=0 idle
@@ -778,6 +780,7 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
 连接              connected
 协议版本            1
 加载策略            startup
+签名发布版           unconfigured release_key_not_configured
 已选候选版本          missing
 已验收版本           missing
 内核任务            id=0 idle

@@ -123,6 +123,15 @@ preparation, independent ELF `.modinfo` checks, immutable content-addressed
 cache, bounded fixed-origin HTTPS acquisition and schema-5 state machine are
 implemented and unit tested. The schema-5 state machine prevents overlapping
 load attempts and retains exact ownership across a daemon restart.
+The acquisition orchestrator now accepts a verified stable-index checkpoint,
+classifies the complete running target as exact/missing/revoked, validates the
+index-bound manifest, downloads into a private per-attempt directory, atomically
+publishes or revalidates the immutable cache entry, rechecks the accepted index
+immediately before selection and persists only that exact signed candidate.
+Interrupted downloads, concurrent newer indexes, unexpected staging entries,
+unsafe directory modes, pending transactions and existing-cache tampering all
+fail closed without broad recursive cleanup.
+
 Policy-isolated resolvers now reopen only the selected or last-known-good
 content address requested by their caller; they bind the complete target,
 manifest hash and, for an explicit selection, its signed-release or local-build
@@ -141,7 +150,10 @@ fixed root-owned dependency loader, bounded execution, same-descriptor hash
 verification, `finit_module` without bypass flags and non-blocking
 `delete_module` without force. Serialized lifecycle jobs now connect this
 adapter to exact selected/LKG cache resolvers, the shared control protocol and
-the native readiness probe. Bridge startup and module mutation share the same
+the native readiness probe. Release refresh and exact prebuilt installation use
+that same lifecycle operation boundary. A freshly accepted revocation blocks a
+matching selected or last-known-good hash from every new load; an active session
+is not forcibly removed. Bridge startup and module mutation share the same
 operation lock, so an unload cannot pass a concurrently starting USB/audio
 session. Unload first quiesces the supervisor and is permitted only for exact
 current-boot manager ownership. The daemon retains a typed job result for every
@@ -150,10 +162,12 @@ the cross-restart recovery authority.
 
 The native health adapter shares the daemon's runtime probe and requires exact
 candidate ABI/version values, the project UDC and UAC class, and a character
-device whose major/minor matches sysfs. Production public keys, remote
-install/local-build orchestration, package/service integration and fresh-host
-exact-kernel acceptance are still absent. With no trusted key in the embedded
-contract, remote module loading is impossible rather than implicitly insecure.
+device whose major/minor matches sysfs. Prebuilt remote-install orchestration is
+implemented, but the production public key and protected signed release are
+still absent, as are local-build orchestration, package/service integration and
+fresh-host exact-kernel acceptance. With no trusted key in the embedded
+contract, refresh performs no release-network request and installation fails
+with a stable disabled reason rather than trusting unsigned bytes.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

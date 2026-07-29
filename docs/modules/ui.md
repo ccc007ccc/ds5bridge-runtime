@@ -5,12 +5,14 @@ application. The whole point is that a feature is written once.
 
 Status: the shared runtime and tuning surface is implemented as `ui/core`,
 `ui/components`, `ui/decky` and `ui/desktop`. Both bundles build and typecheck,
-and protocol-9 client/component tests pass. The lifecycle page exposes verified
+and protocol-10 client/component tests pass. The lifecycle page exposes verified
 host/module facts, current-boot manager ownership, exact selected/LKG candidate
-provenance, retained job results and loading-policy persistence. Load/unload are
-enabled only from daemon capabilities; install/build remain disabled until
-their trust and worker gates exist. See "Where each shell can actually run"
-below for the remaining viewport acceptance constraint.
+provenance, signed-release status, retained job results and loading-policy
+persistence. Prebuilt install and load/unload are enabled only from daemon
+capabilities. The install flow is wired but remains production-disabled while
+the embedded release-key list is empty; local build remains disabled until its
+provider/worker gate exists. See "Where each shell can actually run" below for
+the remaining viewport acceptance constraint.
 
 ## Why the shapes are what they are
 
@@ -97,18 +99,20 @@ and commit after 150 ms, so Decky's narrow panel does not flood the daemon.
 Every trim defaults to 0 dB / 1.0x and reset restores exact unity.
 
 **System** reports the exact distribution, running kernel, provider, Secure
-Boot/lockdown-derived module policy and the ABI of each loaded project module.
-It contains one shared startup/controller/manual segmented control. Install,
+Boot/lockdown-derived module policy, signed-release classification/tag/manifest
+and the ABI of each loaded project module. It contains one shared
+startup/controller/manual segmented control. Refresh, exact prebuilt install,
 local build, load/unload and remove commands are rendered from daemon-provided
 capabilities, so an unfinished or unsafe backend is visible but cannot be
-invoked.
+invoked. A matching signed revocation disables a new selected-candidate load;
+the UI never tears down an already active game session automatically.
 
 **Diagnostics** is selectable text containing dropped reports, audio errors,
 bridge latency percentiles, claimed node paths, daemon and protocol versions.
 It also includes every effective controller/audio setting, including polling,
 routes, switches, gains, idle timeout, buffer, interval and calibration trims.
-Kernel/provider/build-readiness facts and per-module ABI expectations are
-included in the same redacted block.
+Kernel/provider/build-readiness facts, signed release/index identifiers and
+per-module ABI expectations are included in the same redacted block.
 
 All labels, hints, choices and status text are supplied by the shared English
 and Simplified Chinese locale catalogs. A control cannot exist in only one shell
@@ -131,7 +135,7 @@ rate that flickers between 498 and 502 reads as instability that is not there.
 A shared-panel test renders compact and wide layouts, navigates every page and
 asserts that both expose the same polling, controller, route, gain, audio,
 calibration, self-test, lifecycle and diagnostic controls. Callback tests verify
-each enabled control issues the matching protocol-9 method. Component snapshots
+each enabled control issues the matching protocol-10 method. Component snapshots
 still cover both token sets, and English/Chinese lifecycle facts and action
 states are tested from the same component.
 

@@ -912,14 +912,14 @@ fn handle(
             "lifecycle_busy",
             "a kernel lifecycle operation is running",
         ),
-        "system.refresh" => {
-            lifecycle.refresh_platform();
-            serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.refresh" => match lifecycle.refresh_system() {
+            Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                })
-        }
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
         "system.load_policy" => {
             let Some(policy) = request
                 .params
@@ -945,6 +945,14 @@ fn handle(
             }
         }
         "system.load" => match lifecycle.load_kernel(CandidateSource::Selected) {
+            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
+        "system.install" => match lifecycle.install_prebuilt() {
             Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
@@ -1255,11 +1263,23 @@ mod tests {
         assert_eq!(status["version"], crate::PROTOCOL_VERSION);
         assert_eq!(status["result"]["system"]["load_policy"], "startup");
         assert!(status["result"]["system"]["candidates"]["selected"]["state"].is_string());
+        assert_eq!(
+            status["result"]["system"]["release"]["state"],
+            "unconfigured"
+        );
         assert_eq!(status["result"]["system"]["job"]["state"], "idle");
         assert_eq!(
             status["result"]["system"]["actions"]["install_prebuilt"]["available"],
             false
         );
+
+        let refreshed = request(r#"{"id":4,"method":"system.refresh"}"#);
+        assert_eq!(
+            refreshed["result"]["system"]["release"]["state"],
+            "unconfigured"
+        );
+        let install = request(r#"{"id":5,"method":"system.install"}"#);
+        assert_eq!(install["error"]["code"], "release_key_not_configured");
 
         let invalid =
             request(r#"{"id":2,"method":"system.load_policy","params":{"policy":"sometimes"}}"#);
