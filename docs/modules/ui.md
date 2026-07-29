@@ -3,10 +3,12 @@
 One component set, two shells: a Decky plugin panel and a Tauri desktop
 application. The whole point is that a feature is written once.
 
-Status: implemented as `ui/core`, `ui/components`, `ui/decky` and `ui/desktop`.
-Both bundles build and typecheck and all UI tests pass. Neither rebuilt shell
-has yet been run against the protocol-v6 daemon on this machine -- see
-"Where each shell can actually run" below.
+Status: the shared runtime and tuning surface is implemented as `ui/core`,
+`ui/components`, `ui/decky` and `ui/desktop`. Both bundles build and typecheck,
+and protocol-7 client/component tests pass. The lifecycle page exposes verified
+host/module facts and loading-policy persistence; install/build/load jobs remain
+disabled until their daemon gates exist. See "Where each shell can actually
+run" below for the remaining viewport acceptance constraint.
 
 ## Why the shapes are what they are
 
@@ -26,7 +28,7 @@ is that parity is structural rather than maintained by discipline.
 
 ```
 ui/core/        state, formatting, the control-socket client. No rendering.
-ui/components/ every widget plus the shared four-page BridgePanel.
+ui/components/ every widget plus the shared five-page BridgePanel.
 ui/decky/      Decky shell: transport and compact theme only.
 ui/desktop/    Tauri shell: transport and wide theme only.
 ```
@@ -52,7 +54,8 @@ token set is the only styling difference permitted between shells.
 
 ## Pages and controls
 
-The fixed 48 px tab bar has Overview, Input, Audio and Diagnostics pages.
+The stable-height tab bar has Overview, Input, Audio, System and Diagnostics
+pages. The same five tabs render in Decky and desktop.
 
 **Overview** has the bridge switch, state and live link readings. State text distinguishes
 cases that need different actions:
@@ -91,10 +94,19 @@ channel trims and tone/rumble self-tests. Sliders update locally while dragged
 and commit after 150 ms, so Decky's narrow panel does not flood the daemon.
 Every trim defaults to 0 dB / 1.0x and reset restores exact unity.
 
+**System** reports the exact distribution, running kernel, provider, Secure
+Boot/lockdown-derived module policy and the ABI of each loaded project module.
+It contains one shared startup/controller/manual segmented control. Install,
+local build, load/unload and remove commands are rendered from daemon-provided
+capabilities, so an unfinished or unsafe backend is visible but cannot be
+invoked.
+
 **Diagnostics** is selectable text containing dropped reports, audio errors,
 bridge latency percentiles, claimed node paths, daemon and protocol versions.
 It also includes every effective controller/audio setting, including polling,
 routes, switches, gains, idle timeout, buffer, interval and calibration trims.
+Kernel/provider/build-readiness facts and per-module ABI expectations are
+included in the same redacted block.
 
 All labels, hints, choices and status text are supplied by the shared English
 and Simplified Chinese locale catalogs. A control cannot exist in only one shell
@@ -116,9 +128,10 @@ rate that flickers between 498 and 502 reads as instability that is not there.
 
 A shared-panel test renders compact and wide layouts, navigates every page and
 asserts that both expose the same polling, controller, route, gain, audio,
-calibration, self-test and diagnostic controls. Callback tests verify each
-control issues the matching protocol-v6 method. Component snapshots still cover
-both token sets.
+calibration, self-test, lifecycle and diagnostic controls. Callback tests verify
+each enabled control issues the matching protocol-7 method. Component snapshots
+still cover both token sets, and English/Chinese lifecycle facts and action
+states are tested from the same component.
 
 `core/` is tested without a DOM: given two snapshots and a time delta, the
 derived rate is exact; given buckets, the percentile is within the bucket width.
@@ -156,12 +169,12 @@ typechecks" on this machine; it needs an ordinary desktop Linux to go further.
 
 ## Decisions the implementation closed
 
-**Starting the daemon from the GUI: no.** Both shells attach to a daemon someone
-else started and say plainly when there is none. Starting it would mean
-privilege escalation from a GUI, and a front end that can silently acquire root
-is a much larger thing than a panel with a switch. The Decky backend is the
-exception only in that Decky already runs it as root, and it still does not
-start the daemon.
+**Silently starting or installing the daemon from the GUI: no.** Both runtime
+shells attach to the installed system service and say plainly when it is absent.
+A future packaged bootstrap may expose an explicit, confirmed Install action
+through the platform authorization adapter; it accepts no caller-selected
+command, URL or filesystem path. Decky's normal byte-forwarding backend still
+does not start services on panel load.
 
 **Drawing the distribution from raw buckets: yes.** Thirteen integers at 10 Hz
 is nothing, and the buckets turned out to be the only way to show that the link

@@ -371,7 +371,7 @@ They describe tested code in the repositories, not intent.
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | not started | hostile HTTP and interruption tests |
-| D09 | Safe decompression and independent module inspection | partial | independent runtime ABI/node inspection exists; archive size/symlink/modinfo tests pending |
+| D09 | Safe decompression and independent module inspection | partial | bounded zstd, dual-hash, no-symlink and ELF `.modinfo` checks pass; atomic cache publication pending |
 | D10 | Privileged load, health, unload and rollback | not started | exact-kernel VM plus injected failures |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |

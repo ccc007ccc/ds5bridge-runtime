@@ -43,6 +43,15 @@ repository comes from the embedded contract. Remote manifests must come from a
 clean source revision. An explicit local build may record dirty source, but it
 still must match the accepted ABI, minimum stage and exact running kernel.
 
+Artifact preparation accepts only owner-private mode-`0700` source/output
+directories and regular, single-link, non-writable-by-others compressed files
+opened with `O_NOFOLLOW`. Each module is capped at 16 MiB compressed and 64 MiB
+uncompressed; the pair is capped at 128 MiB. The zstd stream is written to a
+new mode-`0600` file while enforcing the declared size and SHA-256. Its ELF
+`.modinfo` must then independently match name, version, ABI, implementation
+stage, complete vermagic, dependency set and any declared upstream commit.
+Failure of either module removes every output from that preparation attempt.
+
 Unknown schemas, keys and ABIs fail closed. Matching a version prefix or using
 `--force-vermagic` is never a fallback.
 
@@ -80,13 +89,13 @@ state schemas are rejected rather than guessed or partially migrated.
 
 ## Current closed gates
 
-The schema-2 bundle verifier, exact-target selector, streamed size/SHA-256
-checks and schema-3 state machine are implemented and unit tested. Schema-1
-single-module metadata cannot be reinterpreted as a bundle. Network fetching,
-production public keys, decompression, independent `modinfo` inspection,
-`finit_module`, health checks and package/service integration are intentionally
-absent. With no trusted key in the embedded contract, remote module loading is
-impossible rather than implicitly insecure.
+The schema-2 bundle verifier, exact-target selector, bounded dual-hash zstd
+preparation, independent ELF `.modinfo` checks and schema-3 state machine are
+implemented and unit tested. Schema-1 single-module metadata cannot be
+reinterpreted as a bundle. Atomic cache publication, network fetching,
+production public keys, `finit_module`, health checks and package/service
+integration are intentionally absent. With no trusted key in the embedded
+contract, remote module loading is impossible rather than implicitly insecure.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

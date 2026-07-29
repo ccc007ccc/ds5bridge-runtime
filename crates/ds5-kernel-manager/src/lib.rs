@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod artifact;
 pub mod platform;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,7 +201,10 @@ pub struct ValidatedModule {
     pub name: String,
     pub role: String,
     pub version: String,
+    pub abi: u32,
     pub implementation_stage: u32,
+    pub vermagic: String,
+    pub upstream_commit: Option<String>,
     pub kernel_dependencies: Vec<String>,
     pub file: String,
     pub size: u64,
@@ -352,6 +356,13 @@ pub enum Error {
     EmptyModuleVersion(String),
     #[error("module {0} has a zero-sized artifact")]
     EmptyArtifact(String),
+    #[error("module {module} {kind} size {actual} exceeds the {limit}-byte limit")]
+    ArtifactTooLarge {
+        module: String,
+        kind: &'static str,
+        actual: u64,
+        limit: u64,
+    },
     #[error("manifest field {0} must not be empty")]
     EmptyManifestField(&'static str),
     #[error("remote release manifest describes dirty source")]
@@ -890,6 +901,22 @@ pub fn validate_manifest(
         if module.size == 0 || module.uncompressed_size == 0 {
             return Err(Error::EmptyArtifact(module.name.clone()));
         }
+        if module.size > artifact::MAX_COMPRESSED_MODULE_SIZE {
+            return Err(Error::ArtifactTooLarge {
+                module: module.name.clone(),
+                kind: "compressed",
+                actual: module.size,
+                limit: artifact::MAX_COMPRESSED_MODULE_SIZE,
+            });
+        }
+        if module.uncompressed_size > artifact::MAX_UNCOMPRESSED_MODULE_SIZE {
+            return Err(Error::ArtifactTooLarge {
+                module: module.name.clone(),
+                kind: "uncompressed",
+                actual: module.uncompressed_size,
+                limit: artifact::MAX_UNCOMPRESSED_MODULE_SIZE,
+            });
+        }
         require_safe_name("bundle.modules.role", &module.role)?;
         require_safe_name("bundle.modules.file", &module.file)?;
         require_safe_name(
@@ -930,7 +957,10 @@ pub fn validate_manifest(
             name: module.name.clone(),
             role: module.role.clone(),
             version: module.version.clone(),
+            abi: module.abi,
             implementation_stage: module.implementation_stage,
+            vermagic: module.vermagic.clone(),
+            upstream_commit: module.upstream_commit.clone(),
             kernel_dependencies: module.kernel_dependencies.clone(),
             file: module.file.clone(),
             size: module.size,
@@ -1687,6 +1717,29 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         assert_eq!(validated.modules[0].compressed_sha256, HASH_B);
         assert_eq!(validated.modules[1].uncompressed_sha256, HASH_D);
         assert_eq!(validated.modules[1].implementation_stage, 0);
+    }
+
+    #[test]
+    fn manifest_artifact_sizes_are_bounded_before_any_download() {
+        let mut oversized = manifest(8);
+        oversized.bundle.modules[0].size = artifact::MAX_COMPRESSED_MODULE_SIZE + 1;
+        assert!(matches!(
+            validate_test_manifest(&oversized),
+            Err(Error::ArtifactTooLarge {
+                kind: "compressed",
+                ..
+            })
+        ));
+
+        let mut oversized = manifest(8);
+        oversized.bundle.modules[0].uncompressed_size = artifact::MAX_UNCOMPRESSED_MODULE_SIZE + 1;
+        assert!(matches!(
+            validate_test_manifest(&oversized),
+            Err(Error::ArtifactTooLarge {
+                kind: "uncompressed",
+                ..
+            })
+        ));
     }
 
     #[test]
