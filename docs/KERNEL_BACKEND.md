@@ -95,6 +95,12 @@ or fail the attempt. Quarantine is keyed by the exact manifest SHA-256. Because
 that signed manifest contains both module hashes, changing either module creates
 a distinct candidate while the failed pair remains blocked.
 
+Restart recovery is read-only until a lifecycle job takes an explicit action.
+It accepts only the current boot and complete kernel release from schema-4
+ownership, then revalidates the corresponding content-addressed cache entry.
+It never adopts a module merely because a sysfs name, ABI or version resembles
+the contract.
+
 Every mutation uses `update_state`, which holds `.state.json.lock` from the
 initial read through the durable atomic rename. Locking only the final write is
 insufficient: two package frontends could otherwise validate the same old state

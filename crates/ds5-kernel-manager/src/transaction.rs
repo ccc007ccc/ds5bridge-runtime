@@ -64,6 +64,24 @@ pub enum ModuleError {
 
 pub type ModuleResult<T> = std::result::Result<T, ModuleError>;
 
+#[derive(Debug, thiserror::Error)]
+pub enum OwnershipError {
+    #[error("current boot ID is empty")]
+    InvalidBootId,
+    #[error(transparent)]
+    State(#[from] crate::Error),
+    #[error(transparent)]
+    Cache(#[from] PreparationError),
+    #[error("loaded ownership belongs to boot {recorded}, not current boot {current}")]
+    BootMismatch { recorded: String, current: String },
+    #[error("loaded ownership targets kernel {recorded}, not current kernel {current}")]
+    KernelMismatch { recorded: String, current: String },
+    #[error("loaded cache manifest does not match manager ownership")]
+    ManifestMismatch,
+}
+
+pub type OwnershipResult<T> = std::result::Result<T, OwnershipError>;
+
 /// Operations permitted to change kernel module state.
 ///
 /// Implementations must never force vermagic/modversion checks or force an
@@ -169,6 +187,57 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Revalidate the immutable cache entry recorded as loaded for this exact boot.
+///
+/// This is deliberately read-only. A missing ownership record means there is
+/// nothing the manager may use; it never adopts project modules discovered in
+/// sysfs merely because their names or ABIs look compatible.
+pub fn load_owned_cached_bundle(
+    state_path: &Path,
+    cache_root: &Path,
+    contract: &Contract,
+    target: &Target,
+    boot_id: &str,
+) -> OwnershipResult<Option<CachedBundle>> {
+    if boot_id.is_empty() {
+        return Err(OwnershipError::InvalidBootId);
+    }
+    let state = load_state(state_path)?;
+    let Some(attempt) = current_owned_attempt(&state, target, boot_id)? else {
+        return Ok(None);
+    };
+    let cache_directory = cache_root.join(&attempt.manifest_sha256);
+    let cached = load_cached_bundle(&cache_directory, contract, target)?;
+    if cached.bundle.manifest_sha256 != attempt.manifest_sha256 {
+        return Err(OwnershipError::ManifestMismatch);
+    }
+    Ok(Some(cached))
+}
+
+fn current_owned_attempt(
+    state: &ManagerState,
+    target: &Target,
+    boot_id: &str,
+) -> OwnershipResult<Option<Attempt>> {
+    state.validate()?;
+    let Some(attempt) = state.loaded_attempt.as_ref() else {
+        return Ok(None);
+    };
+    if attempt.boot_id != boot_id {
+        return Err(OwnershipError::BootMismatch {
+            recorded: attempt.boot_id.clone(),
+            current: boot_id.to_owned(),
+        });
+    }
+    if attempt.kernel_release != target.kernel_release {
+        return Err(OwnershipError::KernelMismatch {
+            recorded: attempt.kernel_release.clone(),
+            current: target.kernel_release.clone(),
+        });
+    }
+    Ok(Some(attempt.clone()))
+}
 
 /// Revalidate one immutable cache entry and load it as one durable attempt.
 pub fn load_cached_transaction(
@@ -499,6 +568,23 @@ mod tests {
         }
     }
 
+    fn attempt(boot_id: &str, kernel_release: &str) -> Attempt {
+        Attempt {
+            boot_id: boot_id.into(),
+            kernel_release: kernel_release.into(),
+            manifest_sha256: HASH.into(),
+        }
+    }
+
+    fn loaded_state(boot_id: &str, kernel_release: &str) -> ManagerState {
+        let attempt = attempt(boot_id, kernel_release);
+        ManagerState {
+            last_known_good: Some(attempt.clone()),
+            loaded_attempt: Some(attempt),
+            ..ManagerState::default()
+        }
+    }
+
     struct Fixture {
         _root: tempfile::TempDir,
         state: PathBuf,
@@ -510,6 +596,57 @@ mod tests {
             let state = root.path().join("state/state.json");
             Self { _root: root, state }
         }
+    }
+
+    #[test]
+    fn owned_cache_resolution_never_adopts_an_unrecorded_module() {
+        assert_eq!(
+            current_owned_attempt(&ManagerState::default(), &target(), "boot-a").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn owned_cache_resolution_is_bound_to_boot_and_complete_kernel_release() {
+        let state = loaded_state("boot-a", RELEASE);
+        assert!(matches!(
+            current_owned_attempt(&state, &target(), "boot-b"),
+            Err(OwnershipError::BootMismatch { .. })
+        ));
+
+        let mut another_kernel = target();
+        another_kernel.kernel_release.push_str("-new");
+        assert!(matches!(
+            current_owned_attempt(&state, &another_kernel, "boot-a"),
+            Err(OwnershipError::KernelMismatch { .. })
+        ));
+        assert_eq!(
+            current_owned_attempt(&state, &target(), "boot-a").unwrap(),
+            Some(attempt("boot-a", RELEASE))
+        );
+    }
+
+    #[test]
+    fn owned_cache_resolution_revalidates_the_recorded_content_address() {
+        let fixture = Fixture::new();
+        save_state_atomic(&fixture.state, &loaded_state("boot-a", RELEASE)).unwrap();
+        let cache_root = fixture
+            .state
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("cache");
+        let contract = Contract::embedded().unwrap();
+
+        assert!(matches!(
+            load_owned_cached_bundle(&fixture.state, &cache_root, &contract, &target(), "boot-a"),
+            Err(OwnershipError::Cache(_))
+        ));
+        assert!(matches!(
+            load_owned_cached_bundle(&fixture.state, &cache_root, &contract, &target(), ""),
+            Err(OwnershipError::InvalidBootId)
+        ));
     }
 
     #[derive(Default)]

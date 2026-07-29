@@ -287,9 +287,12 @@ is quarantined as a possible crash source. The known-good bundle is not blindly
 loaded if it targets another running kernel or has since been revoked.
 Current-boot loaded ownership is persisted separately from historical
 last-known-good state. A daemon restart in the same boot may recover only that
-exact owned bundle. On a later boot the stale loaded marker is cleared because
-the kernel can no longer contain those module instances, while last-known-good
-remains eligible for the normal target and revocation checks.
+exact owned bundle. The read-only recovery path matches the complete kernel and
+boot IDs, then revalidates the immutable cache entry named by that ownership
+record; matching module names or ABI values in sysfs are never sufficient for
+adoption. On a later boot the stale loaded marker is cleared because the kernel
+can no longer contain those module instances, while last-known-good remains
+eligible for the normal target and revocation checks.
 
 Unloading is allowed only after the bridge has quiesced all HID and isochronous
 audio activity, removed its native USB device and passed ownership checks. A
