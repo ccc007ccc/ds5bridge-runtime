@@ -4,8 +4,8 @@ One component set, two shells: a Decky plugin panel and a Tauri desktop
 application. The whole point is that a feature is written once.
 
 Status: implemented as `ui/core`, `ui/components`, `ui/decky` and `ui/desktop`.
-Both bundles build and typecheck, all UI tests pass, and the Decky zip is
-produced. Neither shell has been run against a daemon on this machine -- see
+Both bundles build and typecheck and all UI tests pass. Neither rebuilt shell
+has yet been run against the protocol-v4 daemon on this machine -- see
 "Where each shell can actually run" below.
 
 ## Why the shapes are what they are
@@ -26,14 +26,14 @@ is that parity is structural rather than maintained by discipline.
 
 ```
 ui/core/        state, formatting, the control-socket client. No rendering.
-ui/components/ every widget. Layout agnostic, no host assumptions.
-ui/decky/      Decky shell: one narrow column.
-ui/desktop/    Tauri shell: the same components in a wider grid.
+ui/components/ every widget plus the shared four-page BridgePanel.
+ui/decky/      Decky shell: transport and compact theme only.
+ui/desktop/    Tauri shell: transport and wide theme only.
 ```
 
-The shells decide arrangement and nothing else. A shell that contains a
-condition about *what* to show, rather than *where*, is a bug: that decision
-belongs in `components/` or `core/` where both shells get it.
+`BridgePanel` decides both contents and responsive arrangement. The shells pass
+only `compact` or `wide`, tokens and their transport. A shell containing a
+feature control is a bug: parity is structural, not a checklist.
 
 `core/` holds the socket client, the reconnect logic, the derived values (rate
 from two snapshots, percentiles from buckets) and the formatting. None of it
@@ -50,11 +50,11 @@ Steam's UI supplies its own theme. Components must not hardcode colours that
 fight it; they take them from a small token set that each shell supplies. That
 token set is the only styling difference permitted between shells.
 
-## What the UI shows
+## Pages and controls
 
-Ordered by how often someone looks at it.
+The fixed 48 px tab bar has Overview, Input, Audio and Diagnostics pages.
 
-**Header** — a single switch, and the state. The state text must distinguish
+**Overview** has the bridge switch, state and live link readings. State text distinguishes
 cases that need different actions:
 
 | State | What the user needs to know |
@@ -68,23 +68,24 @@ cases that need different actions:
 runtime objects and failed teardown. The UI has to explain the exact reason
 instead of showing a switch that silently does nothing.
 
-**Live** — the numbers that say whether the link is healthy:
+**Input** has the live report numbers, arrival distribution and a segmented
+250/500/1000 Hz USB polling control. The measured Bluetooth arrival rate is
+shown separately so a selected USB gear is never mistaken for radio throughput.
+
+The live numbers that say whether the link is healthy are:
 
 * report rate in Hz, from measured arrival times, not the advertised interval;
 * interval p50 and p99, because an average hides the stutter a player feels;
-* signal strength in dBm with a coarse bar;
-* battery percent and charging state.
+**Audio** groups routes, latency and stability, calibration and self-test. It
+contains speaker/microphone switches, buffer depth, Bluetooth audio report
+interval, a microphone meter, five independent channel trims and tone/rumble
+self-tests. Sliders update locally while dragged and commit after 150 ms, so
+Decky's narrow panel does not flood the daemon. Every trim defaults to 0 dB /
+1.0x and reset restores exact unity.
 
-**Audio** — speaker and microphone switches, buffer tuning, a microphone level
-meter, and an advanced five-channel calibration panel. The calibration is named
-as bridge-side trim rather than native volume: each channel defaults to 0 dB /
-1.0x and reset restores all five to unity. The meter is also the proof that the
-Opus path is alive, which is worth more than a status line.
-
-**Diagnostics**, collapsed — dropped reports, CRC failures, audio underruns,
+**Diagnostics** is selectable text containing dropped reports, audio errors,
 bridge latency percentiles, claimed node paths, daemon and protocol versions.
-This is what a user pastes into a bug report, so it should be selectable text,
-not a chart.
+It also includes effective polling, buffer and audio interval settings.
 
 ## Update model
 
@@ -99,9 +100,9 @@ rate that flickers between 498 and 502 reads as instability that is not there.
 
 ## Testing
 
-A snapshot test renders every component in both shells. A change that breaks one
-shell is caught in CI rather than on a device, which matters because the Decky
-side is the one nobody tests until it is packaged.
+A shared-panel test renders compact and wide layouts, navigates every page and
+asserts that both expose the same polling, audio, calibration, self-test and
+diagnostic controls. Component snapshots still cover both token sets.
 
 `core/` is tested without a DOM: given two snapshots and a time delta, the
 derived rate is exact; given buckets, the percentile is within the bucket width.

@@ -27,7 +27,7 @@
       "properties": {
         "name": { "const": "ds5bridge-native-usb" },
         "minimum_implementation_stage": { "type": "integer", "minimum": 1 },
-        "descriptor_contract_revision": { "const": 1 },
+        "descriptor_contract_revision": { "const": 2 },
         "load_order": {
           "const": ["ds5bridge_vhci", "ds5bridge_gadget"]
         },

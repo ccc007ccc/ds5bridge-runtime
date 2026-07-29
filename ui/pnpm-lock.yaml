@@ -20,6 +20,9 @@ importers:
       '@ds5bridge/core':
         specifier: workspace:*
         version: link:../core
+      react-icons:
+        specifier: ^5.7.0
+        version: 5.7.0(react@19.2.8)
     devDependencies:
       '@testing-library/react':
         specifier: ^16.1.0

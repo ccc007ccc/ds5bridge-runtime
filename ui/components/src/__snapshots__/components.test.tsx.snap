@@ -17,6 +17,9 @@ exports[`every component renders in both shells > decky: diagnostics 1`] = `
       state           bridged
 connection      connected
 protocol        1
+USB poll rate   1000 Hz
+audio buffer    96
+audio interval  21333 us
 controller      a0:fa:9c:35:29:6f
 virtual device  a2:fa:9c:35:29:6f
 rate            637.6 Hz
@@ -45,7 +48,7 @@ exports[`every component renders in both shells > decky: distribution 1`] = `
     style="color: rgb(232, 232, 234); font-size: 13px; line-height: 1.45; background: rgb(26, 26, 31); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;"
   >
     <header
-      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0.6px; text-transform: uppercase;"
+      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0; text-transform: uppercase;"
     >
       <span>
         Arrival intervals
@@ -126,7 +129,7 @@ exports[`every component renders in both shells > decky: live numbers 1`] = `
     style="color: rgb(232, 232, 234); font-size: 13px; line-height: 1.45; background: rgb(26, 26, 31); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;"
   >
     <header
-      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0.6px; text-transform: uppercase;"
+      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0; text-transform: uppercase;"
     >
       <span>
         Link
@@ -217,7 +220,7 @@ exports[`every component renders in both shells > decky: status header 1`] = `
     style="color: rgb(232, 232, 234); font-size: 13px; line-height: 1.45; background: rgb(26, 26, 31); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;"
   >
     <header
-      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0.6px; text-transform: uppercase;"
+      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0; text-transform: uppercase;"
     >
       <span>
         Bridge
@@ -274,6 +277,9 @@ exports[`every component renders in both shells > desktop: diagnostics 1`] = `
       state           bridged
 connection      connected
 protocol        1
+USB poll rate   1000 Hz
+audio buffer    96
+audio interval  21333 us
 controller      a0:fa:9c:35:29:6f
 virtual device  a2:fa:9c:35:29:6f
 rate            637.6 Hz
@@ -302,7 +308,7 @@ exports[`every component renders in both shells > desktop: distribution 1`] = `
     style="color: rgb(232, 232, 234); font-size: 14px; line-height: 1.45; background: rgb(16, 16, 20); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 15px; display: flex; flex-direction: column; gap: 10px;"
   >
     <header
-      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.9px; letter-spacing: 0.6px; text-transform: uppercase;"
+      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.9px; letter-spacing: 0; text-transform: uppercase;"
     >
       <span>
         Arrival intervals
@@ -383,7 +389,7 @@ exports[`every component renders in both shells > desktop: live numbers 1`] = `
     style="color: rgb(232, 232, 234); font-size: 14px; line-height: 1.45; background: rgb(16, 16, 20); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 15px; display: flex; flex-direction: column; gap: 10px;"
   >
     <header
-      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.9px; letter-spacing: 0.6px; text-transform: uppercase;"
+      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.9px; letter-spacing: 0; text-transform: uppercase;"
     >
       <span>
         Link
@@ -474,7 +480,7 @@ exports[`every component renders in both shells > desktop: status header 1`] = `
     style="color: rgb(232, 232, 234); font-size: 14px; line-height: 1.45; background: rgb(16, 16, 20); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 15px; display: flex; flex-direction: column; gap: 10px;"
   >
     <header
-      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.9px; letter-spacing: 0.6px; text-transform: uppercase;"
+      style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.9px; letter-spacing: 0; text-transform: uppercase;"
     >
       <span>
         Bridge
@@ -521,7 +527,7 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
       style="color: rgb(232, 232, 234); font-size: 13px; line-height: 1.45; background: rgb(26, 26, 31); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;"
     >
       <header
-        style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0.6px; text-transform: uppercase;"
+        style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0; text-transform: uppercase;"
       >
         <span>
           桥接
@@ -562,7 +568,7 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
       style="color: rgb(232, 232, 234); font-size: 13px; line-height: 1.45; background: rgb(26, 26, 31); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;"
     >
       <header
-        style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0.6px; text-transform: uppercase;"
+        style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0; text-transform: uppercase;"
       >
         <span>
           链路
@@ -648,7 +654,7 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
       style="color: rgb(232, 232, 234); font-size: 13px; line-height: 1.45; background: rgb(26, 26, 31); border: 1px solid rgb(51, 51, 61); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;"
     >
       <header
-        style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0.6px; text-transform: uppercase;"
+        style="display: flex; justify-content: space-between; align-items: center; color: rgb(154, 154, 163); font-size: 11.049999999999999px; letter-spacing: 0; text-transform: uppercase;"
       >
         <span>
           到达间隔
@@ -741,6 +747,9 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
         状态              bridged
 连接              connected
 协议版本            1
+USB 轮询率         1000 Hz
+音频缓冲            96
+音频间隔            21333 us
 手柄地址            a0:fa:9c:35:29:6f
 虚拟设备            a2:fa:9c:35:29:6f
 回报率             637.6 Hz

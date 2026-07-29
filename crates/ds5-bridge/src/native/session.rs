@@ -32,6 +32,7 @@ pub struct Options {
     pub microphone: bool,
     pub buffer_len: u8,
     pub interval_us: u32,
+    pub hid_poll_hz: u32,
     pub trim: ds5_audio::AudioTrim,
 }
 
@@ -42,6 +43,7 @@ impl Default for Options {
             microphone: true,
             buffer_len: ds5_audio::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: ds5_audio::DEFAULT_AUDIO_INTERVAL_US,
+            hid_poll_hz: ds5_usb::DEFAULT_HID_POLL_HZ,
             trim: ds5_audio::AudioTrim::UNITY,
         }
     }
@@ -271,11 +273,12 @@ impl NativeSession {
         ds5_diagnostic::record(
             "native",
             format_args!(
-                "start speaker={} mic={} buffer_len={} interval_us={} sony_identity={} external_claim={}",
+                "start speaker={} mic={} buffer_len={} interval_us={} hid_poll_hz={} sony_identity={} external_claim={}",
                 options.speaker,
                 options.microphone,
                 options.buffer_len,
                 options.interval_us,
+                options.hid_poll_hz,
                 authorization.is_some(),
                 external_claim.is_some()
             ),
@@ -412,6 +415,15 @@ impl NativeSession {
             unavailable_features,
         };
         let startup = (|| -> Result<()> {
+            session
+                .gadget
+                .as_ref()
+                .expect("session owns the gadget")
+                .set_hid_poll_hz(options.hid_poll_hz)?;
+            ds5_diagnostic::record(
+                "native",
+                format_args!("hid_poll_configured hz={}", options.hid_poll_hz),
+            );
             session
                 .gadget
                 .as_ref()
@@ -630,6 +642,15 @@ impl NativeSession {
         if let Some(audio) = self.audio.as_ref() {
             audio.set_trim(trim);
         }
+    }
+
+    pub fn set_hid_poll_hz(&self, hz: u32) -> Result<()> {
+        self.gadget
+            .as_ref()
+            .ok_or_else(|| Error::WorkerFailed("native gadget is not available".into()))?
+            .set_hid_poll_hz(hz)?;
+        ds5_diagnostic::record("native", format_args!("hid_poll_changed hz={hz}"));
+        Ok(())
     }
 
     pub fn self_test(&self, tone_ms: Option<u32>, rumble_ms: Option<u32>, strength: u8) {

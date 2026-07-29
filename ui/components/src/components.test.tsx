@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_AUDIO_STATUS,
+  DEFAULT_INPUT_STATUS,
   PROTOCOL_VERSION,
   setLocale,
   type Status,
@@ -17,11 +18,18 @@ import {
   LiveNumbers,
   StatusHeader,
   AudioSection,
+  InputSection,
 } from "./panel.js";
+import { BridgePanel } from "./bridgePanel.js";
 import { useBridge } from "./useBridge.js";
+import type { Bridge } from "./useBridge.js";
 import { defaultTokens } from "./tokens.js";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  setLocale("en-US");
+});
 
 /** Two token sets, standing in for the two shells. */
 const shells = {
@@ -34,6 +42,7 @@ const bridged: Status = {
   real_mac: "a0:fa:9c:35:29:6f",
   virtual_mac: "a2:fa:9c:35:29:6f",
   uptime_ms: 125_000,
+  input: DEFAULT_INPUT_STATUS,
   audio: DEFAULT_AUDIO_STATUS,
 };
 
@@ -62,6 +71,27 @@ const live: Telemetry = {
   audio_errors: 0,
   mic_level: 0.4,
 };
+
+function bridgeFixture(): Bridge {
+  return {
+    status: bridged,
+    telemetry: live,
+    connection: { kind: "connected" },
+    rateHz: 638,
+    busy: false,
+    lastError: null,
+    toggle: vi.fn(),
+    setSpeaker: vi.fn(),
+    setMic: vi.fn(),
+    setPollHz: vi.fn(),
+    setBuffer: vi.fn(),
+    setAudioInterval: vi.fn(),
+    setTrim: vi.fn(),
+    resetTrim: vi.fn(),
+    selfTest: vi.fn(),
+    testing: false,
+  };
+}
 
 describe("every component renders in both shells", () => {
   // The Decky side is the one nobody tests until it is packaged, so a change
@@ -101,6 +131,59 @@ describe("every component renders in both shells", () => {
   }
 });
 
+describe("the shared operational panel", () => {
+  for (const layout of ["compact", "wide"] as const) {
+    it(`${layout}: exposes the same complete settings surface`, () => {
+      const bridge = bridgeFixture();
+      render(<BridgePanel bridge={bridge} layout={layout} />);
+
+      for (const page of ["overview", "input", "audio", "diagnostics"]) {
+        expect(screen.getByTestId(`page-${page}`)).toBeTruthy();
+      }
+
+      fireEvent.click(screen.getByTestId("page-input"));
+      for (const hz of [250, 500, 1000]) {
+        expect(screen.getByTestId(`input-poll-${hz}`)).toBeTruthy();
+      }
+      fireEvent.click(screen.getByTestId("input-poll-500"));
+      expect(bridge.setPollHz).toHaveBeenCalledWith(500);
+
+      fireEvent.click(screen.getByTestId("page-audio"));
+      for (const control of [
+        "audio-speaker",
+        "audio-mic",
+        "audio-buffer",
+        "audio-interval",
+        "audio-trim",
+        "audio-test-tone",
+        "audio-test-rumble",
+        "audio-test-both",
+      ]) {
+        expect(screen.getByTestId(control)).toBeTruthy();
+      }
+
+      fireEvent.click(screen.getByTestId("page-diagnostics"));
+      const diagnostics = screen.getByTestId("diagnostics").textContent ?? "";
+      expect(diagnostics).toContain("1000 Hz");
+      expect(diagnostics).toContain("21333 us");
+    });
+  }
+});
+
+describe("the input section", () => {
+  it("changes only to one of the daemon-advertised polling tiers", () => {
+    const changed = vi.fn();
+    render(
+      <InputSection input={DEFAULT_INPUT_STATUS} onPollHz={changed} />,
+    );
+    expect(screen.getByTestId("input-poll-1000").getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("input-poll-250"));
+    expect(changed).toHaveBeenCalledWith(250);
+  });
+});
+
 describe("the switch", () => {
   it("is off and offered when a controller is available", () => {
     const toggled = vi.fn();
@@ -109,6 +192,7 @@ describe("the switch", () => {
         status={{
           state: "available",
           hidraw: "/dev/hidraw6",
+          input: DEFAULT_INPUT_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
         }}
         onToggle={toggled}
@@ -131,7 +215,11 @@ describe("the switch", () => {
   it("cannot be pressed with no controller", () => {
     render(
       <StatusHeader
-        status={{ state: "no_controller", audio: DEFAULT_AUDIO_STATUS }}
+        status={{
+          state: "no_controller",
+          input: DEFAULT_INPUT_STATUS,
+          audio: DEFAULT_AUDIO_STATUS,
+        }}
         onToggle={() => {}}
       />,
     );
@@ -146,6 +234,7 @@ describe("the switch", () => {
         status={{
           state: "blocked",
           reason: "access is granted by membership of input",
+          input: DEFAULT_INPUT_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
         }}
         onToggle={() => {}}
@@ -261,7 +350,11 @@ describe("diagnostics", () => {
   it("omits what it does not have instead of printing blanks", () => {
     render(
       <Diagnostics
-        status={{ state: "no_controller", audio: DEFAULT_AUDIO_STATUS }}
+        status={{
+          state: "no_controller",
+          input: DEFAULT_INPUT_STATUS,
+          audio: DEFAULT_AUDIO_STATUS,
+        }}
         telemetry={null}
         connection={{ kind: "unreachable", message: "x" }}
         daemonVersion={1}
@@ -444,6 +537,7 @@ describe("the audio section", () => {
     // The depth is the one audio setting with no correct value, so it is
     // tuned by ear. A slider that needed a restart to take effect would
     // interrupt the very sound being compared.
+    vi.useFakeTimers();
     const buffer = vi.fn();
     render(
       <AudioSection
@@ -457,6 +551,8 @@ describe("the audio section", () => {
     const slider = screen.getByTestId("audio-buffer") as HTMLInputElement;
     expect(slider.value).toBe("96");
     fireEvent.change(slider, { target: { value: "160" } });
+    expect(buffer).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(150));
     expect(buffer).toHaveBeenCalledWith(160);
   });
 
@@ -496,6 +592,7 @@ describe("the audio section", () => {
   });
 
   it("adjusts each bridge trim independently and resets to unity", () => {
+    vi.useFakeTimers();
     const trim = vi.fn();
     const reset = vi.fn();
     render(
@@ -514,6 +611,8 @@ describe("the audio section", () => {
     fireEvent.change(screen.getByTestId("audio-trim-speaker_left_mb"), {
       target: { value: "350" },
     });
+    expect(trim).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(150));
     expect(trim).toHaveBeenCalledWith("speaker_left_mb", 350);
     fireEvent.click(screen.getByTestId("audio-trim-reset"));
     expect(reset).toHaveBeenCalledTimes(1);

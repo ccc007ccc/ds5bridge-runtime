@@ -1512,14 +1512,14 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
             bundle: ManifestBundle {
                 name: "ds5bridge-native-usb".into(),
                 implementation_stage: stage,
-                descriptor_contract_revision: 1,
+                descriptor_contract_revision: 2,
                 load_order: vec!["ds5bridge_vhci".into(), "ds5bridge_gadget".into()],
                 modules: vec![
                     ManifestModule {
                         name: "ds5bridge_vhci".into(),
                         role: "virtual-controller".into(),
-                        version: "0.8.0".into(),
-                        abi: 2,
+                        version: "0.9.0".into(),
+                        abi: 3,
                         implementation_stage: 7,
                         init_failpoints: Some(14),
                         upstream_commit: Some("d997d33eb340e2add100eac1222e107cc1396e76".into()),
@@ -1619,7 +1619,7 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         assert_eq!(contract.bundle.name, "ds5bridge-native-usb");
         assert_eq!(contract.bundle.minimum_implementation_stage, 8);
         assert_eq!(contract.bundle.load_order.len(), 2);
-        assert_eq!(contract.bundle.modules[0].accepted_abis, [2]);
+        assert_eq!(contract.bundle.modules[0].accepted_abis, [3]);
         assert!(contract.trusted_public_keys.is_empty());
     }
 
@@ -1771,7 +1771,7 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     #[test]
     fn descriptor_revision_and_load_order_are_exact() {
         let mut wrong_revision = manifest(8);
-        wrong_revision.bundle.descriptor_contract_revision = 2;
+        wrong_revision.bundle.descriptor_contract_revision = 1;
         assert!(matches!(
             validate_test_manifest(&wrong_revision),
             Err(Error::DescriptorContractRevision { .. })

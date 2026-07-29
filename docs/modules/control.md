@@ -40,6 +40,10 @@ small; the hot path never touches this socket, so the parsing cost is irrelevant
 {"id": 3, "method": "bridge.start"}
 {"id": 4, "method": "bridge.stop"}
 {"id": 5, "method": "audio.set", "params": {"speaker": true, "mic": false}}
+{"id": 6, "method": "input.poll", "params": {"hz": 1000}}
+{"id": 7, "method": "audio.buffer", "params": {"len": 96}}
+{"id": 8, "method": "audio.pace", "params": {"interval_us": 21333}}
+{"id": 9, "method": "audio.trim", "params": {"haptics_left_mb": 0}}
 ```
 
 ### Responses and events
@@ -78,6 +82,12 @@ Status distinguishes states that need different actions from the user:
 | `bridged` | virtual device published, translation running |
 | `blocked` | cannot proceed safely, with the exact reason |
 
+Status also carries the effective input polling gear and its accepted choices,
+plus every runtime audio setting. `input.poll` accepts only 250, 500 or 1000 Hz;
+an invalid value or failed kernel write leaves the previous setting unchanged.
+Buffer, report pace and five calibration trims apply to the active session
+without restarting it.
+
 `blocked` covers any condition where guessing would be unsafe: ambiguous
 controller selection, an access policy the bridge will not override, a foreign
 owned object, or cleanup that could not prove the previous USB/audio objects
@@ -104,6 +114,10 @@ Every response carries a protocol version. A front end that sees a version it
 does not understand says so plainly rather than rendering a broken panel; this
 matters because the Decky plugin and the daemon are packaged separately and can
 be updated independently.
+
+Protocol version 4 adds the input polling status and `input.poll` method. It is
+an intentional compatibility break: a v3 UI reports the mismatch instead of
+guessing a default and presenting stale controls.
 
 ## Decisions the implementation closed
 

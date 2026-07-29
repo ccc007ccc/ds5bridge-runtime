@@ -19,6 +19,7 @@ import {
   type Status,
   type Telemetry,
   type AudioTrimUpdate,
+  type HidPollHz,
 } from "./types.js";
 
 /** A byte pipe to the daemon. Line-oriented, because the protocol is. */
@@ -138,6 +139,10 @@ export class BridgeClient {
     return this.request<Status>("status");
   }
 
+  setInputPoll(hz: HidPollHz): Promise<Status> {
+    return this.request<Status>("input.poll", { hz });
+  }
+
   setAudio(options: { speaker?: boolean; mic?: boolean }): Promise<Status> {
     return this.request<Status>("audio.set", options);
   }
@@ -145,6 +150,12 @@ export class BridgeClient {
   /** Change the controller-side buffer depth while the audio keeps playing. */
   setAudioBuffer(len: number): Promise<{ len: number }> {
     return this.request<{ len: number }>("audio.buffer", { len });
+  }
+
+  setAudioPace(intervalUs: number): Promise<{ interval_us: number }> {
+    return this.request<{ interval_us: number }>("audio.pace", {
+      interval_us: intervalUs,
+    });
   }
 
   /** Set bridge-owned calibration; this does not replace native UAC volume. */

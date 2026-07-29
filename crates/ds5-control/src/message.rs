@@ -16,7 +16,7 @@ use ds5_telemetry::{LinkQuality, Snapshot};
 /// The daemon and the plugin are packaged separately and updated independently,
 /// so a front end must be able to recognise a daemon it cannot talk to and say
 /// so, rather than rendering a panel full of blanks.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Fastest telemetry a client can subscribe to.
 ///
@@ -117,8 +117,24 @@ pub struct Status {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uptime_ms: Option<u64>,
+    pub input: InputStatus,
     /// Native USB always exposes UAC alongside HID.
     pub audio: AudioStatus,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct InputStatus {
+    pub poll_hz: u32,
+    pub poll_hz_choices: [u32; 3],
+}
+
+impl InputStatus {
+    pub fn from_hz(poll_hz: u32) -> Self {
+        Self {
+            poll_hz,
+            poll_hz_choices: ds5_bridge::HID_POLL_HZ_CHOICES,
+        }
+    }
 }
 
 /// Runtime choices for the mandatory native USB audio path.
@@ -179,7 +195,12 @@ impl AudioStatus {
 }
 
 impl Status {
-    pub fn from_state(state: &State, uptime_ms: Option<u64>, audio: AudioStatus) -> Self {
+    pub fn from_state(
+        state: &State,
+        uptime_ms: Option<u64>,
+        input: InputStatus,
+        audio: AudioStatus,
+    ) -> Self {
         let mut status = Status {
             state: "no_controller",
             hidraw: None,
@@ -187,6 +208,7 @@ impl Status {
             virtual_mac: None,
             reason: None,
             uptime_ms,
+            input,
             audio,
         };
         match state {
@@ -323,6 +345,7 @@ mod tests {
         let value = serde_json::to_value(Status::from_state(
             &State::NoController,
             None,
+            InputStatus::from_hz(ds5_bridge::DEFAULT_HID_POLL_HZ),
             AudioStatus::from_state(&audio_state()),
         ))
         .unwrap();
@@ -339,6 +362,7 @@ mod tests {
         let value = serde_json::to_value(Status::from_state(
             &state,
             None,
+            InputStatus::from_hz(ds5_bridge::DEFAULT_HID_POLL_HZ),
             AudioStatus::from_state(&audio_state()),
         ))
         .unwrap();

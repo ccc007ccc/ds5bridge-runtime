@@ -1,6 +1,7 @@
 {
   "app": {
-    "title": "DS5 Bridge"
+    "title": "DS5 Bridge",
+    "subtitle": "DualSense Bluetooth to USB"
   },
   "state": {
     "label": {
@@ -24,10 +25,21 @@
   },
   "section": {
     "bridge": "Bridge",
+    "input": "Input",
     "link": "Link",
     "intervals": "Arrival intervals",
     "diagnostics": "Diagnostics",
     "audio": "Audio"
+  },
+  "nav": {
+    "overview": "Overview",
+    "input": "Input",
+    "audio": "Audio",
+    "diagnostics": "Diagnostics"
+  },
+  "input": {
+    "polling": "USB polling",
+    "pollingHint": "Higher rates reduce host delivery latency; Bluetooth reports are always consumed as they arrive."
   },
   "reading": {
     "rate": "Report rate",
@@ -89,9 +101,14 @@
     "errors": "errors",
     "speakerFrames": "speaker frames",
     "micDecoded": "mic decoded",
-    "audioErrors": "audio errors"
+    "audioErrors": "audio errors",
+    "pollHz": "USB poll rate",
+    "audioBuffer": "audio buffer",
+    "audioInterval": "audio interval"
   },
   "audio": {
+    "routing": "Routes",
+    "timing": "Latency and stability",
     "speaker": "Controller audio",
     "speakerHint": "Speaker, headset jack and haptics",
     "mic": "Microphone",
@@ -101,6 +118,9 @@
     "buffer": "Audio buffer",
     "bufferHint": "How much the controller holds back. More is steadier, and later.",
     "bufferUnit": "{value} frames",
+    "interval": "Report interval",
+    "intervalHint": "Time between paired Bluetooth audio reports.",
+    "intervalUnit": "{value} ms",
     "trim": "Channel calibration",
     "trimHint": "Optional bridge-side trim. 0.00 dB is exact 1.00× and leaves samples unchanged; native USB volume remains separate.",
     "trimSpeakerLeft": "Speaker left",
@@ -108,6 +128,7 @@
     "trimHapticsLeft": "Haptics left",
     "trimHapticsRight": "Haptics right",
     "trimMicrophone": "Microphone",
+    "trimValue": "{decibels} dB · {linear}×",
     "trimReset": "Reset all to 1.00×",
     "test": "Self test",
     "testHint": "Generated inside the bridge to check the codec and Bluetooth path",

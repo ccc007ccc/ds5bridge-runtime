@@ -46,6 +46,9 @@ eligible as bridge input.
 - Bluetooth input is forwarded at its real arrival rate. Only the newest
   complete state may replace an unwritten state; malformed or partial reports
   never replace the last valid one.
+- The virtual high-speed HID IN endpoint advertises a 1 ms ceiling. Runtime
+  completion gears are 250, 500 and 1000 Hz, defaulting to 1000 Hz, and change
+  without USB re-enumeration. HID OUT retains the native 4 ms descriptor.
 - EP0 and interrupt OUT both forward valid native output reports through the
   single controller writer.
 

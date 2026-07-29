@@ -3,7 +3,7 @@
   "bundle": {
     "name": "ds5bridge-native-usb",
     "minimum_implementation_stage": 8,
-    "descriptor_contract_revision": 1,
+    "descriptor_contract_revision": 2,
     "load_order": [
       "ds5bridge_vhci",
       "ds5bridge_gadget"
@@ -12,7 +12,7 @@
       {
         "name": "ds5bridge_vhci",
         "role": "virtual-controller",
-        "accepted_abis": [2],
+        "accepted_abis": [3],
         "artifact_file": "ds5bridge_vhci.ko.zst",
         "uncompressed_artifact_file": "ds5bridge_vhci.ko",
         "required_kernel_dependencies": ["udc-core"]

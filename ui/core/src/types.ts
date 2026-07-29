@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export type BridgeState =
   | "no_controller"
@@ -24,9 +24,22 @@ export interface Status {
   /** Present for `blocked`: why this machine cannot be bridged. */
   reason?: string;
   uptime_ms?: number;
+  input: InputStatus;
   /** Native USB always exposes UAC alongside HID. */
   audio: AudioStatus;
 }
+
+export type HidPollHz = 250 | 500 | 1000;
+
+export interface InputStatus {
+  poll_hz: HidPollHz;
+  poll_hz_choices: HidPollHz[];
+}
+
+export const DEFAULT_INPUT_STATUS: InputStatus = {
+  poll_hz: 1000,
+  poll_hz_choices: [250, 500, 1000],
+};
 
 /** Runtime choices for the mandatory native USB audio path. */
 export interface AudioStatus {

@@ -48,6 +48,7 @@ pub struct Supervisor {
     mic_wanted: AtomicBool,
     buffer_len: AtomicU8,
     audio_interval: AtomicU32,
+    hid_poll_hz: AtomicU32,
     audio_trim: Mutex<AudioTrim>,
     /// Kept after an unexpected disconnect so reconnect nodes are hidden from
     /// Steam before the next native session starts. Explicit stop releases it.
@@ -68,6 +69,7 @@ impl Supervisor {
             mic_wanted: AtomicBool::new(false),
             buffer_len: AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
             audio_interval: AtomicU32::new(ds5_audio::DEFAULT_AUDIO_INTERVAL_US),
+            hid_poll_hz: AtomicU32::new(ds5_usb::DEFAULT_HID_POLL_HZ),
             audio_trim: Mutex::new(AudioTrim::UNITY),
             claim: Mutex::new(None),
             cleanup_failure: Mutex::new(None),
@@ -238,6 +240,22 @@ impl Supervisor {
         self.audio_interval.load(Ordering::Relaxed)
     }
 
+    pub fn set_hid_poll_hz(&self, hz: u32) -> Result<()> {
+        if !ds5_usb::is_supported_hid_poll_hz(hz) {
+            return Err(Error::UnsupportedHidPollRate(hz));
+        }
+        if let Phase::Active(running) = &*self.lock() {
+            running.session.set_hid_poll_hz(hz)?;
+        }
+        self.hid_poll_hz.store(hz, Ordering::Relaxed);
+        ds5_diagnostic::record("supervisor", format_args!("hid_poll_set hz={hz}"));
+        Ok(())
+    }
+
+    pub fn hid_poll_hz(&self) -> u32 {
+        self.hid_poll_hz.load(Ordering::Relaxed)
+    }
+
     pub fn set_audio_trim(&self, trim: AudioTrim) {
         let trim = trim.clamped();
         *self
@@ -391,16 +409,18 @@ impl Supervisor {
             microphone: self.mic_wanted.load(Ordering::Relaxed),
             buffer_len: self.buffer_len.load(Ordering::Relaxed),
             interval_us: self.audio_interval.load(Ordering::Relaxed),
+            hid_poll_hz: self.hid_poll_hz.load(Ordering::Relaxed),
             trim: self.audio_trim(),
         };
         ds5_diagnostic::record(
             "supervisor",
             format_args!(
-                "build address={address} speaker={} mic={} buffer_len={} interval_us={} trim={:?}",
+                "build address={address} speaker={} mic={} buffer_len={} interval_us={} hid_poll_hz={} trim={:?}",
                 options.speaker,
                 options.microphone,
                 options.buffer_len,
                 options.interval_us,
+                options.hid_poll_hz,
                 options.trim
             ),
         );
@@ -584,6 +604,19 @@ mod tests {
         assert!(!supervisor.stop().unwrap());
         assert!(!supervisor.is_bridged());
         assert_eq!(supervisor.uptime(), None);
+    }
+
+    #[test]
+    fn unsupported_hid_poll_rate_does_not_change_the_desired_setting() {
+        let supervisor = Supervisor::new(Arc::new(Metrics::new()));
+        assert_eq!(supervisor.hid_poll_hz(), ds5_usb::DEFAULT_HID_POLL_HZ);
+        supervisor.set_hid_poll_hz(500).unwrap();
+        assert_eq!(supervisor.hid_poll_hz(), 500);
+        assert!(matches!(
+            supervisor.set_hid_poll_hz(333),
+            Err(Error::UnsupportedHidPollRate(333))
+        ));
+        assert_eq!(supervisor.hid_poll_hz(), 500);
     }
 
     #[test]

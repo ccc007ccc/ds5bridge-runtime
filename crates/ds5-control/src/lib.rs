@@ -13,7 +13,7 @@ pub mod message;
 pub mod server;
 
 pub use message::{
-    ApiError, Event, Request, Response, Status, Telemetry, DEFAULT_SUBSCRIBE_HZ, MAX_SUBSCRIBE_HZ,
-    PROTOCOL_VERSION,
+    ApiError, Event, InputStatus, Request, Response, Status, Telemetry, DEFAULT_SUBSCRIBE_HZ,
+    MAX_SUBSCRIBE_HZ, PROTOCOL_VERSION,
 };
 pub use server::{desktop_user, ControlServer, Error, SOCKET_DIR, SOCKET_PATH};

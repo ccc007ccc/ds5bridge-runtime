@@ -1,6 +1,7 @@
 {
   "app": {
-    "title": "DS5 桥接"
+    "title": "DS5 桥接",
+    "subtitle": "DualSense 蓝牙转 USB"
   },
   "state": {
     "label": {
@@ -24,10 +25,21 @@
   },
   "section": {
     "bridge": "桥接",
+    "input": "输入",
     "link": "链路",
     "intervals": "到达间隔",
     "diagnostics": "诊断信息",
     "audio": "音频"
+  },
+  "nav": {
+    "overview": "概览",
+    "input": "输入",
+    "audio": "音频",
+    "diagnostics": "诊断"
+  },
+  "input": {
+    "polling": "USB 轮询",
+    "pollingHint": "更高挡位可降低主机接收延迟；蓝牙报告始终按实际到达速度读取。"
   },
   "reading": {
     "rate": "回报率",
@@ -89,9 +101,14 @@
     "errors": "错误数",
     "speakerFrames": "扬声器帧",
     "micDecoded": "麦克风解码",
-    "audioErrors": "音频错误"
+    "audioErrors": "音频错误",
+    "pollHz": "USB 轮询率",
+    "audioBuffer": "音频缓冲",
+    "audioInterval": "音频间隔"
   },
   "audio": {
+    "routing": "音频路由",
+    "timing": "延迟与稳定性",
     "speaker": "手柄音频",
     "speakerHint": "扬声器、耳机口与 HD 触觉",
     "mic": "麦克风",
@@ -101,6 +118,9 @@
     "buffer": "音频缓冲",
     "bufferHint": "手柄预留多少缓冲。越大越稳，但延迟也越大。",
     "bufferUnit": "{value} 帧",
+    "interval": "发送间隔",
+    "intervalHint": "两帧蓝牙音频报告之间的发送周期。",
+    "intervalUnit": "{value} 毫秒",
     "trim": "分声道调校增益",
     "trimHint": "这是可选的桥接侧调校。0.00 dB 精确等于 1.00×，不会修改采样；原生 USB 音量控制仍是独立的一层。",
     "trimSpeakerLeft": "扬声器左声道",
@@ -108,6 +128,7 @@
     "trimHapticsLeft": "左侧音圈马达",
     "trimHapticsRight": "右侧音圈马达",
     "trimMicrophone": "麦克风",
+    "trimValue": "{decibels} dB · {linear}×",
     "trimReset": "全部恢复为 1.00×",
     "test": "自检",
     "testHint": "由桥接直接生成，用于检查编解码与蓝牙传输",

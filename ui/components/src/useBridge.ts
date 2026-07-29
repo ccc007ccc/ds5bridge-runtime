@@ -12,12 +12,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BridgeClient,
   DEFAULT_AUDIO_STATUS,
+  DEFAULT_INPUT_STATUS,
   Smoothed,
   type Connection,
   type Status,
   type Telemetry,
   type TransportFactory,
   type AudioTrimChannel,
+  type HidPollHz,
 } from "@ds5bridge/core";
 
 export interface Bridge {
@@ -33,8 +35,12 @@ export interface Bridge {
   toggle: (on: boolean) => void;
   setSpeaker: (on: boolean) => void;
   setMic: (on: boolean) => void;
+  /** Host-visible virtual USB HID completion cadence. */
+  setPollHz: (hz: HidPollHz) => void;
   /** Controller-side buffer depth, applied without interrupting playback. */
   setBuffer: (len: number) => void;
+  /** Bluetooth audio report cadence in microseconds. */
+  setAudioInterval: (intervalUs: number) => void;
   /** Optional per-channel DS5Bridge calibration, expressed in millibels. */
   setTrim: (channel: AudioTrimChannel, millibels: number) => void;
   resetTrim: () => void;
@@ -44,7 +50,11 @@ export interface Bridge {
   testing: boolean;
 }
 
-const UNKNOWN: Status = { state: "no_controller", audio: DEFAULT_AUDIO_STATUS };
+const UNKNOWN: Status = {
+  state: "no_controller",
+  input: DEFAULT_INPUT_STATUS,
+  audio: DEFAULT_AUDIO_STATUS,
+};
 
 export function useBridge(
   connect: TransportFactory,
@@ -106,6 +116,19 @@ export function useBridge(
   );
   const setMic = useCallback((on: boolean) => setAudio({ mic: on }), [setAudio]);
 
+  const setPollHz = useCallback((hz: HidPollHz) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setLastError(null);
+    setStatus((current) => ({
+      ...current,
+      input: { ...current.input, poll_hz: hz },
+    }));
+    client.setInputPoll(hz).then(setStatus, (error: unknown) => {
+      setLastError(error instanceof Error ? error.message : String(error));
+    });
+  }, []);
+
   // Applied optimistically so the slider tracks the finger. The daemon clamps
   // and echoes the value back; if it disagrees, the pushed status corrects it.
   const setBuffer = useCallback((len: number) => {
@@ -119,6 +142,27 @@ export function useBridge(
     client.setAudioBuffer(len).catch((error: unknown) => {
       setLastError(error instanceof Error ? error.message : String(error));
     });
+  }, []);
+
+  const setAudioInterval = useCallback((intervalUs: number) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const value = Math.round(intervalUs);
+    setStatus((current) => ({
+      ...current,
+      audio: { ...current.audio, interval_us: value },
+    }));
+    client.setAudioPace(value).then(
+      ({ interval_us }) => {
+        setStatus((current) => ({
+          ...current,
+          audio: { ...current.audio, interval_us },
+        }));
+      },
+      (error: unknown) => {
+        setLastError(error instanceof Error ? error.message : String(error));
+      },
+    );
   }, []);
 
   const setTrim = useCallback(
@@ -203,6 +247,8 @@ export function useBridge(
 
   return {
     setBuffer,
+    setAudioInterval,
+    setPollHz,
     setTrim,
     resetTrim,
     selfTest,

@@ -10,11 +10,13 @@
  * is a bug: that decision belongs here, where both shells get it.
  */
 
-import type { CSSProperties, ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import {
   type AudioStatus,
   type AudioTrimChannel,
+  type HidPollHz,
+  type InputStatus,
   burstExplanation,
   burstShare,
   distribution,
@@ -70,7 +72,7 @@ export function Section({
           alignItems: "center",
           color: tokens.textDim,
           fontSize: tokens.fontSize * 0.85,
-          letterSpacing: 0.6,
+          letterSpacing: 0,
           textTransform: "uppercase",
         }}
       >
@@ -388,6 +390,165 @@ function ToggleRow({
   );
 }
 
+function Subheading({ children, tokens }: { children: ReactNode; tokens: Tokens }) {
+  return (
+    <strong
+      style={{
+        color: tokens.textDim,
+        fontSize: tokens.fontSize * 0.82,
+        fontWeight: 600,
+        marginTop: tokens.gap / 2,
+      }}
+    >
+      {children}
+    </strong>
+  );
+}
+
+function RangeSetting({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step,
+  format,
+  disabled,
+  testId,
+  onCommit,
+  tokens,
+}: {
+  label: string;
+  hint: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  format: (value: number) => string;
+  disabled: boolean;
+  testId: string;
+  onCommit: (value: number) => void;
+  tokens: Tokens;
+}) {
+  const [draft, setDraft] = useState(value);
+  const dirty = useRef(false);
+  const commit = useRef(onCommit);
+  commit.current = onCommit;
+
+  useEffect(() => {
+    if (!dirty.current) setDraft(value);
+  }, [value]);
+
+  useEffect(() => {
+    if (!dirty.current) return undefined;
+    const timer = window.setTimeout(() => {
+      dirty.current = false;
+      commit.current(draft);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
+
+  return (
+    <label
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: tokens.gap / 2,
+        minHeight: 48,
+      }}
+    >
+      <span style={{ display: "flex", justifyContent: "space-between", gap: tokens.gap }}>
+        <span>{label}</span>
+        <span style={{ color: tokens.textDim, fontVariantNumeric: "tabular-nums" }}>
+          {format(draft)}
+        </span>
+      </span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={draft}
+        disabled={disabled}
+        data-testid={testId}
+        onChange={(event) => {
+          dirty.current = true;
+          setDraft(Number(event.target.value));
+        }}
+        style={{ width: "100%", accentColor: tokens.accent }}
+      />
+      <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.82 }}>
+        {hint}
+      </span>
+    </label>
+  );
+}
+
+export function InputSection({
+  input,
+  busy = false,
+  onPollHz,
+  tokens = defaultTokens,
+}: Themed & {
+  input: InputStatus;
+  busy?: boolean;
+  onPollHz: (hz: HidPollHz) => void;
+}) {
+  return (
+    <Section title={t("section.input")} tokens={tokens}>
+      <Subheading tokens={tokens}>{t("input.polling")}</Subheading>
+      <div
+        role="radiogroup"
+        aria-label={t("input.polling")}
+        style={{
+          display: "grid",
+          gridTemplateColumns: `repeat(${input.poll_hz_choices.length}, minmax(0, 1fr))`,
+          gap: 2,
+          padding: 2,
+          borderRadius: tokens.radius,
+          background: tokens.surfaceRaised,
+        }}
+      >
+        {input.poll_hz_choices.map((hz) => {
+          const selected = input.poll_hz === hz;
+          return (
+            <button
+              key={hz}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              data-testid={`input-poll-${hz}`}
+              disabled={busy}
+              onClick={() => onPollHz(hz)}
+              style={{
+                minWidth: 0,
+                minHeight: 48,
+                padding: `${tokens.gap / 2}px 2px`,
+                border: selected ? `1px solid ${tokens.accent}` : "1px solid transparent",
+                borderRadius: Math.max(2, tokens.radius - 2),
+                background: selected ? tokens.surface : "transparent",
+                color: selected ? tokens.text : tokens.textDim,
+                cursor: busy ? "default" : "pointer",
+                fontSize: tokens.fontSize * 0.88,
+                fontWeight: selected ? 600 : 400,
+                lineHeight: 1.25,
+              }}
+            >
+              <span style={{ display: "block" }}>{hz} Hz</span>
+              <span style={{ display: "block", fontSize: tokens.fontSize * 0.72 }}>
+                {(1000 / hz).toFixed(0)} ms
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.82 }}>
+        {t("input.pollingHint")}
+      </span>
+    </Section>
+  );
+}
+
 /**
  * The speaker and microphone switches, and the microphone level meter.
  *
@@ -403,6 +564,7 @@ export function AudioSection({
   onSpeaker,
   onMic,
   onBuffer,
+  onInterval,
   onTrim,
   onResetTrim,
   onSelfTest,
@@ -416,6 +578,7 @@ export function AudioSection({
   onSpeaker: (on: boolean) => void;
   onMic: (on: boolean) => void;
   onBuffer?: (len: number) => void;
+  onInterval?: (intervalUs: number) => void;
   onTrim?: (channel: AudioTrimChannel, millibels: number) => void;
   onResetTrim?: () => void;
   onSelfTest?: (what: { tone: boolean; rumble: boolean }) => void;
@@ -426,6 +589,7 @@ export function AudioSection({
       {!bridged ? (
         <p style={{ margin: 0, color: tokens.textDim }}>{t("audio.idle")}</p>
       ) : null}
+      <Subheading tokens={tokens}>{t("audio.routing")}</Subheading>
       <ToggleRow
         label={t("audio.speaker")}
         hint={t("audio.speakerHint")}
@@ -444,31 +608,62 @@ export function AudioSection({
         tokens={tokens}
         testId="audio-mic"
       />
-      {onBuffer ? (
-        <label
-          style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}
-        >
-          <span style={{ display: "flex", justifyContent: "space-between" }}>
-            <span>{t("audio.buffer")}</span>
-            <span style={{ color: tokens.textDim }}>
-              {t("audio.bufferUnit", { value: audio.buffer_len })}
-            </span>
-          </span>
-          <input
-            type="range"
-            min={16}
-            max={255}
-            step={1}
-            value={audio.buffer_len}
-            disabled={busy}
-            data-testid="audio-buffer"
-            onChange={(event) => onBuffer(Number(event.target.value))}
-            style={{ width: "100%" }}
-          />
+      {bridged && audio.mic ? (
+        <div style={{ display: "flex", alignItems: "center", gap: tokens.gap }}>
           <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.85 }}>
-            {t("audio.bufferHint")}
+            {t("audio.level")}
           </span>
-        </label>
+          <div
+            data-testid="mic-meter"
+            style={{
+              flex: 1,
+              height: 6,
+              borderRadius: 3,
+              background: tokens.surfaceRaised,
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${Math.round(Math.min(1, micLevel) * 100)}%`,
+                height: "100%",
+                background: micLevel > 0.02 ? tokens.good : tokens.textDim,
+                transition: "width 80ms linear",
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
+      <Subheading tokens={tokens}>{t("audio.timing")}</Subheading>
+      {onBuffer ? (
+        <RangeSetting
+          label={t("audio.buffer")}
+          hint={t("audio.bufferHint")}
+          value={audio.buffer_len}
+          min={16}
+          max={255}
+          step={1}
+          format={(value) => t("audio.bufferUnit", { value })}
+          disabled={busy}
+          testId="audio-buffer"
+          onCommit={onBuffer}
+          tokens={tokens}
+        />
+      ) : null}
+      {onInterval ? (
+        <RangeSetting
+          label={t("audio.interval")}
+          hint={t("audio.intervalHint")}
+          value={audio.interval_us}
+          min={15_000}
+          max={30_000}
+          step={1}
+          format={(value) => t("audio.intervalUnit", { value: (value / 1000).toFixed(3) })}
+          disabled={busy}
+          testId="audio-interval"
+          onCommit={onInterval}
+          tokens={tokens}
+        />
       ) : null}
       {onTrim ? (
         <details data-testid="audio-trim">
@@ -497,29 +692,26 @@ export function AudioSection({
               const decibels = millibels / 100;
               const linear = 10 ** (millibels / 2_000);
               return (
-                <label
+                <RangeSetting
                   key={channel}
-                  style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 3 }}
-                >
-                  <span style={{ display: "flex", justifyContent: "space-between" }}>
-                    <span>{t(label)}</span>
-                    <span style={{ color: tokens.textDim }}>
-                      {decibels > 0 ? "+" : ""}
-                      {decibels.toFixed(2)} dB · {linear.toFixed(2)}×
-                    </span>
-                  </span>
-                  <input
-                    type="range"
-                    min={audio.trim.min_mb}
-                    max={audio.trim.max_mb}
-                    step={audio.trim.step_mb}
-                    value={millibels}
-                    disabled={busy}
-                    data-testid={`audio-trim-${channel}`}
-                    onChange={(event) => onTrim(channel, Number(event.target.value))}
-                    style={{ width: "100%" }}
-                  />
-                </label>
+                  label={t(label)}
+                  hint={t("audio.trimValue", {
+                    decibels: `${decibels > 0 ? "+" : ""}${decibels.toFixed(2)}`,
+                    linear: linear.toFixed(2),
+                  })}
+                  value={millibels}
+                  min={audio.trim.min_mb}
+                  max={audio.trim.max_mb}
+                  step={audio.trim.step_mb}
+                  format={(value) => {
+                    const db = value / 100;
+                    return `${db > 0 ? "+" : ""}${db.toFixed(2)} dB`;
+                  }}
+                  disabled={busy}
+                  testId={`audio-trim-${channel}`}
+                  onCommit={(value) => onTrim(channel, value)}
+                  tokens={tokens}
+                />
               );
             })}
             {onResetTrim ? (
@@ -551,6 +743,7 @@ export function AudioSection({
       ) : null}
       {onSelfTest ? (
         <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
+          <Subheading tokens={tokens}>{t("audio.test")}</Subheading>
           <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.85 }}>
             {t("audio.testHint")}
           </span>
@@ -570,6 +763,7 @@ export function AudioSection({
                 onClick={() => onSelfTest({ ...what })}
                 style={{
                   flex: "1 1 auto",
+                  minHeight: 48,
                   padding: `${tokens.gap / 2}px ${tokens.gap}px`,
                   borderRadius: tokens.radius,
                   border: `1px solid ${tokens.surfaceRaised}`,
@@ -582,32 +776,6 @@ export function AudioSection({
                 {testing ? t("audio.testRunning") : t(key)}
               </button>
             ))}
-          </div>
-        </div>
-      ) : null}
-      {bridged && audio.mic ? (
-        <div style={{ display: "flex", alignItems: "center", gap: tokens.gap }}>
-          <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.85 }}>
-            {t("audio.level")}
-          </span>
-          <div
-            data-testid="mic-meter"
-            style={{
-              flex: 1,
-              height: 6,
-              borderRadius: 3,
-              background: tokens.surfaceRaised,
-              overflow: "hidden",
-            }}
-          >
-            <div
-              style={{
-                width: `${Math.round(Math.min(1, micLevel) * 100)}%`,
-                height: "100%",
-                background: micLevel > 0.02 ? tokens.good : tokens.textDim,
-                transition: "width 80ms linear",
-              }}
-            />
           </div>
         </div>
       ) : null}
@@ -626,17 +794,22 @@ export function Diagnostics({
   telemetry,
   connection,
   daemonVersion,
+  expanded = false,
   tokens = defaultTokens,
 }: Themed & {
   status: Status;
   telemetry: Telemetry | null;
   connection: Connection;
   daemonVersion: number;
+  expanded?: boolean;
 }) {
   const rows: [string, string][] = [
     [t("diagnostics.state"), status.state],
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(daemonVersion)],
+    [t("diagnostics.pollHz"), `${status.input.poll_hz} Hz`],
+    [t("diagnostics.audioBuffer"), String(status.audio.buffer_len)],
+    [t("diagnostics.audioInterval"), `${status.audio.interval_us} us`],
   ];
   if (status.hidraw) rows.push([t("diagnostics.hidraw"), status.hidraw]);
   if (status.real_mac) rows.push([t("diagnostics.controller"), status.real_mac]);
@@ -664,7 +837,7 @@ export function Diagnostics({
   }
 
   return (
-    <details style={{ ...base(tokens) }}>
+    <details open={expanded} style={{ ...base(tokens) }}>
       <summary style={{ cursor: "pointer", color: tokens.textDim }}>
         {t("section.diagnostics")}
       </summary>

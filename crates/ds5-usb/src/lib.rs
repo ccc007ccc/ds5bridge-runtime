@@ -75,10 +75,18 @@ pub const NATIVE_HID_REPORT_SHA256: &str =
     "4f48767516627510521512af13c20a064877465122b7bcc7cac1f3b608d37994";
 /// Device plus active configuration exposed by ds5bridge.
 ///
-/// Compatibility takes precedence over advertising a faster synthetic USB
-/// cadence: the complete host-visible descriptor is byte-for-byte identical
-/// to the measured physical DualSense descriptor.
-pub const BRIDGE_DESCRIPTOR_SHA256: &str = NATIVE_DESCRIPTOR_SHA256;
+/// It differs from the physical capture only in HID interrupt-IN `bInterval`:
+/// the bridge advertises a 1 ms ceiling so runtime polling gears can change
+/// without disconnecting and re-enumerating the composite device.
+pub const BRIDGE_DESCRIPTOR_SHA256: &str =
+    "b78c32dd8f23aaf972c2da205173f49c047aa0cfd185671785bded67c1a99eca";
+
+pub const DEFAULT_HID_POLL_HZ: u32 = 1000;
+pub const HID_POLL_HZ_CHOICES: [u32; 3] = [250, 500, 1000];
+
+pub const fn is_supported_hid_poll_hz(value: u32) -> bool {
+    value == 250 || value == 500 || value == 1000
+}
 
 pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: u32 = 3;
 pub const FUNCTIONFS_STRINGS_MAGIC: u32 = 2;
@@ -187,6 +195,19 @@ pub const NATIVE_ENDPOINTS: [EndpointContract; 4] = [
     },
 ];
 
+pub const BRIDGE_ENDPOINTS: [EndpointContract; 4] = [
+    NATIVE_ENDPOINTS[0],
+    NATIVE_ENDPOINTS[1],
+    EndpointContract {
+        address: 0x84,
+        attributes: 0x03,
+        max_packet_size: 64,
+        // At high speed bInterval=4 means 2^(4-1) microframes, or 1 ms.
+        interval: 4,
+    },
+    NATIVE_ENDPOINTS[3],
+];
+
 /// The native active high-speed configuration, beginning with its nine-byte
 /// configuration descriptor.  These bytes were identical on both measured
 /// DualSense hardware revisions.
@@ -208,17 +229,25 @@ pub const NATIVE_CONFIGURATION_DESCRIPTOR: [u8; USB_CONFIGURATION_DESCRIPTOR_LEN
     0x40, 0x00, 0x06,
 ];
 
+const BRIDGE_HID_IN_INTERVAL_OFFSET: usize =
+    USB_CONFIGURATION_DESCRIPTOR_LENGTH - HID_FUNCTION_DESCRIPTOR_LENGTH + 24;
+
+pub const BRIDGE_CONFIGURATION_DESCRIPTOR: [u8; USB_CONFIGURATION_DESCRIPTOR_LENGTH] = {
+    let mut descriptor = NATIVE_CONFIGURATION_DESCRIPTOR;
+    descriptor[BRIDGE_HID_IN_INTERVAL_OFFSET] = 4;
+    descriptor
+};
+
 /// FunctionFS descriptors use function-local interface zero.  ConfigFS links
 /// the UAC1 function first, so FunctionFS remaps this interface to native
 /// interface three while preserving the requested endpoint addresses.
 /// FunctionFS HID descriptors used by the bridge at both full and high speed.
-/// The project UDC is high-speed, where the native `bInterval=6` requests one
-/// interrupt service opportunity every 4 ms. Bluetooth input is still read at
-/// its actual arrival rate; the newest complete state is waiting whenever the
-/// native USB endpoint is polled.
+/// The project UDC is high-speed, where `bInterval=4` requests one interrupt
+/// service opportunity every 1 ms. Runtime gears may complete the endpoint at
+/// 250, 500 or 1000 Hz without changing this advertised ceiling.
 pub const FUNCTIONFS_HID_DESCRIPTORS: [u8; HID_FUNCTION_DESCRIPTOR_LENGTH] = [
     0x09, 0x04, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22,
-    0x21, 0x01, 0x07, 0x05, 0x84, 0x03, 0x40, 0x00, 0x06, 0x07, 0x05, 0x03, 0x03, 0x40, 0x00, 0x06,
+    0x21, 0x01, 0x07, 0x05, 0x84, 0x03, 0x40, 0x00, 0x04, 0x07, 0x05, 0x03, 0x03, 0x40, 0x00, 0x06,
 ];
 
 pub const NATIVE_HID_DESCRIPTOR: [u8; 9] = [9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0x21, 0x01];
@@ -463,7 +492,7 @@ pub fn device_and_configuration(identity: UsbIdentity) -> Vec<u8> {
 
 /// Host-visible ds5bridge configuration.
 pub fn bridge_configuration_descriptor() -> [u8; USB_CONFIGURATION_DESCRIPTOR_LENGTH] {
-    NATIVE_CONFIGURATION_DESCRIPTOR
+    BRIDGE_CONFIGURATION_DESCRIPTOR
 }
 
 pub fn bridge_device_and_configuration(identity: UsbIdentity) -> Vec<u8> {
@@ -639,11 +668,21 @@ mod tests {
     }
 
     #[test]
-    fn bridge_bytes_match_the_physical_capture() {
+    fn bridge_bytes_change_only_the_hid_in_poll_ceiling() {
         let bytes = bridge_device_and_configuration(NATIVE_IDENTITY);
         assert_eq!(bytes.len(), USB_DEVICE_AND_CONFIGURATION_LENGTH);
         assert_eq!(sha256_hex(&bytes), BRIDGE_DESCRIPTOR_SHA256);
-        assert_eq!(bytes, device_and_configuration(NATIVE_IDENTITY));
+        let native = device_and_configuration(NATIVE_IDENTITY);
+        let differences: Vec<_> = bytes
+            .iter()
+            .zip(&native)
+            .enumerate()
+            .filter_map(|(index, (bridge, native))| (bridge != native).then_some(index))
+            .collect();
+        assert_eq!(
+            differences,
+            [USB_DEVICE_DESCRIPTOR_LENGTH + BRIDGE_HID_IN_INTERVAL_OFFSET]
+        );
     }
 
     #[test]
@@ -690,14 +729,14 @@ mod tests {
     }
 
     #[test]
-    fn functionfs_hid_preserves_the_native_contract() {
+    fn functionfs_hid_advertises_the_fast_ceiling_without_changing_output() {
         let mut remapped = FUNCTIONFS_HID_DESCRIPTORS;
         remapped[2] = 3;
-        assert_eq!(remapped[24], 6, "native high-speed interrupt IN is 4 ms");
+        assert_eq!(remapped[24], 4, "bridge high-speed interrupt IN is 1 ms");
         assert_eq!(remapped[31], 6, "native high-speed interrupt OUT is 4 ms");
         assert_eq!(
             remapped,
-            NATIVE_CONFIGURATION_DESCRIPTOR
+            BRIDGE_CONFIGURATION_DESCRIPTOR
                 [USB_CONFIGURATION_DESCRIPTOR_LENGTH - HID_FUNCTION_DESCRIPTOR_LENGTH..]
         );
 
