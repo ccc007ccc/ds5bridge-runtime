@@ -1,5 +1,11 @@
 import { useState, type CSSProperties } from "react";
-import { FaChartLine, FaGamepad, FaTachometerAlt, FaVolumeUp } from "react-icons/fa";
+import {
+  FaChartLine,
+  FaCogs,
+  FaGamepad,
+  FaTachometerAlt,
+  FaVolumeUp,
+} from "react-icons/fa";
 
 import { PROTOCOL_VERSION, stateLabel, t } from "@ds5bridge/core";
 
@@ -12,16 +18,18 @@ import {
   InputSection,
   LiveNumbers,
   StatusHeader,
+  SystemSection,
 } from "./panel.js";
 import { defaultTokens, type Tokens } from "./tokens.js";
 import type { Bridge } from "./useBridge.js";
 
-type Page = "overview" | "input" | "audio" | "diagnostics";
+type Page = "overview" | "input" | "audio" | "system" | "diagnostics";
 
 const pages = [
   ["overview", "nav.overview", FaGamepad],
   ["input", "nav.input", FaTachometerAlt],
   ["audio", "nav.audio", FaVolumeUp],
+  ["system", "nav.system", FaCogs],
   ["diagnostics", "nav.diagnostics", FaChartLine],
 ] as const;
 
@@ -117,7 +125,7 @@ export function BridgePanel({
         aria-label={t("app.title")}
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+          gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
           gap: 2,
           padding: 2,
           borderRadius: tokens.radius,
@@ -137,7 +145,7 @@ export function BridgePanel({
               onClick={() => setPage(id)}
               style={{
                 minWidth: 0,
-                minHeight: 48,
+                minHeight: 56,
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
@@ -221,6 +229,23 @@ export function BridgePanel({
             onResetTrim={bridge.resetTrim}
             onSelfTest={bridge.selfTest}
             testing={bridge.testing}
+            tokens={tokens}
+          />
+        </div>
+      ) : null}
+
+      {page === "system" ? (
+        <div role="tabpanel">
+          <SystemSection
+            system={bridge.status.system}
+            busy={bridge.busy}
+            onRefresh={bridge.refreshSystem}
+            onLoadPolicy={bridge.setLoadPolicy}
+            onInstall={bridge.installKernel}
+            onBuild={bridge.buildKernel}
+            onLoad={bridge.loadKernel}
+            onUnload={bridge.unloadKernel}
+            onRemove={bridge.removeKernel}
             tokens={tokens}
           />
         </div>

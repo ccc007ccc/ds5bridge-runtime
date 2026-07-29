@@ -30,13 +30,72 @@
     "link": "链路",
     "intervals": "到达间隔",
     "diagnostics": "诊断信息",
-    "audio": "音频"
+    "audio": "音频",
+    "system": "系统"
   },
   "nav": {
     "overview": "概览",
     "input": "输入",
     "audio": "音频",
+    "system": "系统",
     "diagnostics": "诊断"
+  },
+  "system": {
+    "state": {
+      "probe_failed": "探测失败",
+      "module_missing": "需要安装模块",
+      "module_partial": "模块不完整",
+      "module_incompatible": "模块不兼容",
+      "module_loaded": "模块已加载",
+      "security_blocked": "被安全策略阻止"
+    },
+    "distribution": "发行版",
+    "kernel": "运行中的内核",
+    "provider": "适配来源",
+    "security": "模块安全策略",
+    "modules": "内核模块包",
+    "modulesUnknown": "暂时无法读取模块状态。",
+    "unavailable": "不可用",
+    "abi": "ABI {actual} / {expected}",
+    "providerName": {
+      "steam_os": "SteamOS / Neptune",
+      "arch": "Arch 系",
+      "debian": "Debian 系",
+      "fedora": "Fedora 系",
+      "generic": "通用 Linux"
+    },
+    "unsigned": {
+      "allowed": "允许未签名模块",
+      "blocked": "需要受信任的签名",
+      "unknown": "签名策略未知"
+    },
+    "loadingPolicy": "模块加载时机",
+    "policy": {
+      "startup": "开机后",
+      "controller": "连接手柄时",
+      "manual": "手动"
+    },
+    "appliesWhenIdle": "当前桥接停止后应用此策略。",
+    "action": {
+      "refresh": "刷新",
+      "install": "安装",
+      "build": "本地构建",
+      "load": "加载",
+      "unload": "卸载",
+      "remove": "移除"
+    },
+    "confirm": {
+      "build": "要为当前这个精确内核版本本地构建模块吗？",
+      "remove": "要移除缓存的 DS5Bridge 内核模块吗？"
+    },
+    "reason": {
+      "status_not_probed": "正在等待系统服务状态。",
+      "not_implemented": "当前开发版本尚未开放此操作。",
+      "release_fetch_not_implemented": "当前开发版本尚未启用签名发布下载。",
+      "release_key_not_configured": "尚未配置正式的内核发布签名公钥，远程安装已禁用。",
+      "local_build_not_implemented": "当前开发版本尚未启用经过验证的本地构建任务。",
+      "module_lifecycle_not_implemented": "当前开发版本尚未启用安全的内核模块加载和移除。"
+    }
   },
   "input": {
     "polling": "USB 轮询",
@@ -98,8 +157,15 @@
   },
   "diagnostics": {
     "state": "状态",
+    "systemState": "系统状态",
     "connection": "连接",
     "protocol": "协议版本",
+    "loadPolicy": "加载策略",
+    "provider": "适配来源",
+    "kernel": "内核版本",
+    "architecture": "架构",
+    "unsignedPolicy": "模块签名策略",
+    "buildReadiness": "构建准备状态",
     "hidraw": "hidraw 节点",
     "controller": "手柄地址",
     "virtualDevice": "虚拟设备",

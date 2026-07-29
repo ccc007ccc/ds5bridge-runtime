@@ -15,8 +15,10 @@ exports[`every component renders in both shells > decky: diagnostics 1`] = `
       style="margin: 8px 0px 0px; padding: 8px; background: rgb(36, 36, 43); border: 1px solid rgb(51, 51, 61); border-radius: 6px; font-size: 11.049999999999999px; white-space: pre-wrap; user-select: text;"
     >
       state           bridged
+system state    probe_failed
 connection      connected
 protocol        1
+load policy     startup
 USB input mode  Realtime
 audio output routeauto
 HD haptics      true
@@ -283,8 +285,10 @@ exports[`every component renders in both shells > desktop: diagnostics 1`] = `
       style="margin: 10px 0px 0px; padding: 10px; background: rgb(36, 36, 43); border: 1px solid rgb(51, 51, 61); border-radius: 6px; font-size: 11.9px; white-space: pre-wrap; user-select: text;"
     >
       state           bridged
+system state    probe_failed
 connection      connected
 protocol        1
+load policy     startup
 USB input mode  Realtime
 audio output routeauto
 HD haptics      true
@@ -761,8 +765,10 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
         style="margin: 8px 0px 0px; padding: 8px; background: rgb(36, 36, 43); border: 1px solid rgb(51, 51, 61); border-radius: 6px; font-size: 11.049999999999999px; white-space: pre-wrap; user-select: text;"
       >
         状态              bridged
+系统状态            probe_failed
 连接              connected
 协议版本            1
+加载策略            startup
 USB 输入模式        实时
 声音输出路由          auto
 HD 触觉           true

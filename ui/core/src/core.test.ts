@@ -10,6 +10,7 @@ import {
   DEFAULT_AUDIO_STATUS,
   DEFAULT_CONTROLLER_STATUS,
   DEFAULT_INPUT_STATUS,
+  DEFAULT_SYSTEM_STATUS,
   PROTOCOL_VERSION,
   type Status,
   type Telemetry,
@@ -376,6 +377,7 @@ describe("format", () => {
       input: DEFAULT_INPUT_STATUS,
       controller: DEFAULT_CONTROLLER_STATUS,
       audio: DEFAULT_AUDIO_STATUS,
+      system: DEFAULT_SYSTEM_STATUS,
     });
     expect(advice).toContain("input");
   });

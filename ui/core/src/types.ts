@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 export type BridgeState =
   | "no_controller"
@@ -28,7 +28,136 @@ export interface Status {
   controller: ControllerStatus;
   /** Native USB always exposes UAC alongside HID. */
   audio: AudioStatus;
+  /** Available even when the controller runtime or kernel bundle is absent. */
+  system: LifecycleStatus;
 }
+
+export type LoadPolicy = "startup" | "controller" | "manual";
+export type LifecycleState =
+  | "probe_failed"
+  | "module_missing"
+  | "module_partial"
+  | "module_incompatible"
+  | "module_loaded"
+  | "security_blocked";
+export type RuntimeBundleState =
+  | "missing"
+  | "partial"
+  | "incompatible"
+  | "loaded_compatible";
+
+export interface LifecycleStatus {
+  state: LifecycleState;
+  service_version: string;
+  platform?: HostPlatform;
+  platform_error?: string;
+  load_policy: LoadPolicy;
+  load_policy_choices: LoadPolicy[];
+  applies_when_idle: boolean;
+  bundle: RuntimeBundleStatus;
+  release_trust_configured: boolean;
+  settings_error?: string;
+  actions: LifecycleActions;
+}
+
+export interface HostPlatform {
+  target: { architecture: string; kernel_release: string };
+  boot_id: string;
+  distribution: {
+    id: string;
+    name: string;
+    version_id?: string;
+    build_id?: string;
+    variant_id?: string;
+    id_like: string[];
+  };
+  provider: "steam_os" | "arch" | "debian" | "fedora" | "generic";
+  init_system: "systemd" | "open_rc" | "unknown";
+  security: {
+    secure_boot: "enabled" | "disabled" | "unsupported" | "unknown";
+    lockdown: "none" | "integrity" | "confidentiality" | "unsupported" | "unknown";
+    module_signature_enforced: "yes" | "no" | "unknown";
+    unsigned_module_policy: "allowed" | "blocked" | "unknown";
+  };
+  build: {
+    container_engine?: "podman" | "docker";
+    headers:
+      | { kind: "provider_archive" }
+      | { kind: "installed"; path: string }
+      | { kind: "missing" };
+    readiness:
+      | "provider_target_required"
+      | "candidate_inputs_present"
+      | "missing_container"
+      | "missing_headers"
+      | "unsupported_architecture";
+  };
+}
+
+export interface RuntimeBundleStatus {
+  state: RuntimeBundleState;
+  modules: RuntimeModuleStatus[];
+  udc_present: boolean;
+  uac_state_present: boolean;
+  uac_device_present: boolean;
+}
+
+export interface RuntimeModuleStatus {
+  name: string;
+  loaded: boolean;
+  expected_abis: number[];
+  actual_abi?: number;
+  version?: string;
+  compatible: boolean;
+  reason?: "not_loaded" | "abi_unavailable" | "abi_mismatch";
+}
+
+export interface ActionCapability {
+  available: boolean;
+  reason?: string;
+}
+
+export interface LifecycleActions {
+  set_load_policy: ActionCapability;
+  refresh_platform: ActionCapability;
+  refresh_releases: ActionCapability;
+  install_prebuilt: ActionCapability;
+  build_local: ActionCapability;
+  load: ActionCapability;
+  unload: ActionCapability;
+  remove: ActionCapability;
+}
+
+const UNAVAILABLE_ACTION: ActionCapability = {
+  available: false,
+  reason: "status_not_probed",
+};
+
+export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
+  state: "probe_failed",
+  service_version: "",
+  load_policy: "startup",
+  load_policy_choices: ["startup", "controller", "manual"],
+  applies_when_idle: false,
+  bundle: {
+    state: "missing",
+    modules: [],
+    udc_present: false,
+    uac_state_present: false,
+    uac_device_present: false,
+  },
+  release_trust_configured: false,
+  actions: {
+    set_load_policy: UNAVAILABLE_ACTION,
+    refresh_platform: UNAVAILABLE_ACTION,
+    refresh_releases: UNAVAILABLE_ACTION,
+    install_prebuilt: UNAVAILABLE_ACTION,
+    build_local: UNAVAILABLE_ACTION,
+    load: UNAVAILABLE_ACTION,
+    unload: UNAVAILABLE_ACTION,
+    remove: UNAVAILABLE_ACTION,
+  },
+};
 
 export type HidPollMode = "250" | "500" | "realtime";
 

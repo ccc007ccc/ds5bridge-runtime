@@ -11,6 +11,14 @@
  */
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  FaDownload,
+  FaPlay,
+  FaStop,
+  FaSyncAlt,
+  FaTools,
+  FaTrashAlt,
+} from "react-icons/fa";
 
 import {
   type AudioStatus,
@@ -19,6 +27,8 @@ import {
   type ControllerStatus,
   type HidPollMode,
   type InputStatus,
+  type LifecycleStatus,
+  type LoadPolicy,
   type MicrophoneSource,
   burstExplanation,
   burstShare,
@@ -84,6 +94,281 @@ export function Section({
       </header>
       {children}
     </section>
+  );
+}
+
+function systemColour(status: LifecycleStatus, tokens: Tokens): string {
+  switch (status.state) {
+    case "module_loaded":
+      return tokens.good;
+    case "module_missing":
+    case "module_partial":
+      return tokens.fair;
+    default:
+      return tokens.poor;
+  }
+}
+
+function capabilityReason(reason: string | undefined): string | null {
+  return reason ? t(`system.reason.${reason}`) : null;
+}
+
+export function SystemSection({
+  system,
+  busy = false,
+  onRefresh,
+  onLoadPolicy,
+  onInstall,
+  onBuild,
+  onLoad,
+  onUnload,
+  onRemove,
+  tokens = defaultTokens,
+}: Themed & {
+  system: LifecycleStatus;
+  busy?: boolean;
+  onRefresh: () => void;
+  onLoadPolicy: (policy: LoadPolicy) => void;
+  onInstall: () => void;
+  onBuild: () => void;
+  onLoad: () => void;
+  onUnload: () => void;
+  onRemove: () => void;
+}) {
+  const platform = system.platform;
+  const actions = [
+    {
+      id: "system-install",
+      label: t("system.action.install"),
+      icon: FaDownload,
+      capability: system.actions.install_prebuilt,
+      run: onInstall,
+    },
+    {
+      id: "system-build",
+      label: t("system.action.build"),
+      icon: FaTools,
+      capability: system.actions.build_local,
+      run: () => {
+        if (window.confirm(t("system.confirm.build"))) onBuild();
+      },
+    },
+    {
+      id: "system-load",
+      label:
+        system.bundle.state === "loaded_compatible"
+          ? t("system.action.unload")
+          : t("system.action.load"),
+      icon: system.bundle.state === "loaded_compatible" ? FaStop : FaPlay,
+      capability:
+        system.bundle.state === "loaded_compatible"
+          ? system.actions.unload
+          : system.actions.load,
+      run: system.bundle.state === "loaded_compatible" ? onUnload : onLoad,
+    },
+    {
+      id: "system-remove",
+      label: t("system.action.remove"),
+      icon: FaTrashAlt,
+      capability: system.actions.remove,
+      run: () => {
+        if (window.confirm(t("system.confirm.remove"))) onRemove();
+      },
+    },
+  ] as const;
+  const blockedReasons = Array.from(
+    new Set(
+      actions
+        .map((action) => capabilityReason(action.capability.reason))
+        .filter((reason): reason is string => reason !== null),
+    ),
+  );
+
+  return (
+    <Section
+      title={t("section.system")}
+      tokens={tokens}
+      right={
+        <span style={{ color: systemColour(system, tokens) }}>
+          {t(`system.state.${system.state}`)}
+        </span>
+      }
+    >
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(92px, auto) minmax(0, 1fr)",
+          gap: `${tokens.gap / 2}px ${tokens.gap}px`,
+          alignItems: "baseline",
+          fontSize: tokens.fontSize * 0.88,
+        }}
+      >
+        <span style={{ color: tokens.textDim }}>{t("system.distribution")}</span>
+        <span style={{ overflowWrap: "anywhere" }}>
+          {platform
+            ? `${platform.distribution.name}${platform.distribution.version_id ? ` ${platform.distribution.version_id}` : ""}`
+            : t("system.unavailable")}
+        </span>
+        <span style={{ color: tokens.textDim }}>{t("system.kernel")}</span>
+        <span style={{ overflowWrap: "anywhere", fontFamily: "monospace" }}>
+          {platform?.target.kernel_release ?? t("system.unavailable")}
+        </span>
+        <span style={{ color: tokens.textDim }}>{t("system.provider")}</span>
+        <span>{platform ? t(`system.providerName.${platform.provider}`) : t("system.unavailable")}</span>
+        <span style={{ color: tokens.textDim }}>{t("system.security")}</span>
+        <span>
+          {platform
+            ? t(`system.unsigned.${platform.security.unsigned_module_policy}`)
+            : t("system.unavailable")}
+        </span>
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
+        <strong style={{ fontSize: tokens.fontSize * 0.9 }}>{t("system.modules")}</strong>
+        {system.bundle.modules.length > 0 ? (
+          system.bundle.modules.map((module) => (
+            <div
+              key={module.name}
+              style={{
+                display: "grid",
+                gridTemplateColumns: "10px minmax(0, 1fr) auto",
+                gap: tokens.gap,
+                alignItems: "center",
+                minHeight: 28,
+                fontSize: tokens.fontSize * 0.85,
+              }}
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  background: module.compatible
+                    ? tokens.good
+                    : module.loaded
+                      ? tokens.poor
+                      : tokens.textDim,
+                }}
+              />
+              <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                {module.name}
+                {module.version ? (
+                  <span style={{ color: tokens.textDim }}> {module.version}</span>
+                ) : null}
+              </span>
+              <span style={{ color: module.compatible ? tokens.good : tokens.textDim }}>
+                {t("system.abi", {
+                  actual: module.actual_abi ?? "-",
+                  expected: module.expected_abis.join("/"),
+                })}
+              </span>
+            </div>
+          ))
+        ) : (
+          <span style={{ color: tokens.textDim }}>{t("system.modulesUnknown")}</span>
+        )}
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
+        <strong style={{ fontSize: tokens.fontSize * 0.9 }}>{t("system.loadingPolicy")}</strong>
+        <div
+          role="radiogroup"
+          aria-label={t("system.loadingPolicy")}
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+            gap: 2,
+            padding: 2,
+            background: tokens.surfaceRaised,
+            borderRadius: tokens.radius,
+          }}
+        >
+          {system.load_policy_choices.map((policy) => {
+            const selected = system.load_policy === policy;
+            return (
+              <button
+                key={policy}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                disabled={busy || !system.actions.set_load_policy.available}
+                onClick={() => onLoadPolicy(policy)}
+                style={{
+                  minWidth: 0,
+                  minHeight: 38,
+                  padding: `${tokens.gap / 2}px 2px`,
+                  borderRadius: Math.max(2, tokens.radius - 2),
+                  border: selected ? `1px solid ${tokens.accent}` : "1px solid transparent",
+                  background: selected ? tokens.surface : "transparent",
+                  color: selected ? tokens.text : tokens.textDim,
+                  overflowWrap: "anywhere",
+                }}
+              >
+                {t(`system.policy.${policy}`)}
+              </button>
+            );
+          })}
+        </div>
+        {system.applies_when_idle ? (
+          <span style={{ color: tokens.fair, fontSize: tokens.fontSize * 0.82 }}>
+            {t("system.appliesWhenIdle")}
+          </span>
+        ) : null}
+      </div>
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: tokens.gap / 2 }}>
+        <button
+          type="button"
+          data-testid="system-refresh"
+          disabled={busy || !system.actions.refresh_platform.available}
+          onClick={onRefresh}
+          style={{
+            minHeight: 38,
+            padding: `${tokens.gap / 2}px ${tokens.gap}px`,
+            borderRadius: tokens.radius,
+            border: `1px solid ${tokens.border}`,
+            background: tokens.surfaceRaised,
+            color: tokens.text,
+          }}
+        >
+          <FaSyncAlt aria-hidden="true" style={{ marginRight: tokens.gap / 2 }} />
+          {t("system.action.refresh")}
+        </button>
+        {actions.map(({ id, label, icon: Icon, capability, run }) => (
+          <button
+            key={id}
+            type="button"
+            data-testid={id}
+            disabled={busy || !capability.available}
+            onClick={run}
+            style={{
+              minHeight: 38,
+              padding: `${tokens.gap / 2}px ${tokens.gap}px`,
+              borderRadius: tokens.radius,
+              border: `1px solid ${tokens.border}`,
+              background: tokens.surfaceRaised,
+              color: tokens.text,
+              opacity: capability.available ? 1 : 0.45,
+            }}
+          >
+            <Icon aria-hidden="true" style={{ marginRight: tokens.gap / 2 }} />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {blockedReasons.map((reason) => (
+        <span key={reason} style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.82 }}>
+          {reason}
+        </span>
+      ))}
+      {system.platform_error || system.settings_error ? (
+        <span style={{ color: tokens.poor, overflowWrap: "anywhere" }}>
+          {system.platform_error ?? system.settings_error}
+        </span>
+      ) : null}
+    </Section>
   );
 }
 
@@ -1006,8 +1291,10 @@ export function Diagnostics({
 }) {
   const rows: [string, string][] = [
     [t("diagnostics.state"), status.state],
+    [t("diagnostics.systemState"), status.system.state],
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(daemonVersion)],
+    [t("diagnostics.loadPolicy"), status.system.load_policy],
     [
       t("diagnostics.pollMode"),
       status.input.poll_mode === "realtime"
@@ -1031,6 +1318,24 @@ export function Diagnostics({
     [t("diagnostics.audioBuffer"), String(status.audio.buffer_len)],
     [t("diagnostics.audioInterval"), `${status.audio.interval_us} us`],
   ];
+  if (status.system.platform) {
+    rows.push(
+      [t("diagnostics.provider"), status.system.platform.provider],
+      [t("diagnostics.kernel"), status.system.platform.target.kernel_release],
+      [t("diagnostics.architecture"), status.system.platform.target.architecture],
+      [
+        t("diagnostics.unsignedPolicy"),
+        status.system.platform.security.unsigned_module_policy,
+      ],
+      [t("diagnostics.buildReadiness"), status.system.platform.build.readiness],
+    );
+  }
+  for (const module of status.system.bundle.modules) {
+    rows.push([
+      module.name,
+      `${module.loaded ? "loaded" : "missing"} abi=${module.actual_abi ?? "-"} expected=${module.expected_abis.join("/")}`,
+    ]);
+  }
   if (status.hidraw) rows.push([t("diagnostics.hidraw"), status.hidraw]);
   if (status.real_mac) rows.push([t("diagnostics.controller"), status.real_mac]);
   if (status.virtual_mac) {

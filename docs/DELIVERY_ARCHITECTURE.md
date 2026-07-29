@@ -7,11 +7,12 @@ installation, kernel updates, module acquisition and loading, both front ends,
 recovery and uninstall. The controller and audio data paths are documented
 elsewhere.
 
-The product is **not yet installable end to end**. Exact-target metadata
-validation and crash-loop state tracking exist, but fetching, privileged module
-inspection/loading, package integration, signing and lifecycle UI do not. The
-progress table at the end of this document is part of the architecture: an item
-is not treated as implemented until its acceptance test passes.
+The product is **not yet installable end to end**. Exact-target metadata,
+crash-loop state, host/runtime inspection, lifecycle status and the shared UI
+exist, but fetching, archive inspection, privileged loading, package integration
+and release signing do not. The progress table at the end of this document is
+part of the architecture: an item is not treated as implemented until its
+acceptance test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -62,25 +63,27 @@ Decky panel / desktop UI (unprivileged product client)
                  |
                  | newline JSON, fixed methods and typed values
                  v
-  /run/ds5bridge/manager.sock
-  ds5bridge-managerd (small privileged lifecycle broker, always available)
+  /run/ds5bridge/control.sock
+  ds5bridged (always-available privileged service)
        |             |                    |
        |             |                    +-- read-only platform providers
        |             +-- verified cache and atomic lifecycle state
-       +-- constrained load/build/start jobs
+       +-- constrained load/build jobs and controller/audio runtime
                               |
-          +-------------------+-------------------+
-          |                                       |
-  ds5bridged runtime socket                  OCI build worker
-  controller/audio data path         rootless, pinned, network disabled
+                       OCI build worker
+                rootless, pinned, network disabled
 ```
 
-The lifecycle manager starts independently of the bridge and its modules. This
-is necessary: when the module is absent or incompatible, the UI still needs a
-trusted status endpoint and an Install or Build action.
+The daemon publishes its socket before probing a controller or accessing a
+project module. Its lifecycle component therefore remains usable when the
+module is absent or incompatible, so the UI still has a trusted status endpoint
+and an Install or Build action. Controller/audio startup is a later internal
+state, not a prerequisite for the service.
 
-`ds5bridge-managerd` runs as root, but its API is deliberately smaller than a
-general package manager:
+The daemon already requires root for the controller claim and ConfigFS. A
+second root manager would add another service and API without reducing the
+privileged computing base. Lifecycle code remains an internal Rust component
+with a deliberately smaller API than a general package manager:
 
 - requests contain enums, booleans and opaque job IDs only;
 - release repository, asset names, cache roots, module names, dependency
@@ -90,9 +93,9 @@ general package manager:
 - progress and the final result are durable and observable after UI reconnect;
 - logs redact credentials and never include controller microphone data.
 
-Decky's Python backend and Tauri's Rust shell remain byte transports. They may
-connect to the manager and runtime sockets, but do not parse product protocol or
-perform privileged operations. This keeps Decky and desktop behavior identical.
+Decky's Python backend and Tauri's Rust shell remain byte transports to the one
+socket. They do not parse product protocol or perform privileged operations.
+This keeps Decky and desktop behavior identical.
 
 ## Distribution provider model
 
@@ -125,7 +128,7 @@ real init adapter, but does not require changes to module verification or UI.
 
 ## Platform and compatibility states
 
-The manager exposes one versioned product-status document even when no
+The daemon exposes one versioned product-status document even when no
 controller is connected:
 
 ```text
@@ -153,8 +156,9 @@ or because the bridge is intentionally stopped; those are different states.
 
 ## Acquisition and verification
 
-On startup and on an explicit refresh, the manager may fetch the signed stable
-index with strict timeouts, response-size limits and a bounded redirect policy.
+After service startup and on an explicit refresh, the lifecycle component may
+fetch the signed stable index with strict timeouts, response-size limits and a
+bounded redirect policy.
 Fetching metadata is safe to do automatically; installing or locally building
 is not.
 
@@ -190,7 +194,7 @@ only if a provider returns a complete validated build plan. Pressing it shows
 the source revision, kernel release, headers origin, expected download size and
 container engine before confirmation.
 
-The manager then:
+The lifecycle component then:
 
 1. fetches a signed source/target lock and checks all declared archives;
 2. builds or pulls the pinned builder image in an acquisition phase;
@@ -213,7 +217,7 @@ explicit user flow; DS5Bridge never disables Secure Boot or lockdown.
 
 ## Loading, health and rollback
 
-Kernel loading is post-boot and non-critical. The manager loads only the exact
+Kernel loading is post-boot and non-critical. The daemon loads only the exact
 verified pair from its private cache, using allowlisted dependencies and
 `finit_module`; it does not copy modules into the running distribution's module
 tree. Before loading, it proves that conflicting project modules and runtime
@@ -242,13 +246,13 @@ unload.
 
 ## Loading policies
 
-The setting describes when the **module bundle** is loaded; managerd remains
-available so status and recovery always work.
+The setting describes when the **module bundle** is loaded; the daemon's control
+service remains available so status and recovery always work.
 
 - `startup` (default): a post-boot system service loads an already cached,
   verified, exact known-good bundle and performs health checks. The boot path
   never downloads or builds and the service is not required for boot success.
-- `controller`: managerd waits for a supported Bluetooth DualSense event, then
+- `controller`: the daemon waits for a supported Bluetooth DualSense event, then
   loads and starts the bridge. This saves the loaded module footprint but adds
   module initialization and USB enumeration delay to the first connection.
 - `manual`: only an explicit UI action loads the bundle. This is intended for
@@ -260,17 +264,17 @@ applied at the next safe stop. The UI reports `applies when idle` when needed.
 ## Packaging and bootstrap
 
 Normal Linux packages install userspace binaries, udev/WirePlumber rules, the
-manager service, runtime service, desktop UI and authorization policy. Package
-scripts may enable managerd, but do not load a module during package
+daemon service, desktop UI and authorization policy. Package scripts may enable
+the daemon, but do not load a module during package
 installation. Package-manager removal stops owned services and removes rules;
 verified cache/state deletion is a separate explicit purge.
 
 The Decky zip contains the same architecture-specific userspace binaries and
 shared UI, never kernel modules. On SteamOS, its first-run Install button uses a
 fixed, bundled bootstrap operation to place versioned userspace files under a
-writable DS5Bridge-owned directory and install the small post-boot manager
-service. The bootstrap accepts no URL/path arguments and verifies its packaged
-file manifest. It is the only operation available before managerd exists.
+writable DS5Bridge-owned directory and install the post-boot daemon service. The
+bootstrap accepts no URL/path arguments and verifies its packaged file manifest.
+It is the only operation available before the daemon exists.
 
 An AppImage cannot silently install a root service. Its Install button invokes
 the packaged bootstrap through the platform authorization adapter and shows the
@@ -279,7 +283,8 @@ exact changes before authorization. Distribution packages remain preferred.
 Userspace updates follow their package channel: Decky updates the plugin;
 deb/rpm/Arch packages use their package manager. The UI may check and report an
 available userspace release but does not replace privileged executables itself.
-Kernel metadata refresh and kernel-bundle installation remain managerd jobs.
+Kernel metadata refresh and kernel-bundle installation remain daemon lifecycle
+jobs.
 
 ## GitHub workflow architecture
 
@@ -364,19 +369,19 @@ They describe tested code in the repositories, not intent.
 | D04 | Atomic pending/LKG/quarantine/index state | done | schema-3 locked state tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
-| D07 | Always-available manager service and protocol | not started | root broker/socket tests without modules present |
+| D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | not started | hostile HTTP and interruption tests |
-| D09 | Safe decompression and independent module inspection | not started | size/symlink/modinfo fixture tests |
+| D09 | Safe decompression and independent module inspection | partial | independent runtime ABI/node inspection exists; archive size/symlink/modinfo tests pending |
 | D10 | Privileged load, health, unload and rollback | not started | exact-kernel VM plus injected failures |
-| D11 | Startup/controller/manual policy | not started | reboot/reconnect policy tests; default startup |
+| D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
-| D13 | Shared lifecycle UI in Chinese and English | not started | parity, layout and action-state tests |
+| D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |
 | D14 | SteamOS Decky bootstrap/install/uninstall | not started | fresh SteamOS acceptance |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |
 | D18 | Main userspace/package releases | not started | tagged Decky and Linux artifacts without `.ko` |
-| D19 | Secure Boot/lockdown behavior | not started | detection and fail-closed UI acceptance |
+| D19 | Secure Boot/lockdown behavior | partial | typed detection and blocked status exist; signed-load and fail-closed acceptance pending |
 | D20 | Cross-distribution provider contract | partial | shared probe and provider classification exist; build adapters and second qualified provider pending |
 
 Implementation proceeds by these IDs. A commit that changes a status must add

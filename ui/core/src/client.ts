@@ -21,6 +21,7 @@ import {
   type AudioTrimUpdate,
   type AudioOutputRoute,
   type HidPollMode,
+  type LoadPolicy,
   type MicrophoneSource,
 } from "./types.js";
 
@@ -139,6 +140,34 @@ export class BridgeClient {
 
   getStatus(): Promise<Status> {
     return this.request<Status>("status");
+  }
+
+  refreshSystem(): Promise<Status> {
+    return this.request<Status>("system.refresh");
+  }
+
+  setLoadPolicy(policy: LoadPolicy): Promise<Status> {
+    return this.request<Status>("system.load_policy", { policy });
+  }
+
+  installKernel(): Promise<Status> {
+    return this.request<Status>("system.install");
+  }
+
+  buildKernel(): Promise<Status> {
+    return this.request<Status>("system.build_local");
+  }
+
+  loadKernel(): Promise<Status> {
+    return this.request<Status>("system.load");
+  }
+
+  unloadKernel(): Promise<Status> {
+    return this.request<Status>("system.unload");
+  }
+
+  removeKernel(): Promise<Status> {
+    return this.request<Status>("system.remove");
   }
 
   setInputPoll(mode: HidPollMode): Promise<Status> {

@@ -14,6 +14,7 @@ import {
   DEFAULT_AUDIO_STATUS,
   DEFAULT_CONTROLLER_STATUS,
   DEFAULT_INPUT_STATUS,
+  DEFAULT_SYSTEM_STATUS,
   Smoothed,
   type Connection,
   type Status,
@@ -22,6 +23,7 @@ import {
   type AudioTrimChannel,
   type AudioOutputRoute,
   type HidPollMode,
+  type LoadPolicy,
   type MicrophoneSource,
 } from "@ds5bridge/core";
 
@@ -36,6 +38,13 @@ export interface Bridge {
   /** The last command that failed, cleared by the next one. */
   lastError: string | null;
   toggle: (on: boolean) => void;
+  refreshSystem: () => void;
+  setLoadPolicy: (policy: LoadPolicy) => void;
+  installKernel: () => void;
+  buildKernel: () => void;
+  loadKernel: () => void;
+  unloadKernel: () => void;
+  removeKernel: () => void;
   setOutputRoute: (route: AudioOutputRoute) => void;
   setHaptics: (on: boolean) => void;
   setHapticsGain: (percent: number) => void;
@@ -64,6 +73,7 @@ const UNKNOWN: Status = {
   input: DEFAULT_INPUT_STATUS,
   controller: DEFAULT_CONTROLLER_STATUS,
   audio: DEFAULT_AUDIO_STATUS,
+  system: DEFAULT_SYSTEM_STATUS,
 };
 
 export function useBridge(
@@ -344,6 +354,52 @@ export function useBridge(
     }
   }, []);
 
+  const runSystem = useCallback((request: (client: BridgeClient) => Promise<Status>) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusy(true);
+    setLastError(null);
+    request(client).then(
+      (next) => {
+        setStatus(next);
+        setBusy(false);
+      },
+      (error: unknown) => {
+        setLastError(error instanceof Error ? error.message : String(error));
+        setBusy(false);
+      },
+    );
+  }, []);
+
+  const refreshSystem = useCallback(
+    () => runSystem((client) => client.refreshSystem()),
+    [runSystem],
+  );
+  const setLoadPolicy = useCallback(
+    (policy: LoadPolicy) => runSystem((client) => client.setLoadPolicy(policy)),
+    [runSystem],
+  );
+  const installKernel = useCallback(
+    () => runSystem((client) => client.installKernel()),
+    [runSystem],
+  );
+  const buildKernel = useCallback(
+    () => runSystem((client) => client.buildKernel()),
+    [runSystem],
+  );
+  const loadKernel = useCallback(
+    () => runSystem((client) => client.loadKernel()),
+    [runSystem],
+  );
+  const unloadKernel = useCallback(
+    () => runSystem((client) => client.unloadKernel()),
+    [runSystem],
+  );
+  const removeKernel = useCallback(
+    () => runSystem((client) => client.removeKernel()),
+    [runSystem],
+  );
+
   return {
     setBuffer,
     setAudioInterval,
@@ -359,6 +415,13 @@ export function useBridge(
     busy,
     lastError,
     toggle,
+    refreshSystem,
+    setLoadPolicy,
+    installKernel,
+    buildKernel,
+    loadKernel,
+    unloadKernel,
+    removeKernel,
     setOutputRoute,
     setHaptics,
     setHapticsGain,

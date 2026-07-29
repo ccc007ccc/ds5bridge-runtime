@@ -30,13 +30,72 @@
     "link": "Link",
     "intervals": "Arrival intervals",
     "diagnostics": "Diagnostics",
-    "audio": "Audio"
+    "audio": "Audio",
+    "system": "System"
   },
   "nav": {
     "overview": "Overview",
     "input": "Input",
     "audio": "Audio",
+    "system": "System",
     "diagnostics": "Diagnostics"
+  },
+  "system": {
+    "state": {
+      "probe_failed": "Probe failed",
+      "module_missing": "Module required",
+      "module_partial": "Partial bundle",
+      "module_incompatible": "Incompatible",
+      "module_loaded": "Loaded",
+      "security_blocked": "Blocked by policy"
+    },
+    "distribution": "Distribution",
+    "kernel": "Running kernel",
+    "provider": "Provider",
+    "security": "Module policy",
+    "modules": "Kernel bundle",
+    "modulesUnknown": "Module state is not available.",
+    "unavailable": "Unavailable",
+    "abi": "ABI {actual} / {expected}",
+    "providerName": {
+      "steam_os": "SteamOS / Neptune",
+      "arch": "Arch family",
+      "debian": "Debian family",
+      "fedora": "Fedora family",
+      "generic": "Generic Linux"
+    },
+    "unsigned": {
+      "allowed": "Unsigned modules allowed",
+      "blocked": "Trusted signature required",
+      "unknown": "Signature policy unknown"
+    },
+    "loadingPolicy": "Module loading",
+    "policy": {
+      "startup": "At startup",
+      "controller": "On controller",
+      "manual": "Manual"
+    },
+    "appliesWhenIdle": "This policy takes effect after the active bridge stops.",
+    "action": {
+      "refresh": "Refresh",
+      "install": "Install",
+      "build": "Build locally",
+      "load": "Load",
+      "unload": "Unload",
+      "remove": "Remove"
+    },
+    "confirm": {
+      "build": "Build a kernel module bundle for this exact running kernel?",
+      "remove": "Remove the cached DS5Bridge kernel bundle?"
+    },
+    "reason": {
+      "status_not_probed": "Waiting for the system service status.",
+      "not_implemented": "This action is not available in the current development build.",
+      "release_fetch_not_implemented": "Signed release fetching is not enabled in this development build.",
+      "release_key_not_configured": "No production kernel-release signing key is configured. Remote installation is disabled.",
+      "local_build_not_implemented": "The verified local-build job is not enabled in this development build.",
+      "module_lifecycle_not_implemented": "Safe module loading and removal are not enabled in this development build."
+    }
   },
   "input": {
     "polling": "USB polling",
@@ -98,8 +157,15 @@
   },
   "diagnostics": {
     "state": "state",
+    "systemState": "system state",
     "connection": "connection",
     "protocol": "protocol",
+    "loadPolicy": "load policy",
+    "provider": "provider",
+    "kernel": "kernel",
+    "architecture": "architecture",
+    "unsignedPolicy": "module signature",
+    "buildReadiness": "build readiness",
     "hidraw": "hidraw",
     "controller": "controller",
     "virtualDevice": "virtual device",

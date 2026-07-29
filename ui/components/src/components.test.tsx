@@ -5,6 +5,7 @@ import {
   DEFAULT_AUDIO_STATUS,
   DEFAULT_CONTROLLER_STATUS,
   DEFAULT_INPUT_STATUS,
+  DEFAULT_SYSTEM_STATUS,
   PROTOCOL_VERSION,
   setLocale,
   type Status,
@@ -21,6 +22,7 @@ import {
   AudioSection,
   ControllerSection,
   InputSection,
+  SystemSection,
 } from "./panel.js";
 import { BridgePanel } from "./bridgePanel.js";
 import { useBridge } from "./useBridge.js";
@@ -47,6 +49,7 @@ const bridged: Status = {
   input: DEFAULT_INPUT_STATUS,
   controller: DEFAULT_CONTROLLER_STATUS,
   audio: DEFAULT_AUDIO_STATUS,
+  system: DEFAULT_SYSTEM_STATUS,
 };
 
 /** The shape measured on real hardware, not an invented one. */
@@ -84,6 +87,13 @@ function bridgeFixture(): Bridge {
     busy: false,
     lastError: null,
     toggle: vi.fn(),
+    refreshSystem: vi.fn(),
+    setLoadPolicy: vi.fn(),
+    installKernel: vi.fn(),
+    buildKernel: vi.fn(),
+    loadKernel: vi.fn(),
+    unloadKernel: vi.fn(),
+    removeKernel: vi.fn(),
     setOutputRoute: vi.fn(),
     setHaptics: vi.fn(),
     setHapticsGain: vi.fn(),
@@ -234,6 +244,7 @@ describe("the switch", () => {
           input: DEFAULT_INPUT_STATUS,
           controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
+          system: DEFAULT_SYSTEM_STATUS,
         }}
         onToggle={toggled}
       />,
@@ -260,6 +271,7 @@ describe("the switch", () => {
           input: DEFAULT_INPUT_STATUS,
           controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
+          system: DEFAULT_SYSTEM_STATUS,
         }}
         onToggle={() => {}}
       />,
@@ -278,6 +290,7 @@ describe("the switch", () => {
           input: DEFAULT_INPUT_STATUS,
           controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
+          system: DEFAULT_SYSTEM_STATUS,
         }}
         onToggle={() => {}}
       />,
@@ -293,6 +306,119 @@ describe("the switch", () => {
     expect(control).toHaveProperty("disabled", true);
     fireEvent.click(control);
     expect(toggled).not.toHaveBeenCalled();
+  });
+});
+
+describe("kernel lifecycle controls", () => {
+  const system = {
+    ...DEFAULT_SYSTEM_STATUS,
+    state: "module_incompatible" as const,
+    platform: {
+      target: {
+        architecture: "x86_64",
+        kernel_release:
+          "6.16.12-drmexec7-valve24.5-1-neptune-616-drm-exec-gf253f5da553e",
+      },
+      boot_id: "02be5b6c-3267-47d9-af65-3b3706066704",
+      distribution: {
+        id: "steamos",
+        name: "SteamOS",
+        version_id: "3.8.24",
+        id_like: ["arch"],
+      },
+      provider: "steam_os" as const,
+      init_system: "systemd" as const,
+      security: {
+        secure_boot: "disabled" as const,
+        lockdown: "none" as const,
+        module_signature_enforced: "no" as const,
+        unsigned_module_policy: "allowed" as const,
+      },
+      build: {
+        container_engine: "podman" as const,
+        headers: { kind: "provider_archive" as const },
+        readiness: "provider_target_required" as const,
+      },
+    },
+    bundle: {
+      state: "incompatible" as const,
+      modules: [
+        {
+          name: "ds5bridge_vhci",
+          loaded: true,
+          expected_abis: [4],
+          actual_abi: 3,
+          version: "0.9.0",
+          compatible: false,
+          reason: "abi_mismatch" as const,
+        },
+        {
+          name: "ds5bridge_gadget",
+          loaded: true,
+          expected_abis: [2],
+          compatible: false,
+          reason: "abi_unavailable" as const,
+        },
+      ],
+      udc_present: true,
+      uac_state_present: true,
+      uac_device_present: true,
+    },
+    actions: {
+      ...DEFAULT_SYSTEM_STATUS.actions,
+      set_load_policy: { available: true },
+      refresh_platform: { available: true },
+      refresh_releases: { available: false, reason: "release_key_not_configured" },
+      install_prebuilt: { available: false, reason: "release_key_not_configured" },
+      build_local: { available: false, reason: "local_build_not_implemented" },
+      load: { available: false, reason: "module_lifecycle_not_implemented" },
+      unload: { available: false, reason: "module_lifecycle_not_implemented" },
+      remove: { available: false, reason: "module_lifecycle_not_implemented" },
+    },
+  };
+
+  it("shows exact host and ABI facts and wires the safe actions", () => {
+    const refresh = vi.fn();
+    const policy = vi.fn();
+    render(
+      <SystemSection
+        system={system}
+        onRefresh={refresh}
+        onLoadPolicy={policy}
+        onInstall={() => {}}
+        onBuild={() => {}}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+    expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
+    expect(screen.getByText("ABI 3 / 4")).toBeTruthy();
+    expect(screen.getByTestId("system-install")).toHaveProperty("disabled", true);
+    expect(screen.getByText(/No production kernel-release signing key/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("system-refresh"));
+    fireEvent.click(screen.getByRole("radio", { name: "On controller" }));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(policy).toHaveBeenCalledWith("controller");
+  });
+
+  it("has the same lifecycle controls and facts in Chinese", () => {
+    setLocale("zh-CN");
+    render(
+      <SystemSection
+        system={system}
+        onRefresh={() => {}}
+        onLoadPolicy={() => {}}
+        onInstall={() => {}}
+        onBuild={() => {}}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+    expect(screen.getByText("模块不兼容")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "连接手柄时" })).toBeTruthy();
+    expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
   });
 });
 
@@ -397,6 +523,7 @@ describe("diagnostics", () => {
           input: DEFAULT_INPUT_STATUS,
           controller: DEFAULT_CONTROLLER_STATUS,
           audio: DEFAULT_AUDIO_STATUS,
+          system: DEFAULT_SYSTEM_STATUS,
         }}
         telemetry={null}
         connection={{ kind: "unreachable", message: "x" }}
