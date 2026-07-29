@@ -33,6 +33,7 @@ use crate::message::{
     AudioStatus, ControllerStatus, Event, InputStatus, Request, Response, Status, Telemetry,
     DEFAULT_SUBSCRIBE_HZ, MAX_SUBSCRIBE_HZ,
 };
+use ds5_kernel_manager::transaction::CandidateSource;
 
 /// Where the socket lives.
 ///
@@ -906,6 +907,11 @@ fn handle(
             subscription.store(0, Ordering::Relaxed);
             Response::ok(id.unwrap_or(0), serde_json::json!({"hz": 0}))
         }
+        "system.refresh" if lifecycle.operation_running() => Response::failed(
+            id.unwrap_or(0),
+            "lifecycle_busy",
+            "a kernel lifecycle operation is running",
+        ),
         "system.refresh" => {
             lifecycle.refresh_platform();
             serde_json::to_value(status_of(supervisor, lifecycle))
@@ -935,21 +941,32 @@ fn handle(
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
                     }),
-                Err(error) => Response::failed(id.unwrap_or(0), "persistence_failed", error),
+                Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
             }
         }
-        "bridge.start" if !lifecycle.runtime_bundle().can_attach() => Response::failed(
-            id.unwrap_or(0),
-            "kernel_unavailable",
-            "the exact compatible kernel bundle is not loaded and ready",
-        ),
-        "bridge.start" => match supervisor.start() {
+        "system.load" => match lifecycle.load_kernel(CandidateSource::Selected) {
             Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
                 }),
-            Err(error) => Response::failed(id.unwrap_or(0), code_for(&error), error.to_string()),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
+        "system.unload" => match lifecycle.unload_kernel(supervisor) {
+            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
+        "bridge.start" => match lifecycle.start_bridge(supervisor) {
+            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
         "bridge.stop" => match supervisor.stop() {
             Ok(was_running) => serde_json::to_value(status_of(supervisor, lifecycle))
@@ -1237,6 +1254,8 @@ mod tests {
         let status = request(r#"{"id":1,"method":"status"}"#);
         assert_eq!(status["version"], crate::PROTOCOL_VERSION);
         assert_eq!(status["result"]["system"]["load_policy"], "startup");
+        assert!(status["result"]["system"]["candidates"]["selected"]["state"].is_string());
+        assert_eq!(status["result"]["system"]["job"]["state"], "idle");
         assert_eq!(
             status["result"]["system"]["actions"]["install_prebuilt"]["available"],
             false

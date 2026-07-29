@@ -10,14 +10,20 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ds5_bridge::Supervisor;
 use ds5_kernel_manager::artifact::CachedBundle;
 use ds5_kernel_manager::platform::{self, HostPlatform, UnsignedModulePolicy};
-use ds5_kernel_manager::transaction::{load_owned_cached_bundle, BundleHealth, OwnershipError};
-use ds5_kernel_manager::Contract;
+use ds5_kernel_manager::transaction::linux::LinuxKernelModules;
+use ds5_kernel_manager::transaction::{
+    load_last_known_good_cached_bundle, load_owned_cached_bundle, load_recorded_transaction,
+    load_selected_cached_bundle, unload_owned_transaction, BundleHealth, BundleQuiesce,
+    CandidateError, CandidateSource, ModuleError, OwnershipError, RecordedLoad,
+};
+use ds5_kernel_manager::{ArtifactOrigin, Attempt, Contract};
 use rustix::fs::{open, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +35,7 @@ const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
 const MAX_SYSFS_VALUE: u64 = 4 * 1024;
 const NATIVE_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const NATIVE_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const QUIESCE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +99,8 @@ pub struct LifecycleStatus {
     pub load_policy_choices: [LoadPolicy; 3],
     pub applies_when_idle: bool,
     pub bundle: RuntimeBundleStatus,
+    pub candidates: CandidateStatuses,
+    pub job: LifecycleJobStatus,
     pub release_trust_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_error: Option<String>,
@@ -117,6 +126,8 @@ impl Default for LifecycleStatus {
                 uac_device_present: false,
                 ownership: RuntimeOwnershipStatus::missing(),
             },
+            candidates: CandidateStatuses::default(),
+            job: LifecycleJobStatus::default(),
             release_trust_configured: false,
             settings_error: None,
             actions: LifecycleActions {
@@ -131,6 +142,106 @@ impl Default for LifecycleStatus {
             },
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+pub struct CandidateStatuses {
+    pub selected: CandidateStatus,
+    pub last_known_good: CandidateStatus,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CandidateStatus {
+    pub state: CandidateState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ArtifactOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl CandidateStatus {
+    const fn missing() -> Self {
+        Self {
+            state: CandidateState::Missing,
+            manifest_sha256: None,
+            origin: None,
+            reason: None,
+            detail: None,
+        }
+    }
+
+    fn unavailable(reason: &'static str, detail: Option<String>) -> Self {
+        Self {
+            state: CandidateState::Invalid,
+            manifest_sha256: None,
+            origin: None,
+            reason: Some(reason),
+            detail,
+        }
+    }
+}
+
+impl Default for CandidateStatus {
+    fn default() -> Self {
+        Self::missing()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateState {
+    Missing,
+    Ready,
+    Stale,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LifecycleJobStatus {
+    pub id: u64,
+    pub state: LifecycleJobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LifecycleJobKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Default for LifecycleJobStatus {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            state: LifecycleJobState::Idle,
+            kind: None,
+            manifest_sha256: None,
+            reason: None,
+            detail: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleJobState {
+    Idle,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleJobKind {
+    LoadSelected,
+    LoadLastKnownGood,
+    Unload,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -165,6 +276,13 @@ impl RuntimeBundleStatus {
 
     pub fn can_attach(&self) -> bool {
         self.native_ready() && self.ownership.state == RuntimeOwnershipState::Owned
+    }
+
+    pub fn empty_for_load(&self) -> bool {
+        self.state == RuntimeBundleState::Missing
+            && !self.udc_present
+            && !self.uac_state_present
+            && !self.uac_device_present
     }
 }
 
@@ -265,6 +383,7 @@ struct PlatformSnapshot {
     platform: Option<HostPlatform>,
     error: Option<String>,
     ownership: OwnershipSnapshot,
+    candidates: CandidateStatuses,
 }
 
 impl PlatformSnapshot {
@@ -272,10 +391,25 @@ impl PlatformSnapshot {
         match platform::probe_host() {
             Ok(platform) => {
                 let ownership = resolve_ownership(contract, manager_paths, &platform);
+                let candidates = CandidateStatuses {
+                    selected: resolve_candidate(
+                        contract,
+                        manager_paths,
+                        &platform,
+                        CandidateSource::Selected,
+                    ),
+                    last_known_good: resolve_candidate(
+                        contract,
+                        manager_paths,
+                        &platform,
+                        CandidateSource::LastKnownGood,
+                    ),
+                };
                 Self {
                     platform: Some(platform),
                     error: None,
                     ownership,
+                    candidates,
                 }
             }
             Err(error) => Self {
@@ -286,6 +420,10 @@ impl PlatformSnapshot {
                     current_boot_recorded: false,
                     reason: "platform_unavailable",
                     detail: None,
+                },
+                candidates: CandidateStatuses {
+                    selected: CandidateStatus::unavailable("platform_unavailable", None),
+                    last_known_good: CandidateStatus::unavailable("platform_unavailable", None),
                 },
             },
         }
@@ -377,6 +515,127 @@ impl BundleHealth for NativeBundleHealth {
     }
 }
 
+struct SupervisorQuiesce<'a> {
+    supervisor: &'a Supervisor,
+}
+
+impl BundleQuiesce for SupervisorQuiesce<'_> {
+    fn quiesce(&mut self, _attempt: &Attempt) -> Result<(), String> {
+        self.supervisor.stop().map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + QUIESCE_TIMEOUT;
+        while self.supervisor.is_bridged() {
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for the native bridge to stop".into());
+            }
+            thread::sleep(NATIVE_HEALTH_POLL_INTERVAL);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LifecycleOperationError {
+    #[error("another kernel lifecycle operation is already running")]
+    Busy,
+    #[error("the kernel lifecycle operation lock is poisoned; restart the service")]
+    OperationLockPoisoned,
+    #[error("host platform is unavailable: {0}")]
+    PlatformUnavailable(String),
+    #[error("the current kernel policy blocks unsigned project modules")]
+    SecurityBlocked,
+    #[error("the {candidate_source} kernel candidate is not ready: {reason}")]
+    CandidateUnavailable {
+        candidate_source: CandidateSource,
+        reason: &'static str,
+    },
+    #[error("no manager-owned kernel bundle is recorded for this boot")]
+    NotOwned,
+    #[error("kernel module backend is unavailable: {0}")]
+    KernelBackend(#[source] ModuleError),
+    #[error("kernel bundle transaction failed: {0}")]
+    Transaction(#[source] ds5_kernel_manager::transaction::Error),
+    #[error("cannot persist kernel lifecycle settings: {0}")]
+    SettingsPersistence(String),
+    #[error("the exact compatible kernel bundle is not loaded and ready")]
+    KernelUnavailable,
+    #[error("project module or native USB/audio runtime objects are already present")]
+    RuntimeNotEmpty,
+    #[error("native bridge startup failed: {0}")]
+    Bridge(#[source] ds5_bridge::Error),
+}
+
+impl LifecycleOperationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Busy => "lifecycle_busy",
+            Self::OperationLockPoisoned => "lifecycle_restart_required",
+            Self::PlatformUnavailable(_) => "platform_unavailable",
+            Self::SecurityBlocked => "module_signature_required",
+            Self::CandidateUnavailable { .. } => "candidate_unavailable",
+            Self::NotOwned => "module_not_owned",
+            Self::KernelBackend(_) => "kernel_backend_unavailable",
+            Self::Transaction(_) => "kernel_transaction_failed",
+            Self::SettingsPersistence(_) => "persistence_failed",
+            Self::KernelUnavailable => "kernel_unavailable",
+            Self::RuntimeNotEmpty => "module_runtime_not_empty",
+            Self::Bridge(error) if error.is_cleanup_failure() => "blocked",
+            Self::Bridge(ds5_bridge::Error::NoController) => "no_controller",
+            Self::Bridge(ds5_bridge::Error::MultipleControllers(_)) => "blocked",
+            Self::Bridge(ds5_bridge::Error::Busy) => "busy",
+            Self::Bridge(ds5_bridge::Error::Access(_)) => "blocked",
+            Self::Bridge(ds5_bridge::Error::Native(
+                ds5_bridge::native::session::Error::NoController,
+            )) => "no_controller",
+            Self::Bridge(ds5_bridge::Error::Native(
+                ds5_bridge::native::session::Error::MultipleControllers(_),
+            )) => "blocked",
+            Self::Bridge(_) => "internal",
+        }
+    }
+}
+
+struct JobCompletion<'a> {
+    status: &'a RwLock<LifecycleJobStatus>,
+    id: u64,
+    manifest_sha256: Option<String>,
+    finished: bool,
+}
+
+impl JobCompletion<'_> {
+    fn finish(
+        &mut self,
+        state: LifecycleJobState,
+        manifest: Option<String>,
+        reason: Option<&'static str>,
+        detail: Option<String>,
+    ) {
+        let mut status = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.id == self.id {
+            status.state = state;
+            status.manifest_sha256 = manifest;
+            status.reason = reason;
+            status.detail = detail;
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for JobCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(
+                LifecycleJobState::Failed,
+                self.manifest_sha256.clone(),
+                Some("lifecycle_restart_required"),
+                Some("kernel lifecycle operation aborted unexpectedly".into()),
+            );
+        }
+    }
+}
+
 pub struct Lifecycle {
     contract: Contract,
     settings_path: PathBuf,
@@ -385,6 +644,9 @@ pub struct Lifecycle {
     platform: RwLock<PlatformSnapshot>,
     runtime_paths: RuntimePaths,
     manager_paths: ManagerPaths,
+    operation: Mutex<()>,
+    next_job_id: AtomicU64,
+    job: RwLock<LifecycleJobStatus>,
 }
 
 impl Lifecycle {
@@ -423,6 +685,9 @@ impl Lifecycle {
             platform: RwLock::new(platform),
             runtime_paths,
             manager_paths,
+            operation: Mutex::new(()),
+            next_job_id: AtomicU64::new(1),
+            job: RwLock::new(LifecycleJobStatus::default()),
         })
     }
 
@@ -441,7 +706,8 @@ impl Lifecycle {
             .load_policy
     }
 
-    pub fn set_load_policy(&self, policy: LoadPolicy) -> Result<(), String> {
+    pub fn set_load_policy(&self, policy: LoadPolicy) -> Result<(), LifecycleOperationError> {
+        let _operation = self.try_operation_lock()?;
         let mut settings = self
             .settings
             .lock()
@@ -450,13 +716,223 @@ impl Lifecycle {
             schema: SETTINGS_SCHEMA,
             load_policy: policy,
         };
-        save_settings(&self.settings_path, &next)?;
+        save_settings(&self.settings_path, &next)
+            .map_err(LifecycleOperationError::SettingsPersistence)?;
         *settings = next;
         self.settings_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         Ok(())
+    }
+
+    pub fn start_bridge(
+        &self,
+        supervisor: &Supervisor,
+    ) -> Result<ds5_bridge::State, LifecycleOperationError> {
+        let _operation = self.try_operation_lock()?;
+        if !self.runtime_bundle().can_attach() {
+            return Err(LifecycleOperationError::KernelUnavailable);
+        }
+        supervisor.start().map_err(LifecycleOperationError::Bridge)
+    }
+
+    pub fn job_status(&self) -> LifecycleJobStatus {
+        self.job
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn operation_running(&self) -> bool {
+        self.job_status().state == LifecycleJobState::Running
+    }
+
+    pub fn candidate_manifest(&self, source: CandidateSource) -> Option<String> {
+        let snapshot = self
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let candidate = match source {
+            CandidateSource::Selected => &snapshot.candidates.selected,
+            CandidateSource::LastKnownGood => &snapshot.candidates.last_known_good,
+        };
+        (candidate.state == CandidateState::Ready)
+            .then(|| candidate.manifest_sha256.clone())
+            .flatten()
+    }
+
+    pub fn load_kernel(&self, source: CandidateSource) -> Result<Attempt, LifecycleOperationError> {
+        let kind = match source {
+            CandidateSource::Selected => LifecycleJobKind::LoadSelected,
+            CandidateSource::LastKnownGood => LifecycleJobKind::LoadLastKnownGood,
+        };
+        let manifest_sha256 = self.candidate_manifest(source);
+        self.run_kernel_job(kind, manifest_sha256, || {
+            let platform = self.platform_for_operation(true)?;
+            self.require_empty_runtime()?;
+            self.require_candidate(source)?;
+            let mut kernel =
+                LinuxKernelModules::discover().map_err(LifecycleOperationError::KernelBackend)?;
+            let mut health = NativeBundleHealth {
+                paths: self.runtime_paths.clone(),
+                timeout: NATIVE_HEALTH_TIMEOUT,
+                poll_interval: NATIVE_HEALTH_POLL_INTERVAL,
+            };
+            load_recorded_transaction(
+                RecordedLoad {
+                    state_path: &self.manager_paths.state,
+                    cache_root: &self.manager_paths.cache_root,
+                    contract: &self.contract,
+                    target: &platform.target,
+                    boot_id: &platform.boot_id,
+                    source,
+                },
+                &mut kernel,
+                &mut health,
+            )
+            .map_err(LifecycleOperationError::Transaction)
+        })
+    }
+
+    pub fn unload_kernel(
+        &self,
+        supervisor: &Supervisor,
+    ) -> Result<Attempt, LifecycleOperationError> {
+        let manifest_sha256 = self.runtime_bundle().ownership.manifest_sha256;
+        self.run_kernel_job(LifecycleJobKind::Unload, manifest_sha256, || {
+            let platform = self.platform_for_operation(false)?;
+            if !self.runtime_bundle().ownership.current_boot_recorded {
+                return Err(LifecycleOperationError::NotOwned);
+            }
+            let mut kernel =
+                LinuxKernelModules::discover().map_err(LifecycleOperationError::KernelBackend)?;
+            let mut quiesce = SupervisorQuiesce { supervisor };
+            unload_owned_transaction(
+                &self.manager_paths.state,
+                &self.contract,
+                &platform.target,
+                &platform.boot_id,
+                &mut kernel,
+                &mut quiesce,
+            )
+            .map_err(LifecycleOperationError::Transaction)
+        })
+    }
+
+    fn platform_for_operation(
+        &self,
+        enforce_unsigned_policy: bool,
+    ) -> Result<HostPlatform, LifecycleOperationError> {
+        let snapshot = self
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let platform = snapshot.platform.clone().ok_or_else(|| {
+            LifecycleOperationError::PlatformUnavailable(
+                snapshot
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "platform probe failed".into()),
+            )
+        })?;
+        if enforce_unsigned_policy
+            && platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
+        {
+            return Err(LifecycleOperationError::SecurityBlocked);
+        }
+        Ok(platform)
+    }
+
+    fn require_candidate(&self, source: CandidateSource) -> Result<(), LifecycleOperationError> {
+        let snapshot = self
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let candidate = match source {
+            CandidateSource::Selected => &snapshot.candidates.selected,
+            CandidateSource::LastKnownGood => &snapshot.candidates.last_known_good,
+        };
+        match candidate.state {
+            CandidateState::Ready => Ok(()),
+            CandidateState::Missing => Err(LifecycleOperationError::CandidateUnavailable {
+                candidate_source: source,
+                reason: "candidate_missing",
+            }),
+            CandidateState::Stale => Err(LifecycleOperationError::CandidateUnavailable {
+                candidate_source: source,
+                reason: "candidate_stale",
+            }),
+            CandidateState::Invalid => Err(LifecycleOperationError::CandidateUnavailable {
+                candidate_source: source,
+                reason: "candidate_invalid",
+            }),
+        }
+    }
+
+    fn require_empty_runtime(&self) -> Result<(), LifecycleOperationError> {
+        if self.runtime_bundle().empty_for_load() {
+            Ok(())
+        } else {
+            Err(LifecycleOperationError::RuntimeNotEmpty)
+        }
+    }
+
+    fn run_kernel_job(
+        &self,
+        kind: LifecycleJobKind,
+        manifest_sha256: Option<String>,
+        operation: impl FnOnce() -> Result<Attempt, LifecycleOperationError>,
+    ) -> Result<Attempt, LifecycleOperationError> {
+        let _operation = self.try_operation_lock()?;
+        let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        *self
+            .job
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = LifecycleJobStatus {
+            id,
+            state: LifecycleJobState::Running,
+            kind: Some(kind),
+            manifest_sha256: manifest_sha256.clone(),
+            reason: None,
+            detail: None,
+        };
+        let mut completion = JobCompletion {
+            status: &self.job,
+            id,
+            manifest_sha256: manifest_sha256.clone(),
+            finished: false,
+        };
+        let result = operation();
+        self.refresh_platform();
+        match result {
+            Ok(attempt) => {
+                completion.finish(
+                    LifecycleJobState::Succeeded,
+                    Some(attempt.manifest_sha256.clone()),
+                    None,
+                    None,
+                );
+                Ok(attempt)
+            }
+            Err(error) => {
+                completion.finish(
+                    LifecycleJobState::Failed,
+                    manifest_sha256,
+                    Some(error.code()),
+                    Some(error.to_string()),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn try_operation_lock(&self) -> Result<MutexGuard<'_, ()>, LifecycleOperationError> {
+        match self.operation.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(LifecycleOperationError::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(LifecycleOperationError::OperationLockPoisoned),
+        }
     }
 
     pub fn runtime_bundle(&self) -> RuntimeBundleStatus {
@@ -475,6 +951,7 @@ impl Lifecycle {
             .clone();
         let load_policy = self.load_policy();
         let bundle = runtime_bundle(&self.contract, &self.runtime_paths, &snapshot.ownership);
+        let job = self.job_status();
         let release_trust_configured = !self.contract.trusted_public_keys.is_empty();
         let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
             platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
@@ -500,6 +977,44 @@ impl Lifecycle {
         } else {
             ActionCapability::unavailable("release_key_not_configured")
         };
+        let operation_busy = job.state == LifecycleJobState::Running;
+        let set_load_policy = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else {
+            ActionCapability::available()
+        };
+        let refresh_platform = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else {
+            ActionCapability::available()
+        };
+        let load = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if snapshot.platform.is_none() {
+            ActionCapability::unavailable("platform_unavailable")
+        } else if security_blocked {
+            ActionCapability::unavailable("module_signature_required")
+        } else if bundle.ownership.current_boot_recorded {
+            ActionCapability::unavailable("module_already_loaded")
+        } else if !bundle.empty_for_load() {
+            ActionCapability::unavailable("module_runtime_not_empty")
+        } else {
+            match snapshot.candidates.selected.state {
+                CandidateState::Ready => ActionCapability::available(),
+                CandidateState::Missing => ActionCapability::unavailable("candidate_missing"),
+                CandidateState::Stale => ActionCapability::unavailable("candidate_stale"),
+                CandidateState::Invalid => ActionCapability::unavailable("candidate_invalid"),
+            }
+        };
+        let unload = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if snapshot.platform.is_none() {
+            ActionCapability::unavailable("platform_unavailable")
+        } else if bundle.ownership.current_boot_recorded {
+            ActionCapability::available()
+        } else {
+            ActionCapability::unavailable("module_not_owned")
+        };
         let lifecycle_unavailable =
             ActionCapability::unavailable("module_lifecycle_not_implemented");
         LifecycleStatus {
@@ -511,6 +1026,8 @@ impl Lifecycle {
             load_policy_choices: LoadPolicy::CHOICES,
             applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
             bundle,
+            candidates: snapshot.candidates,
+            job,
             release_trust_configured,
             settings_error: self
                 .settings_error
@@ -518,13 +1035,13 @@ impl Lifecycle {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
             actions: LifecycleActions {
-                set_load_policy: ActionCapability::available(),
-                refresh_platform: ActionCapability::available(),
+                set_load_policy,
+                refresh_platform,
                 refresh_releases: release_unavailable.clone(),
                 install_prebuilt: release_unavailable,
                 build_local: ActionCapability::unavailable("local_build_not_implemented"),
-                load: lifecycle_unavailable.clone(),
-                unload: lifecycle_unavailable.clone(),
+                load,
+                unload,
                 remove: lifecycle_unavailable,
             },
         }
@@ -694,6 +1211,56 @@ fn resolve_ownership(
             reason: "platform_unavailable",
             detail: Some(error.to_string()),
         },
+    }
+}
+
+fn resolve_candidate(
+    contract: &Contract,
+    manager_paths: &ManagerPaths,
+    platform: &HostPlatform,
+    source: CandidateSource,
+) -> CandidateStatus {
+    let result = match source {
+        CandidateSource::Selected => load_selected_cached_bundle(
+            &manager_paths.state,
+            &manager_paths.cache_root,
+            contract,
+            &platform.target,
+        ),
+        CandidateSource::LastKnownGood => load_last_known_good_cached_bundle(
+            &manager_paths.state,
+            &manager_paths.cache_root,
+            contract,
+            &platform.target,
+        ),
+    };
+    match result {
+        Ok(Some(cached)) => CandidateStatus {
+            state: CandidateState::Ready,
+            manifest_sha256: Some(cached.bundle.manifest_sha256),
+            origin: Some(cached.bundle.origin),
+            reason: None,
+            detail: None,
+        },
+        Ok(None) => CandidateStatus::missing(),
+        Err(
+            error @ (CandidateError::ArchitectureMismatch { .. }
+            | CandidateError::KernelMismatch { .. }),
+        ) => CandidateStatus {
+            state: CandidateState::Stale,
+            manifest_sha256: None,
+            origin: None,
+            reason: Some("candidate_target_stale"),
+            detail: Some(error.to_string()),
+        },
+        Err(error @ CandidateError::State(_)) => {
+            CandidateStatus::unavailable("candidate_state_invalid", Some(error.to_string()))
+        }
+        Err(
+            error @ (CandidateError::Cache(_)
+            | CandidateError::ManifestMismatch
+            | CandidateError::OriginMismatch { .. }),
+        ) => CandidateStatus::unavailable("candidate_cache_invalid", Some(error.to_string())),
     }
 }
 
@@ -939,7 +1506,11 @@ fn save_settings(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ds5_kernel_manager::{ArtifactOrigin, ValidatedBundle, ValidatedModule};
+    use ds5_kernel_manager::{
+        save_state_atomic, ArtifactOrigin, ManagerState, SelectedCandidate, ValidatedBundle,
+        ValidatedModule,
+    };
+    use std::sync::{mpsc, Arc};
 
     fn runtime_paths(root: &Path) -> RuntimePaths {
         RuntimePaths {
@@ -1041,6 +1612,14 @@ mod tests {
         }
     }
 
+    fn job_attempt() -> Attempt {
+        Attempt {
+            boot_id: "test-boot".into(),
+            kernel_release: "test-kernel".into(),
+            manifest_sha256: "d".repeat(64),
+        }
+    }
+
     #[test]
     fn startup_is_default_and_every_policy_round_trips_privately() {
         let directory = tempfile::tempdir().unwrap();
@@ -1058,6 +1637,159 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn candidate_and_job_status_are_available_without_runtime_modules() {
+        let directory = tempfile::tempdir().unwrap();
+        let status = open_lifecycle(directory.path()).status(false);
+
+        assert_eq!(status.candidates.selected.state, CandidateState::Missing);
+        assert_eq!(
+            status.candidates.last_known_good.state,
+            CandidateState::Missing
+        );
+        assert_eq!(status.job, LifecycleJobStatus::default());
+        assert_eq!(status.actions.unload.reason, Some("module_not_owned"));
+    }
+
+    #[test]
+    fn leftover_native_objects_block_every_load_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        fs::create_dir_all(directory.path().join("sys/class/udc/ds5bridge-vhci-udc.0")).unwrap();
+
+        let status = lifecycle.status(false);
+        assert_eq!(status.bundle.state, RuntimeBundleState::Missing);
+        assert!(!status.bundle.empty_for_load());
+        assert_eq!(status.actions.load.reason, Some("module_runtime_not_empty"));
+        assert!(matches!(
+            lifecycle.require_empty_runtime(),
+            Err(LifecycleOperationError::RuntimeNotEmpty)
+        ));
+    }
+
+    #[test]
+    fn selected_candidate_status_distinguishes_stale_and_invalid_cache() {
+        let stale_root = tempfile::tempdir().unwrap();
+        let platform = platform::probe_host().unwrap();
+        let mut stale_target = platform.target.clone();
+        stale_target.kernel_release.push_str("-old");
+        let stale_state = ManagerState {
+            selected_candidate: Some(SelectedCandidate {
+                target: stale_target,
+                manifest_sha256: "a".repeat(64),
+                origin: ArtifactOrigin::SignedRelease,
+            }),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&manager_paths(stale_root.path()).state, &stale_state).unwrap();
+        let stale = open_lifecycle(stale_root.path()).status(false);
+        assert_eq!(stale.candidates.selected.state, CandidateState::Stale);
+        assert_eq!(
+            stale.candidates.selected.reason,
+            Some("candidate_target_stale")
+        );
+
+        let invalid_root = tempfile::tempdir().unwrap();
+        let invalid_state = ManagerState {
+            selected_candidate: Some(SelectedCandidate {
+                target: platform.target,
+                manifest_sha256: "b".repeat(64),
+                origin: ArtifactOrigin::SignedRelease,
+            }),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&manager_paths(invalid_root.path()).state, &invalid_state).unwrap();
+        let invalid = open_lifecycle(invalid_root.path()).status(false);
+        assert_eq!(invalid.candidates.selected.state, CandidateState::Invalid);
+        assert_eq!(
+            invalid.candidates.selected.reason,
+            Some("candidate_cache_invalid")
+        );
+    }
+
+    #[test]
+    fn one_kernel_job_runs_while_other_frontends_fail_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = Arc::new(open_lifecycle(directory.path()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_lifecycle = Arc::clone(&lifecycle);
+        let worker = std::thread::spawn(move || {
+            worker_lifecycle.run_kernel_job(
+                LifecycleJobKind::LoadSelected,
+                Some("candidate".into()),
+                || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(job_attempt())
+                },
+            )
+        });
+        started_rx.recv().unwrap();
+
+        assert!(lifecycle.operation_running());
+        assert_eq!(lifecycle.job_status().state, LifecycleJobState::Running);
+        assert!(matches!(
+            lifecycle.run_kernel_job(LifecycleJobKind::Unload, None, || Ok(job_attempt())),
+            Err(LifecycleOperationError::Busy)
+        ));
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        assert!(matches!(
+            lifecycle.start_bridge(&supervisor),
+            Err(LifecycleOperationError::Busy)
+        ));
+        assert!(matches!(
+            lifecycle.set_load_policy(LoadPolicy::Manual),
+            Err(LifecycleOperationError::Busy)
+        ));
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Startup);
+
+        release_tx.send(()).unwrap();
+        let attempt = worker.join().unwrap().unwrap();
+        let job = lifecycle.job_status();
+        assert_eq!(job.state, LifecycleJobState::Succeeded);
+        assert_eq!(job.kind, Some(LifecycleJobKind::LoadSelected));
+        assert_eq!(job.manifest_sha256, Some(attempt.manifest_sha256));
+        assert!(job.detail.is_none());
+    }
+
+    #[test]
+    fn bridge_start_fails_before_controller_access_when_kernel_is_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+
+        assert!(matches!(
+            lifecycle.start_bridge(&supervisor),
+            Err(LifecycleOperationError::KernelUnavailable)
+        ));
+        assert!(!supervisor.is_bridged());
+    }
+
+    #[test]
+    fn failed_kernel_job_is_retained_for_other_frontends() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let error = lifecycle
+            .run_kernel_job(
+                LifecycleJobKind::Unload,
+                Some("recorded-manifest".into()),
+                || Err(LifecycleOperationError::NotOwned),
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, LifecycleOperationError::NotOwned));
+        let job = lifecycle.job_status();
+        assert_eq!(job.state, LifecycleJobState::Failed);
+        assert_eq!(job.kind, Some(LifecycleJobKind::Unload));
+        assert_eq!(job.manifest_sha256.as_deref(), Some("recorded-manifest"));
+        assert_eq!(job.reason, Some("module_not_owned"));
+        assert!(job
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("no manager-owned")));
     }
 
     #[test]

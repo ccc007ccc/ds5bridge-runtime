@@ -74,6 +74,34 @@
       "ownership_cache_invalid": "无法重新验证记录为已加载的精确缓存。",
       "owned_runtime_mismatch": "当前运行的模块已不再匹配其验证缓存。"
     },
+    "candidate": {
+      "selected": "已选候选版本",
+      "lastKnownGood": "已验收版本"
+    },
+    "candidateState": {
+      "missing": "无",
+      "ready": "缓存验证通过",
+      "stale": "内核版本不同",
+      "invalid": "验证失败"
+    },
+    "origin": {
+      "signed_release": "签名发布版",
+      "explicit_local_build": "本地构建"
+    },
+    "job": {
+      "label": "内核操作",
+      "kind": {
+        "load_selected": "加载候选版本",
+        "load_last_known_good": "加载已验收版本",
+        "unload": "卸载模块"
+      },
+      "state": {
+        "idle": "空闲",
+        "running": "执行中",
+        "succeeded": "已完成",
+        "failed": "失败"
+      }
+    },
     "providerName": {
       "steam_os": "SteamOS / Neptune",
       "arch": "Arch 系",
@@ -111,7 +139,22 @@
       "release_fetch_not_implemented": "当前开发版本尚未启用签名发布下载。",
       "release_key_not_configured": "尚未配置正式的内核发布签名公钥，远程安装已禁用。",
       "local_build_not_implemented": "当前开发版本尚未启用经过验证的本地构建任务。",
-      "module_lifecycle_not_implemented": "当前开发版本尚未启用安全的内核模块加载和移除。"
+      "module_lifecycle_not_implemented": "当前开发版本尚未启用安全的模块移除。",
+      "lifecycle_busy": "另一个内核操作仍在执行。",
+      "platform_unavailable": "无法读取当前内核和平台标识。",
+      "module_signature_required": "当前内核要求受信任的模块签名。",
+      "module_already_loaded": "所选模块包已经加载。",
+      "module_runtime_not_empty": "加载新模块前必须先处理当前存在的 DS5Bridge 模块或 USB/音频对象。",
+      "candidate_missing": "请先安装或构建当前内核的精确模块包。",
+      "candidate_stale": "所选模块包属于另一个内核版本。",
+      "candidate_invalid": "所选缓存未通过完整性验证。",
+      "candidate_unavailable": "请求的当前内核精确候选版本不可用。",
+      "module_not_owned": "当前没有由本管理器加载的 DS5Bridge 模块包。",
+      "kernel_backend_unavailable": "固定路径的 Linux 内核模块后端不可用。",
+      "kernel_transaction_failed": "内核操作失败，恢复状态已记录。",
+      "persistence_failed": "无法保存内核生命周期设置。",
+      "kernel_unavailable": "启动桥接前请先加载并验证当前内核的精确模块包。",
+      "lifecycle_restart_required": "生命周期任务意外停止。再次执行内核操作前请重启服务。"
     }
   },
   "input": {
@@ -181,6 +224,12 @@
     "connection": "连接",
     "protocol": "协议版本",
     "loadPolicy": "加载策略",
+    "selectedCandidate": "已选候选版本",
+    "selectedCandidateDetail": "候选版本详情",
+    "knownGoodCandidate": "已验收版本",
+    "knownGoodCandidateDetail": "已验收版本详情",
+    "kernelJob": "内核任务",
+    "kernelJobDetail": "内核任务详情",
     "provider": "适配来源",
     "kernel": "内核版本",
     "architecture": "架构",

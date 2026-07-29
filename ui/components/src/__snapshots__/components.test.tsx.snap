@@ -20,6 +20,9 @@ module ownershipmissing
 connection      connected
 protocol        1
 load policy     startup
+selected candidatemissing
+known-good bundlemissing
+kernel job      id=0 idle
 USB input mode  Realtime
 audio output routeauto
 HD haptics      true
@@ -291,6 +294,9 @@ module ownershipmissing
 connection      connected
 protocol        1
 load policy     startup
+selected candidatemissing
+known-good bundlemissing
+kernel job      id=0 idle
 USB input mode  Realtime
 audio output routeauto
 HD haptics      true
@@ -772,6 +778,9 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
 连接              connected
 协议版本            1
 加载策略            startup
+已选候选版本          missing
+已验收版本           missing
+内核任务            id=0 idle
 USB 输入模式        实时
 声音输出路由          auto
 HD 触觉           true

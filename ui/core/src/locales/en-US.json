@@ -74,6 +74,34 @@
       "ownership_cache_invalid": "The exact cache entry recorded as loaded cannot be revalidated.",
       "owned_runtime_mismatch": "The loaded runtime no longer matches its verified cache entry."
     },
+    "candidate": {
+      "selected": "Selected candidate",
+      "lastKnownGood": "Known-good bundle"
+    },
+    "candidateState": {
+      "missing": "None",
+      "ready": "Verified cache",
+      "stale": "Different kernel",
+      "invalid": "Verification failed"
+    },
+    "origin": {
+      "signed_release": "signed release",
+      "explicit_local_build": "local build"
+    },
+    "job": {
+      "label": "Kernel operation",
+      "kind": {
+        "load_selected": "Load selected",
+        "load_last_known_good": "Load known good",
+        "unload": "Unload modules"
+      },
+      "state": {
+        "idle": "Idle",
+        "running": "Running",
+        "succeeded": "Completed",
+        "failed": "Failed"
+      }
+    },
     "providerName": {
       "steam_os": "SteamOS / Neptune",
       "arch": "Arch family",
@@ -111,7 +139,22 @@
       "release_fetch_not_implemented": "Signed release fetching is not enabled in this development build.",
       "release_key_not_configured": "No production kernel-release signing key is configured. Remote installation is disabled.",
       "local_build_not_implemented": "The verified local-build job is not enabled in this development build.",
-      "module_lifecycle_not_implemented": "Safe module loading and removal are not enabled in this development build."
+      "module_lifecycle_not_implemented": "Safe module removal is not enabled in this development build.",
+      "lifecycle_busy": "Another kernel operation is still running.",
+      "platform_unavailable": "The running kernel and platform identity are unavailable.",
+      "module_signature_required": "This kernel requires a trusted module signature.",
+      "module_already_loaded": "The selected bundle is already loaded.",
+      "module_runtime_not_empty": "Existing DS5Bridge modules or USB/audio objects must be resolved before loading another bundle.",
+      "candidate_missing": "Install or build an exact bundle before loading.",
+      "candidate_stale": "The selected bundle targets a different kernel.",
+      "candidate_invalid": "The selected cache entry failed verification.",
+      "candidate_unavailable": "The requested exact kernel candidate is unavailable.",
+      "module_not_owned": "No DS5Bridge bundle owned by this manager is loaded.",
+      "kernel_backend_unavailable": "The fixed Linux kernel-module backend is unavailable.",
+      "kernel_transaction_failed": "The kernel operation failed and recovery status was recorded.",
+      "persistence_failed": "The lifecycle setting could not be saved.",
+      "kernel_unavailable": "Load and verify the exact kernel bundle before starting the bridge.",
+      "lifecycle_restart_required": "The lifecycle worker stopped unexpectedly. Restart the service before another kernel operation."
     }
   },
   "input": {
@@ -181,6 +224,12 @@
     "connection": "connection",
     "protocol": "protocol",
     "loadPolicy": "load policy",
+    "selectedCandidate": "selected candidate",
+    "selectedCandidateDetail": "selection detail",
+    "knownGoodCandidate": "known-good bundle",
+    "knownGoodCandidateDetail": "known-good detail",
+    "kernelJob": "kernel job",
+    "kernelJobDetail": "kernel job detail",
     "provider": "provider",
     "kernel": "kernel",
     "architecture": "architecture",

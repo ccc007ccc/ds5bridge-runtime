@@ -139,13 +139,21 @@ rollback and explicit unload. Its failure tests retain pending/ownership on any
 incomplete cleanup and never remove host dependencies. The Linux adapter uses a
 fixed root-owned dependency loader, bounded execution, same-descriptor hash
 verification, `finit_module` without bypass flags and non-blocking
-`delete_module` without force. It is unit tested but not yet connected to a
-lifecycle job. The native health adapter shares the daemon's runtime probe and
-requires exact candidate ABI/version values, the project UDC and UAC class, and
-a character device whose major/minor matches sysfs. Production public keys,
-lifecycle job orchestration and package/service integration are still absent.
-With no trusted key in the embedded contract, remote module loading is
-impossible rather than implicitly insecure.
+`delete_module` without force. Serialized lifecycle jobs now connect this
+adapter to exact selected/LKG cache resolvers, the shared control protocol and
+the native readiness probe. Bridge startup and module mutation share the same
+operation lock, so an unload cannot pass a concurrently starting USB/audio
+session. Unload first quiesces the supervisor and is permitted only for exact
+current-boot manager ownership. The daemon retains a typed job result for every
+frontend reconnect during its lifetime; durable pending/ownership state remains
+the cross-restart recovery authority.
+
+The native health adapter shares the daemon's runtime probe and requires exact
+candidate ABI/version values, the project UDC and UAC class, and a character
+device whose major/minor matches sysfs. Production public keys, remote
+install/local-build orchestration, package/service integration and fresh-host
+exact-kernel acceptance are still absent. With no trusted key in the embedded
+contract, remote module loading is impossible rather than implicitly insecure.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

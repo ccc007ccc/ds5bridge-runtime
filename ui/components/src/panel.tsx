@@ -10,7 +10,7 @@
  * is a bug: that decision belongs here, where both shells get it.
  */
 
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   FaDownload,
   FaPlay,
@@ -113,6 +113,25 @@ function capabilityReason(reason: string | undefined): string | null {
   return reason ? t(`system.reason.${reason}`) : null;
 }
 
+function candidateColour(state: LifecycleStatus["candidates"]["selected"]["state"], tokens: Tokens) {
+  switch (state) {
+    case "ready":
+      return tokens.good;
+    case "stale":
+      return tokens.fair;
+    case "invalid":
+      return tokens.poor;
+    default:
+      return tokens.textDim;
+  }
+}
+
+function candidateDiagnostic(candidate: LifecycleStatus["candidates"]["selected"]): string {
+  return [candidate.state, candidate.origin, candidate.manifest_sha256, candidate.reason]
+    .filter(Boolean)
+    .join(" ");
+}
+
 export function SystemSection({
   system,
   busy = false,
@@ -136,8 +155,13 @@ export function SystemSection({
   onRemove: () => void;
 }) {
   const platform = system.platform;
+  const operationBusy = busy || system.job.state === "running";
   const bundleOwned = system.bundle.ownership.state === "owned";
   const bundleRecorded = system.bundle.ownership.current_boot_recorded;
+  const candidates = [
+    ["selected", system.candidates.selected],
+    ["lastKnownGood", system.candidates.last_known_good],
+  ] as const;
   const actions = [
     {
       id: "system-install",
@@ -229,6 +253,28 @@ export function SystemSection({
         >
           {t(`system.ownershipState.${system.bundle.ownership.state}`)}
         </span>
+        {candidates.map(([label, candidate]) => (
+          <Fragment key={label}>
+            <span style={{ color: tokens.textDim }}>{t(`system.candidate.${label}`)}</span>
+            <span style={{ minWidth: 0, color: candidateColour(candidate.state, tokens) }}>
+              {t(`system.candidateState.${candidate.state}`)}
+              {candidate.origin ? (
+                <span style={{ color: tokens.textDim }}>
+                  {" "}
+                  {t(`system.origin.${candidate.origin}`)}
+                </span>
+              ) : null}
+              {candidate.manifest_sha256 ? (
+                <span
+                  title={candidate.manifest_sha256}
+                  style={{ display: "block", color: tokens.textDim, fontFamily: "monospace" }}
+                >
+                  {candidate.manifest_sha256.slice(0, 12)}
+                </span>
+              ) : null}
+            </span>
+          </Fragment>
+        ))}
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
@@ -283,6 +329,43 @@ export function SystemSection({
         ) : null}
       </div>
 
+      {system.job.state !== "idle" ? (
+        <div
+          role="status"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "minmax(92px, auto) minmax(0, 1fr)",
+            gap: `${tokens.gap / 2}px ${tokens.gap}px`,
+            paddingTop: tokens.gap / 2,
+            borderTop: `1px solid ${tokens.border}`,
+            fontSize: tokens.fontSize * 0.84,
+          }}
+        >
+          <span style={{ color: tokens.textDim }}>
+            {system.job.kind ? t(`system.job.kind.${system.job.kind}`) : t("system.job.label")}
+          </span>
+          <span
+            style={{
+              color:
+                system.job.state === "failed"
+                  ? tokens.poor
+                  : system.job.state === "succeeded"
+                    ? tokens.good
+                    : tokens.fair,
+            }}
+          >
+            {t(`system.job.state.${system.job.state}`)}
+          </span>
+          {system.job.reason ? (
+            <span
+              style={{ gridColumn: "1 / -1", color: tokens.poor, overflowWrap: "anywhere" }}
+            >
+              {capabilityReason(system.job.reason) ?? system.job.reason}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
         <strong style={{ fontSize: tokens.fontSize * 0.9 }}>{t("system.loadingPolicy")}</strong>
         <div
@@ -305,7 +388,7 @@ export function SystemSection({
                 type="button"
                 role="radio"
                 aria-checked={selected}
-                disabled={busy || !system.actions.set_load_policy.available}
+                disabled={operationBusy || !system.actions.set_load_policy.available}
                 onClick={() => onLoadPolicy(policy)}
                 style={{
                   minWidth: 0,
@@ -334,7 +417,7 @@ export function SystemSection({
         <button
           type="button"
           data-testid="system-refresh"
-          disabled={busy || !system.actions.refresh_platform.available}
+          disabled={operationBusy || !system.actions.refresh_platform.available}
           onClick={onRefresh}
           style={{
             minHeight: 38,
@@ -353,7 +436,7 @@ export function SystemSection({
             key={id}
             type="button"
             data-testid={id}
-            disabled={busy || !capability.available}
+            disabled={operationBusy || !capability.available}
             onClick={run}
             style={{
               minHeight: 38,
@@ -1310,6 +1393,26 @@ export function Diagnostics({
     [t("diagnostics.protocol"), String(daemonVersion)],
     [t("diagnostics.loadPolicy"), status.system.load_policy],
     [
+      t("diagnostics.selectedCandidate"),
+      candidateDiagnostic(status.system.candidates.selected),
+    ],
+    [
+      t("diagnostics.knownGoodCandidate"),
+      candidateDiagnostic(status.system.candidates.last_known_good),
+    ],
+    [
+      t("diagnostics.kernelJob"),
+      [
+        `id=${status.system.job.id}`,
+        status.system.job.state,
+        status.system.job.kind,
+        status.system.job.manifest_sha256,
+        status.system.job.reason,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    ],
+    [
       t("diagnostics.pollMode"),
       status.input.poll_mode === "realtime"
         ? t("input.realtime")
@@ -1340,6 +1443,21 @@ export function Diagnostics({
   }
   if (status.system.bundle.ownership.detail) {
     rows.push([t("diagnostics.moduleOwnershipDetail"), status.system.bundle.ownership.detail]);
+  }
+  if (status.system.candidates.selected.detail) {
+    rows.push([
+      t("diagnostics.selectedCandidateDetail"),
+      status.system.candidates.selected.detail,
+    ]);
+  }
+  if (status.system.candidates.last_known_good.detail) {
+    rows.push([
+      t("diagnostics.knownGoodCandidateDetail"),
+      status.system.candidates.last_known_good.detail,
+    ]);
+  }
+  if (status.system.job.detail) {
+    rows.push([t("diagnostics.kernelJobDetail"), status.system.job.detail]);
   }
   if (status.system.platform) {
     rows.push(

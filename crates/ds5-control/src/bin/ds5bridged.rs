@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use ds5_bridge::{State, Supervisor};
 use ds5_control::{ControlServer, Telemetry};
+use ds5_kernel_manager::transaction::CandidateSource;
 use ds5_telemetry::Metrics;
 
 /// How often the loop looks up from waiting. Bounds how long a stop request
@@ -46,6 +47,81 @@ const REPORT_EVERY: Duration = Duration::from_secs(2);
 const RETRY_AFTER: Duration = Duration::from_millis(500);
 const IDLE_DISCONNECT_RETRY: Duration = Duration::from_secs(5);
 const BLUEZ_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug)]
+struct KernelAutoLoader {
+    policy: ds5_control::lifecycle::LoadPolicy,
+    startup_pending: bool,
+    controller_candidate_attempted: Option<String>,
+}
+
+impl KernelAutoLoader {
+    fn new(policy: ds5_control::lifecycle::LoadPolicy) -> Self {
+        Self {
+            policy,
+            startup_pending: policy == ds5_control::lifecycle::LoadPolicy::Startup,
+            controller_candidate_attempted: None,
+        }
+    }
+
+    fn observe_policy(&mut self, policy: ds5_control::lifecycle::LoadPolicy) {
+        if policy == self.policy {
+            return;
+        }
+        self.policy = policy;
+        self.startup_pending = policy == ds5_control::lifecycle::LoadPolicy::Startup;
+        self.controller_candidate_attempted = None;
+    }
+
+    fn startup_decision(
+        &mut self,
+        operation_running: bool,
+        runtime_missing: bool,
+        candidate: Option<&str>,
+    ) -> Option<CandidateSource> {
+        if self.policy != ds5_control::lifecycle::LoadPolicy::Startup
+            || !self.startup_pending
+            || operation_running
+        {
+            return None;
+        }
+
+        // Startup means once per service start or transition into this policy.
+        // A candidate installed later remains an explicit user action.
+        self.startup_pending = false;
+        (runtime_missing && candidate.is_some()).then_some(CandidateSource::LastKnownGood)
+    }
+
+    fn controller_decision(
+        &mut self,
+        controller_available: bool,
+        operation_running: bool,
+        runtime_missing: bool,
+        candidate: Option<&str>,
+    ) -> Option<CandidateSource> {
+        if !controller_available {
+            self.controller_candidate_attempted = None;
+            return None;
+        }
+        if self.policy != ds5_control::lifecycle::LoadPolicy::Controller
+            || operation_running
+            || !runtime_missing
+        {
+            return None;
+        }
+
+        let candidate = candidate?;
+        if self.controller_candidate_attempted.as_deref() == Some(candidate) {
+            return None;
+        }
+
+        // Record before executing so a failing module load cannot become a
+        // 2 Hz retry loop. Reconnect, policy change, candidate change, or an
+        // explicit UI request is required before another attempt.
+        self.controller_candidate_attempted = Some(candidate.to_owned());
+        Some(CandidateSource::Selected)
+    }
+}
 
 struct Options {
     seconds: Option<u64>,
@@ -242,6 +318,7 @@ fn main() -> ExitCode {
     let mut next_settings_retry = Instant::now();
     let mut idle_disconnect_pending: Option<(String, Instant)> = None;
     let mut announced = String::new();
+    let mut kernel_auto_loader = KernelAutoLoader::new(lifecycle.load_policy());
 
     let ending = loop {
         if stop.load(Ordering::Relaxed) {
@@ -310,6 +387,30 @@ fn main() -> ExitCode {
             }
         }
 
+        let load_policy = lifecycle.load_policy();
+        kernel_auto_loader.observe_policy(load_policy);
+        let startup_candidate = lifecycle.candidate_manifest(CandidateSource::LastKnownGood);
+        if let Some(source) = kernel_auto_loader.startup_decision(
+            lifecycle.operation_running(),
+            lifecycle.runtime_bundle().empty_for_load(),
+            startup_candidate.as_deref(),
+        ) {
+            debug_assert_eq!(source, CandidateSource::LastKnownGood);
+            match lifecycle.load_kernel(source) {
+                Ok(attempt) => ds5_diagnostic::record(
+                    "kernel",
+                    format_args!("startup_load_ok manifest={}", attempt.manifest_sha256),
+                ),
+                Err(error) => {
+                    eprintln!("cannot load known-good kernel bundle: {error}");
+                    ds5_diagnostic::record(
+                        "kernel",
+                        format_args!("startup_load_error error={error}"),
+                    );
+                }
+            }
+        }
+
         // Attaching here rather than once at startup is what makes reconnecting
         // work: the daemon outlives any single controller session. Suspension
         // is the exception: a user who just switched the bridge off must not
@@ -317,13 +418,36 @@ fn main() -> ExitCode {
         // controller, which would otherwise re-arm this very condition.
         if Instant::now() >= next_attach {
             next_attach = Instant::now() + RETRY_AFTER;
+            let controller_state = ds5_bridge::probe_state();
+            let controller_available = matches!(controller_state, State::Available { .. });
+            let selected_candidate = lifecycle.candidate_manifest(CandidateSource::Selected);
+            if let Some(source) = kernel_auto_loader.controller_decision(
+                controller_available,
+                lifecycle.operation_running(),
+                lifecycle.runtime_bundle().empty_for_load(),
+                selected_candidate.as_deref(),
+            ) {
+                debug_assert_eq!(source, CandidateSource::Selected);
+                match lifecycle.load_kernel(source) {
+                    Ok(attempt) => ds5_diagnostic::record(
+                        "kernel",
+                        format_args!("controller_load_ok manifest={}", attempt.manifest_sha256),
+                    ),
+                    Err(error) => {
+                        eprintln!("cannot load selected kernel bundle: {error}");
+                        ds5_diagnostic::record(
+                            "kernel",
+                            format_args!("controller_load_error error={error}"),
+                        );
+                    }
+                }
+            }
             let attach_allowed = options.auto
-                && lifecycle.load_policy() != ds5_control::lifecycle::LoadPolicy::Manual
                 && lifecycle.runtime_bundle().can_attach()
                 && !supervisor.is_suspended()
                 && !supervisor.is_bridged();
-            if attach_allowed && matches!(ds5_bridge::probe_state(), State::Available { .. }) {
-                match supervisor.start() {
+            if attach_allowed && controller_available {
+                match lifecycle.start_bridge(&supervisor) {
                     Ok(state) => ds5_diagnostic::record(
                         "supervisor",
                         format_args!("auto_attach_ok state={}", describe(&state)),
@@ -507,5 +631,100 @@ fn fmt(value: Option<u64>) -> String {
         Some(nanos) if nanos >= 1_000 => format!("{:.0}us", nanos as f64 / 1e3),
         Some(nanos) => format!("{nanos}ns"),
         None => "over".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ds5_control::lifecycle::LoadPolicy;
+
+    #[test]
+    fn startup_waits_for_an_active_job_then_uses_only_known_good_once() {
+        let mut loader = KernelAutoLoader::new(LoadPolicy::Startup);
+
+        assert_eq!(
+            loader.startup_decision(true, true, Some("known-good")),
+            None
+        );
+        assert_eq!(
+            loader.startup_decision(false, true, Some("known-good")),
+            Some(CandidateSource::LastKnownGood)
+        );
+        assert_eq!(
+            loader.startup_decision(false, true, Some("known-good")),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_without_a_ready_candidate_does_not_load_one_installed_later() {
+        let mut loader = KernelAutoLoader::new(LoadPolicy::Startup);
+
+        assert_eq!(loader.startup_decision(false, true, None), None);
+        assert_eq!(
+            loader.startup_decision(false, true, Some("installed-later")),
+            None
+        );
+    }
+
+    #[test]
+    fn controller_policy_attempts_each_candidate_once_per_connection() {
+        let mut loader = KernelAutoLoader::new(LoadPolicy::Controller);
+
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("first")),
+            Some(CandidateSource::Selected)
+        );
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("first")),
+            None
+        );
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("second")),
+            Some(CandidateSource::Selected)
+        );
+        assert_eq!(
+            loader.controller_decision(false, false, true, Some("second")),
+            None
+        );
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("second")),
+            Some(CandidateSource::Selected)
+        );
+    }
+
+    #[test]
+    fn controller_policy_does_not_consume_an_attempt_while_busy() {
+        let mut loader = KernelAutoLoader::new(LoadPolicy::Controller);
+
+        assert_eq!(
+            loader.controller_decision(true, true, true, Some("selected")),
+            None
+        );
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("selected")),
+            Some(CandidateSource::Selected)
+        );
+    }
+
+    #[test]
+    fn changing_policy_rearms_only_the_new_policy() {
+        let mut loader = KernelAutoLoader::new(LoadPolicy::Manual);
+
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("selected")),
+            None
+        );
+        loader.observe_policy(LoadPolicy::Controller);
+        assert_eq!(
+            loader.controller_decision(true, false, true, Some("selected")),
+            Some(CandidateSource::Selected)
+        );
+        loader.observe_policy(LoadPolicy::Startup);
+        assert_eq!(
+            loader.startup_decision(false, true, Some("known-good")),
+            Some(CandidateSource::LastKnownGood)
+        );
     }
 }

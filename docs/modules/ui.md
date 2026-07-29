@@ -5,11 +5,12 @@ application. The whole point is that a feature is written once.
 
 Status: the shared runtime and tuning surface is implemented as `ui/core`,
 `ui/components`, `ui/decky` and `ui/desktop`. Both bundles build and typecheck,
-and protocol-8 client/component tests pass. The lifecycle page exposes verified
-host/module facts, current-boot manager ownership and loading-policy
-persistence; install/build/load jobs remain disabled until their daemon gates
-exist. See "Where each shell can actually run" below for the remaining viewport
-acceptance constraint.
+and protocol-9 client/component tests pass. The lifecycle page exposes verified
+host/module facts, current-boot manager ownership, exact selected/LKG candidate
+provenance, retained job results and loading-policy persistence. Load/unload are
+enabled only from daemon capabilities; install/build remain disabled until
+their trust and worker gates exist. See "Where each shell can actually run"
+below for the remaining viewport acceptance constraint.
 
 ## Why the shapes are what they are
 
@@ -130,7 +131,7 @@ rate that flickers between 498 and 502 reads as instability that is not there.
 A shared-panel test renders compact and wide layouts, navigates every page and
 asserts that both expose the same polling, controller, route, gain, audio,
 calibration, self-test, lifecycle and diagnostic controls. Callback tests verify
-each enabled control issues the matching protocol-8 method. Component snapshots
+each enabled control issues the matching protocol-9 method. Component snapshots
 still cover both token sets, and English/Chinese lifecycle facts and action
 states are tested from the same component.
 

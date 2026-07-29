@@ -48,6 +48,10 @@ small; the hot path never touches this socket, so the parsing cost is irrelevant
 {"id": 10, "method": "audio.haptics_gain", "params": {"percent": 125}}
 {"id": 11, "method": "controller.tuning", "params": {"speaker_hardware_gain": 0, "trigger_feedback_reduction": 0}}
 {"id": 12, "method": "controller.idle_disconnect", "params": {"minutes": 0}}
+{"id": 13, "method": "system.load_policy", "params": {"policy": "controller"}}
+{"id": 14, "method": "system.refresh"}
+{"id": 15, "method": "system.load"}
+{"id": 16, "method": "system.unload"}
 ```
 
 ### Responses and events
@@ -133,9 +137,10 @@ does not understand says so plainly rather than rendering a broken panel; this
 matters because the Decky plugin and the daemon are packaged separately and can
 be updated independently.
 
-Protocol version 6 adds complete controller/audio tuning, route selection and
-idle-disconnect status. It retains the version 5 definition of `realtime` as
-fresh-report delivery rather than a claimed 1000 Hz radio rate. This is an
+Protocol version 9 adds exact selected/LKG candidate provenance, lifecycle job
+state and the serialized module load/unload methods. It retains the version 5
+definition of `realtime` as fresh-report delivery rather than a claimed 1000 Hz
+radio rate and the version 6 controller/audio tuning surface. This is an
 intentional compatibility break: an older UI reports the mismatch instead of
 silently omitting controls or presenting stale state.
 

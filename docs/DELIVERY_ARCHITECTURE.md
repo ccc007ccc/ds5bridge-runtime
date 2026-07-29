@@ -8,11 +8,12 @@ recovery and uninstall. The controller and audio data paths are documented
 elsewhere.
 
 The product is **not yet installable end to end**. Exact-target metadata,
-crash-loop state, host/runtime inspection, lifecycle status, verified artifact
-acquisition/preparation/cache and the shared UI exist, but lifecycle job
-orchestration, privileged loading, package integration and release signing do
-not. The progress table at the end of this document is part of the architecture:
-an item is not treated as implemented until its acceptance test passes.
+crash-loop state, host/runtime inspection, lifecycle jobs, privileged module
+transactions, verified artifact acquisition/preparation/cache and the shared UI
+exist. Production signing, install/build orchestration, package integration and
+fresh-host acceptance do not. The progress table at the end of this document is
+part of the architecture: an item is not treated as implemented until its
+acceptance test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -95,7 +96,9 @@ with a deliberately smaller API than a general package manager:
   allowlists and build recipes come from installed signed/embedded data;
 - each mutating request is authorized for the active local seat;
 - only one lifecycle job runs at a time;
-- progress and the final result are durable and observable after UI reconnect;
+- progress and the final result are shared by all clients and retained across
+  UI reconnects for the lifetime of the service; pending/load ownership and
+  crash recovery are durable across service or machine restart;
 - logs redact credentials and never include controller microphone data.
 
 After installation, Decky's Python backend and Tauri's Rust shell remain byte
@@ -294,7 +297,7 @@ verified candidate
   -> persist pending {boot_id, release, manifest hash}
   -> load in contract order
   -> check module ABI parameters and project device nodes
-  -> start ds5bridged and qualify the native backend without a partial USB leak
+  -> qualify the module backend before allowing a controller session
      -> success: atomically mark last-known-good and current-boot ownership
      -> failure: stop owned runtime and unload owned modules
         -> cleanup success: quarantine hash
@@ -327,10 +330,15 @@ service remains available so status and recovery always work.
   verified, exact known-good bundle and performs health checks. The boot path
   never downloads or builds and the service is not required for boot success.
 - `controller`: the daemon waits for a supported Bluetooth DualSense event, then
-  loads and starts the bridge. This saves the loaded module footprint but adds
-  module initialization and USB enumeration delay to the first connection.
+  tries the exact selected candidate once for that controller connection and
+  candidate hash, then starts the bridge. A failure never becomes a polling
+  retry loop; reconnect, candidate change or an explicit UI action is required.
+  This saves the loaded module footprint but adds module initialization and USB
+  enumeration delay to the first connection.
 - `manual`: only an explicit UI action loads the bundle. This is intended for
-  development and recovery.
+  development and recovery. It does not disable normal bridge auto-attach after
+  an exact manager-owned bundle has been loaded; the bridge switch and module
+  load policy are independent controls.
 
 Changing away from `startup` does not tear down an active game session. It is
 applied at the next safe stop. The UI reports `applies when idle` when needed.
@@ -469,13 +477,13 @@ They describe tested code in the repositories, not intent.
 | D04 | Atomic selection/pending/LKG/quarantine/index/ownership state | done | schema-5 locked state, exact-candidate and boot-recovery tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
-| D07 | Always-available lifecycle service and protocol | done | protocol-8 socket/status/ownership/policy tests run without project modules or a controller |
+| D07 | Always-available lifecycle service and protocol | done | protocol-9 socket/status/candidate/job/ownership/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
-| D10 | Privileged load, health, unload and rollback | partial | locked transactions, same-fd Linux syscalls, exact native-readiness probing and injected rollback/flag tests pass; lifecycle job and exact-kernel injection pending |
-| D11 | Startup/controller/manual policy | partial | private fail-closed persistence and current-boot ownership are mandatory for every attach; actual module load timing and reboot/reconnect tests pending |
+| D10 | Privileged load, health, unload and rollback | partial | serialized daemon jobs now call the locked same-fd Linux transactions, exact native-readiness probe and non-forced rollback/unload; exact-kernel hardware acceptance and cross-restart job history pending |
+| D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, and every attach requires current-boot ownership; reboot/reconnect acceptance pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
-| D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |
+| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show candidate provenance, retained job result and gated load/unload controls from one protocol-9 component tree; install/build flows and final viewport acceptance pending |
 | D14 | SteamOS Decky bootstrap/install/uninstall | partial | audited root/API manifest and package guards exist; fixed bootstrap, service install/remove and fresh SteamOS acceptance pending |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |

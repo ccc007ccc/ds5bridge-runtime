@@ -429,6 +429,50 @@ describe("kernel lifecycle controls", () => {
     expect(screen.getByRole("radio", { name: "连接手柄时" })).toBeTruthy();
     expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
   });
+
+  it("shows exact candidate provenance and disables actions during a kernel job", () => {
+    const running = {
+      ...system,
+      candidates: {
+        selected: {
+          state: "ready" as const,
+          manifest_sha256: "a".repeat(64),
+          origin: "signed_release" as const,
+        },
+        last_known_good: {
+          state: "ready" as const,
+          manifest_sha256: "b".repeat(64),
+          origin: "explicit_local_build" as const,
+        },
+      },
+      job: {
+        id: 7,
+        state: "running" as const,
+        kind: "load_selected" as const,
+      },
+    };
+    render(
+      <SystemSection
+        system={running}
+        onRefresh={() => {}}
+        onLoadPolicy={() => {}}
+        onInstall={() => {}}
+        onBuild={() => {}}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("Selected candidate")).toBeTruthy();
+    expect(screen.getByText("Known-good bundle")).toBeTruthy();
+    expect(screen.getByText("signed release")).toBeTruthy();
+    expect(screen.getByText("local build")).toBeTruthy();
+    expect(screen.getByText("Load selected")).toBeTruthy();
+    expect(screen.getByText("Running")).toBeTruthy();
+    expect(screen.getByTestId("system-refresh")).toHaveProperty("disabled", true);
+    expect(screen.getByTestId("system-load")).toHaveProperty("disabled", true);
+  });
 });
 
 describe("the numbers", () => {
@@ -519,6 +563,8 @@ describe("diagnostics", () => {
       "637.6 Hz",
       "34.07 ms",
       "protocol",
+      "selected candidate",
+      "kernel job      id=0 idle",
     ]) {
       expect(text).toContain(expected);
     }

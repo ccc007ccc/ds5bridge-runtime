@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 8;
+export const PROTOCOL_VERSION = 9;
 
 export type BridgeState =
   | "no_controller"
@@ -56,9 +56,39 @@ export interface LifecycleStatus {
   load_policy_choices: LoadPolicy[];
   applies_when_idle: boolean;
   bundle: RuntimeBundleStatus;
+  candidates: CandidateStatuses;
+  job: LifecycleJobStatus;
   release_trust_configured: boolean;
   settings_error?: string;
   actions: LifecycleActions;
+}
+
+export type CandidateState = "missing" | "ready" | "stale" | "invalid";
+export type ArtifactOrigin = "signed_release" | "explicit_local_build";
+
+export interface CandidateStatuses {
+  selected: CandidateStatus;
+  last_known_good: CandidateStatus;
+}
+
+export interface CandidateStatus {
+  state: CandidateState;
+  manifest_sha256?: string;
+  origin?: ArtifactOrigin;
+  reason?: "platform_unavailable" | "candidate_target_stale" | "candidate_state_invalid" | "candidate_cache_invalid";
+  detail?: string;
+}
+
+export type LifecycleJobState = "idle" | "running" | "succeeded" | "failed";
+export type LifecycleJobKind = "load_selected" | "load_last_known_good" | "unload";
+
+export interface LifecycleJobStatus {
+  id: number;
+  state: LifecycleJobState;
+  kind?: LifecycleJobKind;
+  manifest_sha256?: string;
+  reason?: string;
+  detail?: string;
 }
 
 export interface HostPlatform {
@@ -170,6 +200,11 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
     uac_device_present: false,
     ownership: { state: "missing", current_boot_recorded: false },
   },
+  candidates: {
+    selected: { state: "missing" },
+    last_known_good: { state: "missing" },
+  },
+  job: { id: 0, state: "idle" },
   release_trust_configured: false,
   actions: {
     set_load_policy: UNAVAILABLE_ACTION,
