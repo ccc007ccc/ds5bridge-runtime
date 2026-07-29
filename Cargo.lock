@@ -194,6 +194,7 @@ dependencies = [
  "ds5-diagnostic",
  "ds5-kernel-manager",
  "ds5-telemetry",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

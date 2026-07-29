@@ -258,6 +258,16 @@ size and signed hash are checked on the same descriptor passed to
 `finit_module(flags=0)`. Removal uses only non-blocking `delete_module` and
 never the force-unload flag.
 
+The native readiness probe then waits at most two seconds for udev/sysfs
+settling. Every loaded project module must expose the exact ABI and module
+version from the already validated bundle. The project UDC and UAC misc class
+must resolve to directories, and `/dev/ds5bridge-uac-state` must be a real
+character device whose major/minor matches the kernel's misc-class `dev`
+attribute. The status API and the transaction health callback use this same
+probe model. This phase deliberately does not require a controller: per-session
+HID/audio health remains the supervisor's responsibility after a controller is
+attached.
+
 The durable attempt sequence is:
 
 ```text
@@ -440,7 +450,7 @@ They describe tested code in the repositories, not intent.
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
-| D10 | Privileged load, health, unload and rollback | partial | locked transactions, same-fd Linux syscall adapter and injected rollback/flag tests pass; native health wiring and exact-kernel injection pending |
+| D10 | Privileged load, health, unload and rollback | partial | locked transactions, same-fd Linux syscalls, exact native-readiness probing and injected rollback/flag tests pass; lifecycle job and exact-kernel injection pending |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |

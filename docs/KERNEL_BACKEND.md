@@ -118,10 +118,12 @@ incomplete cleanup and never remove host dependencies. The Linux adapter uses a
 fixed root-owned dependency loader, bounded execution, same-descriptor hash
 verification, `finit_module` without bypass flags and non-blocking
 `delete_module` without force. It is unit tested but not yet connected to a
-lifecycle job. Production public keys, native health checks, lifecycle job
-orchestration and package/service integration are still absent. With no trusted
-key in the embedded contract, remote module loading is impossible rather than
-implicitly insecure.
+lifecycle job. The native health adapter shares the daemon's runtime probe and
+requires exact candidate ABI/version values, the project UDC and UAC class, and
+a character device whose major/minor matches sysfs. Production public keys,
+lifecycle job orchestration and package/service integration are still absent.
+With no trusted key in the embedded contract, remote module loading is
+impossible rather than implicitly insecure.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

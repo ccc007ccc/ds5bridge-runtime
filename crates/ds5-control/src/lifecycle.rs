@@ -6,13 +6,17 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use ds5_kernel_manager::artifact::CachedBundle;
 use ds5_kernel_manager::platform::{self, HostPlatform, UnsignedModulePolicy};
+use ds5_kernel_manager::transaction::BundleHealth;
 use ds5_kernel_manager::Contract;
 use rustix::fs::{open, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -21,6 +25,8 @@ pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
 const SETTINGS_SCHEMA: u32 = 1;
 const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
 const MAX_SYSFS_VALUE: u64 = 4 * 1024;
+const NATIVE_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const NATIVE_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +243,7 @@ struct RuntimePaths {
     modules: PathBuf,
     udc: PathBuf,
     uac_state: PathBuf,
+    uac_device_number: PathBuf,
     uac_device: PathBuf,
 }
 
@@ -246,7 +253,45 @@ impl Default for RuntimePaths {
             modules: "/sys/module".into(),
             udc: "/sys/class/udc/ds5bridge-vhci-udc.0".into(),
             uac_state: "/sys/class/misc/ds5bridge-uac-state".into(),
+            uac_device_number: "/sys/class/misc/ds5bridge-uac-state/dev".into(),
             uac_device: "/dev/ds5bridge-uac-state".into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NativeBundleHealth {
+    paths: RuntimePaths,
+    timeout: Duration,
+    poll_interval: Duration,
+}
+
+impl Default for NativeBundleHealth {
+    fn default() -> Self {
+        Self {
+            paths: RuntimePaths::default(),
+            timeout: NATIVE_HEALTH_TIMEOUT,
+            poll_interval: NATIVE_HEALTH_POLL_INTERVAL,
+        }
+    }
+}
+
+impl BundleHealth for NativeBundleHealth {
+    fn qualify(&mut self, bundle: &CachedBundle) -> Result<(), String> {
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let status = candidate_runtime_bundle(bundle, &self.paths);
+            if status.can_attach() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(describe_health_failure(&status));
+            }
+            thread::sleep(
+                self.poll_interval
+                    .min(deadline.saturating_duration_since(now)),
+            );
         }
     }
 }
@@ -389,47 +434,48 @@ impl Lifecycle {
 }
 
 fn runtime_bundle(contract: &Contract, paths: &RuntimePaths) -> RuntimeBundleStatus {
-    let modules: Vec<_> = contract
+    let expected = contract
         .bundle
         .modules
         .iter()
-        .map(|expected| {
-            let directory = paths.modules.join(&expected.name);
-            if !directory.is_dir() {
-                return RuntimeModuleStatus {
-                    name: expected.name.clone(),
-                    loaded: false,
-                    expected_abis: expected.accepted_abis.clone(),
-                    actual_abi: None,
-                    version: None,
-                    compatible: false,
-                    reason: Some("not_loaded"),
-                };
-            }
-            let actual_abi = read_small(&directory.join("parameters/abi_version"))
-                .and_then(|value| value.trim().parse::<u32>().ok());
-            let version = read_small(&directory.join("version"))
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty());
-            let compatible = actual_abi.is_some_and(|abi| expected.accepted_abis.contains(&abi));
-            let reason = if actual_abi.is_none() {
-                Some("abi_unavailable")
-            } else if !compatible {
-                Some("abi_mismatch")
-            } else {
-                None
-            };
-            RuntimeModuleStatus {
-                name: expected.name.clone(),
-                loaded: true,
-                expected_abis: expected.accepted_abis.clone(),
-                actual_abi,
-                version,
-                compatible,
-                reason,
-            }
+        .map(|module| RuntimeModuleExpectation {
+            name: module.name.as_str(),
+            accepted_abis: module.accepted_abis.as_slice(),
+            version: None,
         })
-        .collect();
+        .collect::<Vec<_>>();
+    runtime_bundle_from_expected(&expected, paths)
+}
+
+fn candidate_runtime_bundle(bundle: &CachedBundle, paths: &RuntimePaths) -> RuntimeBundleStatus {
+    let expected = bundle
+        .bundle
+        .modules
+        .iter()
+        .map(|module| RuntimeModuleExpectation {
+            name: module.name.as_str(),
+            accepted_abis: std::slice::from_ref(&module.abi),
+            version: Some(module.version.as_str()),
+        })
+        .collect::<Vec<_>>();
+    runtime_bundle_from_expected(&expected, paths)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RuntimeModuleExpectation<'a> {
+    name: &'a str,
+    accepted_abis: &'a [u32],
+    version: Option<&'a str>,
+}
+
+fn runtime_bundle_from_expected(
+    expected: &[RuntimeModuleExpectation<'_>],
+    paths: &RuntimePaths,
+) -> RuntimeBundleStatus {
+    let modules = expected
+        .iter()
+        .map(|expected| probe_runtime_module(*expected, paths))
+        .collect::<Vec<_>>();
     let loaded = modules.iter().filter(|module| module.loaded).count();
     let state = if loaded == 0 {
         RuntimeBundleState::Missing
@@ -443,21 +489,123 @@ fn runtime_bundle(contract: &Contract, paths: &RuntimePaths) -> RuntimeBundleSta
     RuntimeBundleStatus {
         state,
         modules,
-        udc_present: paths.udc.exists(),
-        uac_state_present: paths.uac_state.exists(),
-        uac_device_present: paths.uac_device.exists(),
+        udc_present: is_directory(&paths.udc),
+        uac_state_present: is_directory(&paths.uac_state),
+        uac_device_present: uac_device_matches_sysfs(paths),
     }
 }
 
+fn probe_runtime_module(
+    expected: RuntimeModuleExpectation<'_>,
+    paths: &RuntimePaths,
+) -> RuntimeModuleStatus {
+    let directory = paths.modules.join(expected.name);
+    if !is_directory(&directory) {
+        return RuntimeModuleStatus {
+            name: expected.name.to_owned(),
+            loaded: false,
+            expected_abis: expected.accepted_abis.to_vec(),
+            actual_abi: None,
+            version: None,
+            compatible: false,
+            reason: Some("not_loaded"),
+        };
+    }
+    let actual_abi = read_small(&directory.join("parameters/abi_version"))
+        .and_then(|value| value.trim().parse::<u32>().ok());
+    let version = read_small(&directory.join("version"))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let abi_compatible = actual_abi.is_some_and(|abi| expected.accepted_abis.contains(&abi));
+    let version_compatible = expected
+        .version
+        .is_none_or(|expected| version.as_deref() == Some(expected));
+    let compatible = abi_compatible && version_compatible;
+    let reason = if actual_abi.is_none() {
+        Some("abi_unavailable")
+    } else if !abi_compatible {
+        Some("abi_mismatch")
+    } else if expected.version.is_some() && version.is_none() {
+        Some("version_unavailable")
+    } else if !version_compatible {
+        Some("version_mismatch")
+    } else {
+        None
+    };
+    RuntimeModuleStatus {
+        name: expected.name.to_owned(),
+        loaded: true,
+        expected_abis: expected.accepted_abis.to_vec(),
+        actual_abi,
+        version,
+        compatible,
+        reason,
+    }
+}
+
+fn is_directory(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn uac_device_matches_sysfs(paths: &RuntimePaths) -> bool {
+    let Some((expected_major, expected_minor)) = read_small(&paths.uac_device_number)
+        .as_deref()
+        .and_then(parse_device_number)
+    else {
+        return false;
+    };
+    let Ok(metadata) = fs::symlink_metadata(&paths.uac_device) else {
+        return false;
+    };
+    metadata.file_type().is_char_device()
+        && u64::from(libc::major(metadata.rdev())) == expected_major
+        && u64::from(libc::minor(metadata.rdev())) == expected_minor
+}
+
+fn parse_device_number(value: &str) -> Option<(u64, u64)> {
+    let (major, minor) = value.trim().split_once(':')?;
+    if major.is_empty() || minor.is_empty() || minor.contains(':') {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn describe_health_failure(status: &RuntimeBundleStatus) -> String {
+    let modules = status
+        .modules
+        .iter()
+        .filter(|module| !module.compatible)
+        .map(|module| {
+            format!(
+                "{}:{}",
+                module.name,
+                module.reason.unwrap_or("incompatible")
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "native kernel bundle is not ready: state={:?}, modules={modules:?}, udc={}, uac_state={}, uac_device={}",
+        status.state,
+        status.udc_present,
+        status.uac_state_present,
+        status.uac_device_present
+    )
+}
+
 fn read_small(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).ok()?;
+    let descriptor = open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(descriptor);
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || (metadata.len() != 0 && metadata.len() > MAX_SYSFS_VALUE) {
         return None;
     }
     let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_SYSFS_VALUE + 1)
+    file.take(MAX_SYSFS_VALUE + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.len() as u64 > MAX_SYSFS_VALUE {
@@ -589,13 +737,15 @@ fn save_settings(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ds5_kernel_manager::{ArtifactOrigin, ValidatedBundle, ValidatedModule};
 
     fn runtime_paths(root: &Path) -> RuntimePaths {
         RuntimePaths {
             modules: root.join("sys/module"),
             udc: root.join("sys/class/udc/ds5bridge-vhci-udc.0"),
             uac_state: root.join("sys/class/misc/ds5bridge-uac-state"),
-            uac_device: root.join("dev/ds5bridge-uac-state"),
+            uac_device_number: root.join("sys/class/misc/ds5bridge-uac-state/dev"),
+            uac_device: "/dev/null".into(),
         }
     }
 
@@ -607,6 +757,74 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, value).unwrap();
+    }
+
+    fn write_runtime_module(root: &Path, name: &str, abi: u32, version: &str) {
+        write(
+            root,
+            &format!("sys/module/{name}/parameters/abi_version"),
+            &format!("{abi}\n"),
+        );
+        write(
+            root,
+            &format!("sys/module/{name}/version"),
+            &format!("{version}\n"),
+        );
+    }
+
+    fn write_native_nodes(root: &Path) {
+        fs::create_dir_all(root.join("sys/class/udc/ds5bridge-vhci-udc.0")).unwrap();
+        fs::create_dir_all(root.join("sys/class/misc/ds5bridge-uac-state")).unwrap();
+        let metadata = fs::metadata("/dev/null").unwrap();
+        write(
+            root,
+            "sys/class/misc/ds5bridge-uac-state/dev",
+            &format!(
+                "{}:{}\n",
+                libc::major(metadata.rdev()),
+                libc::minor(metadata.rdev())
+            ),
+        );
+    }
+
+    fn validated_module(name: &str, version: &str, abi: u32) -> ValidatedModule {
+        ValidatedModule {
+            name: name.into(),
+            role: format!("{name}-test"),
+            version: version.into(),
+            abi,
+            implementation_stage: 8,
+            vermagic: "test SMP ".into(),
+            upstream_commit: None,
+            kernel_dependencies: Vec::new(),
+            file: format!("{name}.ko.zst"),
+            size: 1,
+            compressed_sha256: "a".repeat(64),
+            uncompressed_file: format!("{name}.ko"),
+            uncompressed_size: 1,
+            uncompressed_sha256: "b".repeat(64),
+        }
+    }
+
+    fn cached_bundle(root: &Path) -> CachedBundle {
+        CachedBundle {
+            path: root.join("cache"),
+            bundle: ValidatedBundle {
+                origin: ArtifactOrigin::ExplicitLocalBuild,
+                target_id: "test-target".into(),
+                architecture: "x86_64".into(),
+                kernel_release: "test-kernel".into(),
+                bundle_name: "ds5bridge-native-usb".into(),
+                implementation_stage: 8,
+                descriptor_contract_revision: 2,
+                manifest_sha256: "c".repeat(64),
+                modules: vec![
+                    validated_module("ds5bridge_vhci", "0.10.0", 4),
+                    validated_module("ds5bridge_gadget", "0.1.0", 2),
+                ],
+            },
+            modules: Vec::new(),
+        }
     }
 
     #[test]
@@ -719,21 +937,62 @@ mod tests {
     #[test]
     fn module_and_native_node_readiness_are_separate_facts() {
         let directory = tempfile::tempdir().unwrap();
-        for (name, abi) in [("ds5bridge_vhci", 4), ("ds5bridge_gadget", 2)] {
-            write(
-                directory.path(),
-                &format!("sys/module/{name}/parameters/abi_version"),
-                &format!("{abi}\n"),
-            );
-        }
+        write_runtime_module(directory.path(), "ds5bridge_vhci", 4, "0.10.0");
+        write_runtime_module(directory.path(), "ds5bridge_gadget", 2, "0.1.0");
         let lifecycle = open_lifecycle(directory.path());
         let bundle = lifecycle.runtime_bundle();
         assert_eq!(bundle.state, RuntimeBundleState::LoadedCompatible);
         assert!(!bundle.can_attach());
 
-        fs::create_dir_all(directory.path().join("sys/class/udc/ds5bridge-vhci-udc.0")).unwrap();
-        fs::create_dir_all(directory.path().join("sys/class/misc/ds5bridge-uac-state")).unwrap();
-        write(directory.path(), "dev/ds5bridge-uac-state", "fixture");
+        write_native_nodes(directory.path());
         assert!(lifecycle.runtime_bundle().can_attach());
+    }
+
+    #[test]
+    fn candidate_health_requires_exact_module_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        write_runtime_module(directory.path(), "ds5bridge_vhci", 4, "0.10.0");
+        write_runtime_module(directory.path(), "ds5bridge_gadget", 2, "0.1.0");
+        write_native_nodes(directory.path());
+        let cached = cached_bundle(directory.path());
+        let mut health = NativeBundleHealth {
+            paths: runtime_paths(directory.path()),
+            timeout: Duration::ZERO,
+            poll_interval: Duration::ZERO,
+        };
+        health.qualify(&cached).unwrap();
+
+        write_runtime_module(directory.path(), "ds5bridge_gadget", 2, "0.0.9");
+        let error = health.qualify(&cached).unwrap_err();
+        assert!(error.contains("ds5bridge_gadget:version_mismatch"));
+    }
+
+    #[test]
+    fn uac_device_must_be_the_character_device_named_by_sysfs() {
+        let directory = tempfile::tempdir().unwrap();
+        write_native_nodes(directory.path());
+        let mut paths = runtime_paths(directory.path());
+        assert!(uac_device_matches_sysfs(&paths));
+
+        let regular = directory.path().join("not-a-device");
+        fs::write(&regular, b"fixture").unwrap();
+        paths.uac_device = regular;
+        assert!(!uac_device_matches_sysfs(&paths));
+
+        paths.uac_device = "/dev/null".into();
+        write(
+            directory.path(),
+            "sys/class/misc/ds5bridge-uac-state/dev",
+            "999:999\n",
+        );
+        assert!(!uac_device_matches_sysfs(&paths));
+    }
+
+    #[test]
+    fn malformed_sysfs_device_numbers_fail_closed() {
+        for value in ["", "10", "10:", ":20", "10:20:30", "major:20"] {
+            assert_eq!(parse_device_number(value), None, "value={value:?}");
+        }
+        assert_eq!(parse_device_number("10:262\n"), Some((10, 262)));
     }
 }
