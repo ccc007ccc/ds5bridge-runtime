@@ -1,0 +1,384 @@
+# Installation, update and kernel lifecycle architecture
+
+## Status and scope
+
+This is the authoritative delivery plan for DS5Bridge. It covers a fresh
+installation, kernel updates, module acquisition and loading, both front ends,
+recovery and uninstall. The controller and audio data paths are documented
+elsewhere.
+
+The product is **not yet installable end to end**. Exact-target metadata
+validation and crash-loop state tracking exist, but fetching, privileged module
+inspection/loading, package integration, signing and lifecycle UI do not. The
+progress table at the end of this document is part of the architecture: an item
+is not treated as implemented until its acceptance test passes.
+
+SteamOS is the first supported platform. The core must remain
+distribution-neutral so other Linux providers can be added without weakening
+the SteamOS checks or duplicating security decisions in a front end.
+
+## Non-negotiable properties
+
+1. Neither a missing module nor DS5Bridge failure may prevent Linux from
+   booting. Modules are never added to an initramfs and are not loaded through
+   an unconditional `modules-load.d` entry.
+2. A module is accepted only for the complete running `uname -r`, architecture,
+   DS5Bridge ABI, descriptor contract and expected dependency set. Prefix,
+   nearest-version and `--force` fallbacks do not exist.
+3. Remote bytes are trusted through an embedded release key and signed
+   metadata, not through a URL or TLS alone. Unknown keys, schemas and fields
+   fail closed.
+4. A local build is never started automatically. The UI explains why no
+   prebuilt bundle exists and requires an explicit user action.
+5. Front ends never construct a shell command, choose an arbitrary URL, provide
+   a root filesystem path or call `insmod` directly.
+6. Updating the UI, userspace service and kernel bundle are separate operations.
+   Decky and Linux packages never carry a matrix of `.ko` files.
+7. Loading or replacing a bundle is refused while a project USB/audio session
+   is active. Foreign ConfigFS, USB, ALSA and module objects are not adopted or
+   removed.
+8. Automatic recovery is bounded. A candidate left pending across a reboot is
+   quarantined by its signed manifest hash rather than retried at every boot.
+
+## Repository and release boundary
+
+`ds5bridge` publishes the userspace daemon, lifecycle manager, shared UI, Decky
+package and normal Linux packages. It embeds the public verification key and
+owns the consumer contract.
+
+`ds5bridge-kernel` publishes source, exact target locks, reproducible build
+containers, qualification tools and signed per-kernel bundles. It never ships a
+Decky plugin or distribution package.
+
+Both repositories use immutable source revisions. The main repository accepts
+a kernel bundle only through the versioned consumer contract. A new kernel ABI
+or descriptor revision therefore requires coordinated, reviewable changes; a
+release workflow cannot silently expand compatibility.
+
+## Process and trust boundaries
+
+```text
+Decky panel / desktop UI (unprivileged product client)
+                 |
+                 | newline JSON, fixed methods and typed values
+                 v
+  /run/ds5bridge/manager.sock
+  ds5bridge-managerd (small privileged lifecycle broker, always available)
+       |             |                    |
+       |             |                    +-- read-only platform providers
+       |             +-- verified cache and atomic lifecycle state
+       +-- constrained load/build/start jobs
+                              |
+          +-------------------+-------------------+
+          |                                       |
+  ds5bridged runtime socket                  OCI build worker
+  controller/audio data path         rootless, pinned, network disabled
+```
+
+The lifecycle manager starts independently of the bridge and its modules. This
+is necessary: when the module is absent or incompatible, the UI still needs a
+trusted status endpoint and an Install or Build action.
+
+`ds5bridge-managerd` runs as root, but its API is deliberately smaller than a
+general package manager:
+
+- requests contain enums, booleans and opaque job IDs only;
+- release repository, asset names, cache roots, module names, dependency
+  allowlists and build recipes come from installed signed/embedded data;
+- each mutating request is authorized for the active local seat;
+- only one lifecycle job runs at a time;
+- progress and the final result are durable and observable after UI reconnect;
+- logs redact credentials and never include controller microphone data.
+
+Decky's Python backend and Tauri's Rust shell remain byte transports. They may
+connect to the manager and runtime sockets, but do not parse product protocol or
+perform privileged operations. This keeps Decky and desktop behavior identical.
+
+## Distribution provider model
+
+Security, state transitions, manifest verification, cache layout and UI status
+are generic Linux core code. A provider supplies facts and a build/install plan;
+it cannot relax validation.
+
+Every provider reports:
+
+- normalized architecture and complete running kernel release;
+- distribution ID/version from `/etc/os-release`;
+- boot ID, kernel lockdown and Secure Boot/module-signature state;
+- available init adapter and package channel;
+- exact headers source, checksum and compiler/toolchain constraints;
+- available rootless OCI engine and whether a local build is possible.
+
+Initial providers are:
+
+| Provider | Prebuilt bundles | Local build | Service integration | Status |
+| --- | --- | --- | --- | --- |
+| SteamOS/Neptune | exact reviewed target matrix | pinned Valve headers in the canonical container | systemd, writable `/etc` and `/var` only | first target |
+| Arch-family | exact published target when qualified | installed exact headers or a locked package archive | systemd package | planned |
+| Debian/Ubuntu | exact published target when qualified | exact `/lib/modules/<release>/build` headers, validated result | deb/systemd package | planned |
+| Fedora-family | exact published target when qualified | exact kernel-devel tree, validated result | rpm/systemd package | planned |
+| Generic Linux | none by assumption | only when an adapter proves exact headers and a supported toolchain | explicit init adapter | planned |
+
+Unsupported providers return a reason and required facts; they never claim that
+an approximate build is compatible. Supporting non-systemd systems requires a
+real init adapter, but does not require changes to module verification or UI.
+
+## Platform and compatibility states
+
+The manager exposes one versioned product-status document even when no
+controller is connected:
+
+```text
+manager unavailable
+  -> probing
+     -> unsupported platform
+     -> blocked by kernel lockdown / signing policy
+     -> compatible bundle loaded and healthy
+     -> verified compatible bundle cached, not loaded
+     -> exact prebuilt bundle available
+     -> no prebuilt bundle, local build available
+     -> no compatible acquisition path
+     -> installing / building / loading / health checking
+     -> failed or quarantined
+```
+
+Status includes the running target, provider, installed/cache version, signed
+index checkpoint, module load state, load policy, job progress, actionable
+reason code and whether each UI action is currently allowed. Human text is
+localized in the shared UI; daemon reason codes remain stable English tokens.
+
+The UI does not infer installation state from the runtime socket. The runtime
+socket can be absent because modules are missing, because no controller exists,
+or because the bridge is intentionally stopped; those are different states.
+
+## Acquisition and verification
+
+On startup and on an explicit refresh, the manager may fetch the signed stable
+index with strict timeouts, response-size limits and a bounded redirect policy.
+Fetching metadata is safe to do automatically; installing or locally building
+is not.
+
+For a prebuilt bundle the manager performs, in order:
+
+1. read normalized architecture and complete running kernel release;
+2. verify the stable-index Minisign signature with an embedded non-empty key;
+3. reject rollback/equivocation against the durable accepted checkpoint;
+4. select exactly one non-revoked architecture/release entry;
+5. fetch the named manifest and signature from the embedded repository;
+6. bind the signed index hash to the signed manifest;
+7. validate bundle stage, descriptor revision, modules, ABIs, dependencies and
+   complete vermagic;
+8. stream compressed artifacts into a private staging directory while checking
+   declared size and SHA-256;
+9. decompress with hard output limits and verify the uncompressed size/hash;
+10. inspect each module independently before either is loadable;
+11. atomically publish the complete pair into a content-addressed cache.
+
+Downloads and staging files are never executable and never accepted through a
+partial cache entry. Cache directories are root-owned, non-symlink, mode 0700;
+state files are mode 0600. Asset fields are safe single names, not URLs.
+
+Revocation prevents new loads immediately. An already loaded bundle is reported
+as revoked and is replaced at the next safe quiescent point; the manager does
+not rip an active controller out from under a game unless the release is marked
+critical and the user confirms.
+
+## Explicit local build
+
+When no exact signed artifact exists, the UI may show **Build for this kernel**
+only if a provider returns a complete validated build plan. Pressing it shows
+the source revision, kernel release, headers origin, expected download size and
+container engine before confirmation.
+
+The manager then:
+
+1. fetches a signed source/target lock and checks all declared archives;
+2. builds or pulls the pinned builder image in an acquisition phase;
+3. runs compilation rootless with source and headers read-only, a dedicated
+   output directory, no host devices and `--network=none`;
+4. performs two builds when practical and compares release artifacts;
+5. applies the same ABI, dependency, vermagic, metadata and content checks as a
+   downloaded bundle;
+6. records `explicit-local-build` provenance and asks before first load.
+
+A provider may use installed exact headers as a read-only input, but the output
+still has to pass the full consumer contract. Host compiler installation and
+DKMS are not the SteamOS fallback. A distribution package may add a DKMS
+adapter later, but it is not part of the generic trust path.
+
+Secure Boot and lockdown are checked before offering a load. If the kernel
+requires a trusted module signature, an unsigned build is not presented as
+usable. Key enrollment/signing support must be a separate provider with an
+explicit user flow; DS5Bridge never disables Secure Boot or lockdown.
+
+## Loading, health and rollback
+
+Kernel loading is post-boot and non-critical. The manager loads only the exact
+verified pair from its private cache, using allowlisted dependencies and
+`finit_module`; it does not copy modules into the running distribution's module
+tree. Before loading, it proves that conflicting project modules and runtime
+objects are absent or owned by the current healthy session.
+
+The durable attempt sequence is:
+
+```text
+verified candidate
+  -> persist pending {boot_id, release, manifest hash}
+  -> load in contract order
+  -> check module ABI parameters and project device nodes
+  -> start ds5bridged and qualify the native backend without a partial USB leak
+     -> success: mark last-known-good
+     -> failure: stop owned runtime, unload owned modules, quarantine hash
+```
+
+If a pending attempt is found under a different boot ID, that exact candidate
+is quarantined as a possible crash source. The known-good bundle is not blindly
+loaded if it targets another running kernel or has since been revoked.
+
+Unloading is allowed only after the bridge has quiesced all HID and isochronous
+audio activity, removed its native USB device and passed ownership checks. A
+busy or foreign reference yields `restart required`/`busy`, never a forced
+unload.
+
+## Loading policies
+
+The setting describes when the **module bundle** is loaded; managerd remains
+available so status and recovery always work.
+
+- `startup` (default): a post-boot system service loads an already cached,
+  verified, exact known-good bundle and performs health checks. The boot path
+  never downloads or builds and the service is not required for boot success.
+- `controller`: managerd waits for a supported Bluetooth DualSense event, then
+  loads and starts the bridge. This saves the loaded module footprint but adds
+  module initialization and USB enumeration delay to the first connection.
+- `manual`: only an explicit UI action loads the bundle. This is intended for
+  development and recovery.
+
+Changing away from `startup` does not tear down an active game session. It is
+applied at the next safe stop. The UI reports `applies when idle` when needed.
+
+## Packaging and bootstrap
+
+Normal Linux packages install userspace binaries, udev/WirePlumber rules, the
+manager service, runtime service, desktop UI and authorization policy. Package
+scripts may enable managerd, but do not load a module during package
+installation. Package-manager removal stops owned services and removes rules;
+verified cache/state deletion is a separate explicit purge.
+
+The Decky zip contains the same architecture-specific userspace binaries and
+shared UI, never kernel modules. On SteamOS, its first-run Install button uses a
+fixed, bundled bootstrap operation to place versioned userspace files under a
+writable DS5Bridge-owned directory and install the small post-boot manager
+service. The bootstrap accepts no URL/path arguments and verifies its packaged
+file manifest. It is the only operation available before managerd exists.
+
+An AppImage cannot silently install a root service. Its Install button invokes
+the packaged bootstrap through the platform authorization adapter and shows the
+exact changes before authorization. Distribution packages remain preferred.
+
+Userspace updates follow their package channel: Decky updates the plugin;
+deb/rpm/Arch packages use their package manager. The UI may check and report an
+available userspace release but does not replace privileged executables itself.
+Kernel metadata refresh and kernel-bundle installation remain managerd jobs.
+
+## GitHub workflow architecture
+
+The kernel repository has four separate workflows:
+
+1. **Discovery** runs on a schedule and manually. Provider scripts identify new
+   exact kernels and produce or update a reviewable target-lock pull request.
+   Discovery never publishes a module.
+2. **Build** validates every reviewed lock, builds twice in the canonical
+   container with the compile phase offline, compares outputs and uploads
+   unsigned short-lived CI artifacts.
+3. **Qualification** boots the exact target kernel and exercises load/unload,
+   HID, control, full-duplex audio and failure cleanup. Stable eligibility is a
+   recorded result tied to source revision and artifact hashes.
+4. **Release** is manual/tagged and protected. It rebuilds from the clean tag,
+   requires build and qualification gates, signs manifests and a new stable
+   index with the protected key, then publishes immutable release assets. Pull
+   request artifacts are never promoted by a signing job.
+
+The main repository CI tests Rust and both shared front ends on every change.
+Release jobs build Decky, portable userspace archives and distribution packages
+from a clean tag, generate checksums/SBOM/provenance and publish them only after
+tests. Kernel objects are rejected from every main-repository package.
+
+Actions are pinned by commit SHA and have minimum permissions. Signing secrets
+exist only in a protected release environment; fork/PR workflows cannot read
+them. Scheduled discovery gets read-only contents plus the narrow permission
+needed to open its target-lock PR.
+
+## UI contract
+
+Decky and desktop render the same shared components and translations. The
+lifecycle area is grouped separately from controller and audio tuning:
+
+- **System**: provider, running kernel, manager/userspace version and update
+  status;
+- **Kernel module**: installed/loaded/health state, signed source, Install,
+  Build locally, Retry and Remove actions as allowed by status;
+- **Startup**: `startup`, `controller` and `manual` segmented choice;
+- **Job details**: deterministic phases, progress, cancellation when safe and a
+  persistent failure reason;
+- **Advanced diagnostics**: Secure Boot/lockdown, cache/manifest identifiers,
+  container/header readiness and exportable redacted logs.
+
+Destructive or expensive actions require confirmation. Buttons are disabled
+from manager-provided capabilities, not optimistic front-end guesses. Chinese
+and English must have identical keys and controls; layout tests cover both.
+
+## Acceptance gates
+
+A fresh-install release is complete only when all of these pass:
+
+1. On supported SteamOS with an exact prebuilt, installing either Decky or the
+   normal package reaches a healthy native USB device without a terminal.
+2. With no prebuilt, both front ends explain the mismatch and offer the same
+   explicit local build; cancelling makes no persistent system change.
+3. After a SteamOS kernel update, an old module is never loaded. A newly
+   available exact module is fetched/installed and a failed candidate is
+   quarantined without affecting boot.
+4. Offline boot with a valid known-good cache works; offline boot without one
+   remains healthy and reports what is missing.
+5. A corrupt download, bad signature, rollback index, wrong vermagic, Secure
+   Boot rejection, failed health check and simulated crash each fail closed.
+6. Start, controller-event and manual policies behave as documented across
+   reboot and controller reconnect.
+7. Decky and desktop expose the same actions and Chinese/English content.
+8. Uninstall removes only project-owned services/rules/runtime objects; purge
+   additionally removes cache/state. No foreign USB/audio/module object moves.
+9. At least one non-SteamOS provider passes the same manager contract before
+   generic Linux support is advertised as stable.
+
+## Correction progress
+
+Status values are `done`, `partial`, `in progress`, `not started` and `blocked`.
+They describe tested code in the repositories, not intent.
+
+| ID | Deliverable | Status | Evidence / next condition |
+| --- | --- | --- | --- |
+| D01 | Separate main/kernel repository boundary | done | CI rejects kernel objects in main; pinned kernel builder exists |
+| D02 | Authoritative delivery and threat-model document | done | this document |
+| D03 | Exact target/ABI/manifest/index validation | done | `ds5-kernel-manager` unit tests |
+| D04 | Atomic pending/LKG/quarantine/index state | done | schema-3 locked state tests |
+| D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
+| D06 | Generic platform and provider probe | not started | typed probe plus SteamOS fixture tests |
+| D07 | Always-available manager service and protocol | not started | root broker/socket tests without modules present |
+| D08 | Bounded signed metadata/artifact fetch | not started | hostile HTTP and interruption tests |
+| D09 | Safe decompression and independent module inspection | not started | size/symlink/modinfo fixture tests |
+| D10 | Privileged load, health, unload and rollback | not started | exact-kernel VM plus injected failures |
+| D11 | Startup/controller/manual policy | not started | reboot/reconnect policy tests; default startup |
+| D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
+| D13 | Shared lifecycle UI in Chinese and English | not started | parity, layout and action-state tests |
+| D14 | SteamOS Decky bootstrap/install/uninstall | not started | fresh SteamOS acceptance |
+| D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
+| D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
+| D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |
+| D18 | Main userspace/package releases | not started | tagged Decky and Linux artifacts without `.ko` |
+| D19 | Secure Boot/lockdown behavior | not started | detection and fail-closed UI acceptance |
+| D20 | Cross-distribution provider contract | in progress | architecture fixed here; code and second provider pending |
+
+Implementation proceeds by these IDs. A commit that changes a status must add
+or update the corresponding automated evidence; otherwise the status stays
+unchanged.

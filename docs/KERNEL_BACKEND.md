@@ -1,5 +1,9 @@
 # Kernel backend consumer contract
 
+This file defines bundle validation details. The complete install/update
+lifecycle, privilege boundary, distribution providers and current correction
+status are authoritative in [`DELIVERY_ARCHITECTURE.md`](DELIVERY_ARCHITECTURE.md).
+
 ## Boundary
 
 The separate `ds5bridge-kernel` repository owns module source, exact-kernel

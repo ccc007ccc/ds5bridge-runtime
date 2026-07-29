@@ -32,6 +32,12 @@ compatibility; headset insertion/routing; subjective microphone quality and
 latency; release signing; and installer/update integration. See
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for the current gates.
 
+The installation, update, privilege and cross-distribution design, including
+an honest per-item implementation status, is maintained in
+[`docs/DELIVERY_ARCHITECTURE.md`](docs/DELIVERY_ARCHITECTURE.md). Runtime feature
+qualification and product delivery are separate gates; passing one does not
+imply the other is complete.
+
 ## Repository boundary
 
 This repository owns:
@@ -87,6 +93,8 @@ repository. Do not install host headers or DKMS into SteamOS for this project.
 - [`docs/SPEC.md`](docs/SPEC.md) — product contract and acceptance criteria
 - [`docs/KERNEL_BACKEND.md`](docs/KERNEL_BACKEND.md) — module-consumer trust
   contract
+- [`docs/DELIVERY_ARCHITECTURE.md`](docs/DELIVERY_ARCHITECTURE.md) — install,
+  update, privilege, packaging and distribution-provider architecture
 - [`docs/NATIVE_USB_BASELINE.md`](docs/NATIVE_USB_BASELINE.md) — measured wired
   DualSense baseline
 - [`docs/modules/`](docs/modules/) — focused implementation notes

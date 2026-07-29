@@ -3,6 +3,11 @@
 This file records the remaining gates for the single native USB backend. It is
 not a list of alternate implementations.
 
+Packaging, installation, update, privilege and cross-distribution work is
+tracked in the progress table in
+[`DELIVERY_ARCHITECTURE.md`](DELIVERY_ARCHITECTURE.md). That document is the
+source of truth for product delivery status.
+
 ## Repository layout
 
 ### Main repository: `ds5bridge`
