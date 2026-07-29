@@ -453,7 +453,7 @@ They describe tested code in the repositories, not intent.
 | D01 | Separate main/kernel repository boundary | done | CI rejects kernel objects in main; pinned kernel builder exists |
 | D02 | Authoritative delivery and threat-model document | done | this document |
 | D03 | Exact target/ABI/manifest/index validation | done | `ds5-kernel-manager` unit tests |
-| D04 | Atomic pending/LKG/quarantine/index/ownership state | done | schema-4 locked state and boot-recovery tests |
+| D04 | Atomic selection/pending/LKG/quarantine/index/ownership state | done | schema-5 locked state, exact-candidate and boot-recovery tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available lifecycle service and protocol | done | protocol-8 socket/status/ownership/policy tests run without project modules or a controller |

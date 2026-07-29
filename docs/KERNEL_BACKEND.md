@@ -72,11 +72,12 @@ Unknown schemas, keys and ABIs fail closed. Matching a version prefix or using
 
 The manager state will live below `/var/lib/ds5bridge/kernel/state/`, outside the
 immutable SteamOS image. `ds5-kernel-manager` already provides an atomic,
-mode-`0600` schema-4 state write, an exclusive read-modify-write lock and these
+mode-`0600` schema-5 state write, an exclusive read-modify-write lock and these
 transitions:
 
 ```text
-candidate selected
+candidate installed and explicitly selected
+  -> persist selected {target, manifest_sha256, origin}
   -> persist pending {boot_id, kernel_release, manifest_sha256}
   -> privileged load + native-backend health check
        success: move pending to last_known_good and loaded_attempt
@@ -89,6 +90,12 @@ next boot
   -> clear stale loaded_attempt ownership but retain last_known_good
 ```
 
+A selected candidate is an exact immutable cache entry, not a health claim. It
+may be a newly installed update while an older last-known-good bundle remains
+loaded. Startup policy considers only the exact compatible last-known-good;
+manual and controller-event jobs may try the explicit selection. No policy
+enumerates cache directories or chooses a file by timestamp.
+
 A pending attempt from the current boot is not silently replaced. The process
 must determine whether the complete bundle is healthy and explicitly complete
 or fail the attempt. Quarantine is keyed by the exact manifest SHA-256. Because
@@ -96,7 +103,7 @@ that signed manifest contains both module hashes, changing either module creates
 a distinct candidate while the failed pair remains blocked.
 
 Restart recovery is read-only until a lifecycle job takes an explicit action.
-It accepts only the current boot and complete kernel release from schema-4
+It accepts only the current boot and complete kernel release from schema-5
 ownership, then revalidates the corresponding content-addressed cache entry.
 It never adopts a module merely because a sysfs name, ABI or version resembles
 the contract.
@@ -105,16 +112,16 @@ Every mutation uses `update_state`, which holds `.state.json.lock` from the
 initial read through the durable atomic rename. Locking only the final write is
 insufficient: two package frontends could otherwise validate the same old state
 and silently discard one another's pending attempt, quarantine or index
-checkpoint. State schema 4 also separates current-boot module ownership from
-historical last-known-good status; earlier state schemas are rejected rather
-than guessed or partially migrated.
+checkpoint. State schema 5 separately records explicit selection, current-boot
+module ownership and historical last-known-good status; earlier state schemas
+are rejected rather than guessed or partially migrated.
 
 ## Current closed gates
 
 The schema-2 bundle verifier, exact-target selector, bounded dual-hash zstd
 preparation, independent ELF `.modinfo` checks, immutable content-addressed
-cache, bounded fixed-origin HTTPS acquisition and schema-4 state machine are
-implemented and unit tested. The schema-4 state machine prevents overlapping
+cache, bounded fixed-origin HTTPS acquisition and schema-5 state machine are
+implemented and unit tested. The schema-5 state machine prevents overlapping
 load attempts and retains exact ownership across a daemon restart.
 Schema-1 single-module metadata cannot be
 reinterpreted as a bundle. A transaction-wide state lock now covers pending,

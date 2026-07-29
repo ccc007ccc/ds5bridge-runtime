@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 pub const EMBEDDED_CONTRACT_JSON: &str = include_str!("../../../config/kernel-contract.json");
 pub const CONTRACT_SCHEMA: u32 = 2;
-pub const STATE_SCHEMA: u32 = 4;
+pub const STATE_SCHEMA: u32 = 5;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +261,14 @@ pub struct Attempt {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct SelectedCandidate {
+    pub target: Target,
+    pub manifest_sha256: String,
+    pub origin: ArtifactOrigin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct QuarantineEntry {
     pub kernel_release: String,
     pub reason: String,
@@ -278,6 +286,7 @@ pub struct IndexCheckpoint {
 pub struct ManagerState {
     pub schema: u32,
     pub accepted_index: Option<IndexCheckpoint>,
+    pub selected_candidate: Option<SelectedCandidate>,
     pub last_known_good: Option<Attempt>,
     pub pending_attempt: Option<Attempt>,
     pub loaded_attempt: Option<Attempt>,
@@ -289,6 +298,7 @@ impl Default for ManagerState {
         Self {
             schema: STATE_SCHEMA,
             accepted_index: None,
+            selected_candidate: None,
             last_known_good: None,
             pending_attempt: None,
             loaded_attempt: None,
@@ -433,6 +443,8 @@ pub enum Error {
     AttemptMismatch,
     #[error("loaded bundle ownership does not match the requested operation")]
     LoadedAttemptMismatch,
+    #[error("selected bundle does not match the requested operation")]
+    SelectedCandidateMismatch,
     #[error("state I/O at {path}: {source}")]
     StateIo {
         path: PathBuf,
@@ -1133,6 +1145,22 @@ impl ManagerState {
             }
             require_hash("state.accepted_index.sha256", &index.sha256)?;
         }
+        if let Some(selected) = &self.selected_candidate {
+            if selected.target.architecture.is_empty() {
+                return Err(Error::EmptyStateField(
+                    "selected_candidate.target.architecture",
+                ));
+            }
+            if selected.target.kernel_release.is_empty() {
+                return Err(Error::EmptyStateField(
+                    "selected_candidate.target.kernel_release",
+                ));
+            }
+            require_hash(
+                "state.selected_candidate.manifest_sha256",
+                &selected.manifest_sha256,
+            )?;
+        }
         for attempt in self
             .last_known_good
             .iter()
@@ -1165,11 +1193,65 @@ impl ManagerState {
         {
             return Err(Error::InvalidStateInvariant);
         }
+        if self
+            .selected_candidate
+            .as_ref()
+            .is_some_and(|selected| self.quarantine.contains_key(&selected.manifest_sha256))
+        {
+            return Err(Error::InvalidStateInvariant);
+        }
         if self.loaded_attempt.is_some()
             && (self.loaded_attempt != self.last_known_good || self.pending_attempt.is_some())
         {
             return Err(Error::InvalidStateInvariant);
         }
+        Ok(())
+    }
+
+    /// Persist the exact immutable cache entry chosen by an install job. This
+    /// is deliberately separate from last-known-good: a newly downloaded
+    /// update is not eligible for automatic startup until it passes health.
+    pub fn select_candidate(&mut self, bundle: &ValidatedBundle) -> Result<()> {
+        self.validate()?;
+        if self.pending_attempt.is_some() {
+            return Err(Error::PendingAttempt);
+        }
+        if bundle.architecture.is_empty() {
+            return Err(Error::EmptyStateField(
+                "selected_candidate.target.architecture",
+            ));
+        }
+        if bundle.kernel_release.is_empty() {
+            return Err(Error::EmptyStateField(
+                "selected_candidate.target.kernel_release",
+            ));
+        }
+        require_hash(
+            "selected_candidate.manifest_sha256",
+            &bundle.manifest_sha256,
+        )?;
+        if self.quarantine.contains_key(&bundle.manifest_sha256) {
+            return Err(Error::Quarantined(bundle.manifest_sha256.clone()));
+        }
+        self.selected_candidate = Some(SelectedCandidate {
+            target: Target {
+                architecture: bundle.architecture.clone(),
+                kernel_release: bundle.kernel_release.clone(),
+            },
+            manifest_sha256: bundle.manifest_sha256.clone(),
+            origin: bundle.origin,
+        });
+        Ok(())
+    }
+
+    /// Clear only the selection observed by the caller, so a stale UI action
+    /// cannot discard a newer candidate selected by another frontend.
+    pub fn clear_selected_candidate(&mut self, selected: &SelectedCandidate) -> Result<()> {
+        self.validate()?;
+        if self.selected_candidate.as_ref() != Some(selected) {
+            return Err(Error::SelectedCandidateMismatch);
+        }
+        self.selected_candidate = None;
         Ok(())
     }
 
@@ -1275,6 +1357,13 @@ impl ManagerState {
         if self.loaded_attempt.as_ref() != Some(attempt) {
             return Err(Error::LoadedAttemptMismatch);
         }
+        if self
+            .selected_candidate
+            .as_ref()
+            .is_some_and(|selected| selected.manifest_sha256 == attempt.manifest_sha256)
+        {
+            self.selected_candidate = None;
+        }
         self.loaded_attempt = None;
         self.last_known_good = None;
         self.quarantine.insert(
@@ -1296,6 +1385,13 @@ impl ManagerState {
         let Some(attempt) = self.pending_attempt.take() else {
             return Ok(false);
         };
+        if self
+            .selected_candidate
+            .as_ref()
+            .is_some_and(|selected| selected.manifest_sha256 == attempt.manifest_sha256)
+        {
+            self.selected_candidate = None;
+        }
         if self
             .last_known_good
             .as_ref()
@@ -2295,6 +2391,162 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
+    fn selected_candidate_records_exact_target_hash_and_origin() {
+        let bundle = validate_test_manifest(&manifest(8)).unwrap();
+        let mut state = ManagerState::default();
+
+        state.select_candidate(&bundle).unwrap();
+
+        assert_eq!(
+            state.selected_candidate,
+            Some(SelectedCandidate {
+                target: target(),
+                manifest_sha256: HASH_A.into(),
+                origin: ArtifactOrigin::SignedRelease,
+            })
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn pending_attempt_blocks_candidate_reselection() {
+        let mut state = ManagerState::default();
+        state.begin_attempt(attempt("boot-a")).unwrap();
+
+        assert!(matches!(
+            state.select_candidate(&validate_test_manifest(&manifest(8)).unwrap()),
+            Err(Error::PendingAttempt)
+        ));
+        assert!(state.selected_candidate.is_none());
+    }
+
+    #[test]
+    fn new_selection_can_coexist_with_loaded_known_good() {
+        let mut state = ManagerState::default();
+        let active = attempt("boot-a");
+        state.begin_attempt(active.clone()).unwrap();
+        state.complete_attempt(&active).unwrap();
+
+        let mut update = validate_test_manifest(&manifest(8)).unwrap();
+        update.manifest_sha256 = HASH_B.into();
+        update.origin = ArtifactOrigin::ExplicitLocalBuild;
+        state.select_candidate(&update).unwrap();
+
+        assert_eq!(state.last_known_good, Some(active.clone()));
+        assert_eq!(state.loaded_attempt, Some(active));
+        assert_eq!(
+            state.selected_candidate,
+            Some(SelectedCandidate {
+                target: target(),
+                manifest_sha256: HASH_B.into(),
+                origin: ArtifactOrigin::ExplicitLocalBuild,
+            })
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn stale_clear_cannot_discard_a_newer_selection() {
+        let mut state = ManagerState::default();
+        let mut bundle = validate_test_manifest(&manifest(8)).unwrap();
+        state.select_candidate(&bundle).unwrap();
+        let stale = state.selected_candidate.clone().unwrap();
+
+        bundle.manifest_sha256 = HASH_B.into();
+        state.select_candidate(&bundle).unwrap();
+        assert!(matches!(
+            state.clear_selected_candidate(&stale),
+            Err(Error::SelectedCandidateMismatch)
+        ));
+        assert_eq!(
+            state.selected_candidate.as_ref().unwrap().manifest_sha256,
+            HASH_B
+        );
+
+        let current = state.selected_candidate.clone().unwrap();
+        state.clear_selected_candidate(&current).unwrap();
+        assert!(state.selected_candidate.is_none());
+    }
+
+    #[test]
+    fn quarantined_bytes_cannot_be_selected() {
+        let mut state = ManagerState::default();
+        state.quarantine.insert(
+            HASH_A.into(),
+            QuarantineEntry {
+                kernel_release: RELEASE.into(),
+                reason: "failed qualification".into(),
+            },
+        );
+
+        assert!(matches!(
+            state.select_candidate(&validate_test_manifest(&manifest(8)).unwrap()),
+            Err(Error::Quarantined(hash)) if hash == HASH_A
+        ));
+        assert!(state.selected_candidate.is_none());
+    }
+
+    #[test]
+    fn quarantine_clears_only_a_matching_selection() {
+        let bundle = validate_test_manifest(&manifest(8)).unwrap();
+        let mut pending = ManagerState::default();
+        pending.select_candidate(&bundle).unwrap();
+        pending.begin_attempt(attempt("boot-a")).unwrap();
+        pending.fail_pending("health failed").unwrap();
+        assert!(pending.selected_candidate.is_none());
+
+        let mut loaded = ManagerState::default();
+        let active = attempt("boot-a");
+        loaded.begin_attempt(active.clone()).unwrap();
+        loaded.complete_attempt(&active).unwrap();
+        let mut update = bundle.clone();
+        update.manifest_sha256 = HASH_B.into();
+        loaded.select_candidate(&update).unwrap();
+        loaded.fail_loaded(&active, "runtime failed").unwrap();
+        assert_eq!(
+            loaded
+                .selected_candidate
+                .as_ref()
+                .map(|selected| selected.manifest_sha256.as_str()),
+            Some(HASH_B)
+        );
+
+        let mut matching_loaded = ManagerState::default();
+        let active = attempt("boot-a");
+        matching_loaded.begin_attempt(active.clone()).unwrap();
+        matching_loaded.complete_attempt(&active).unwrap();
+        matching_loaded.select_candidate(&bundle).unwrap();
+        matching_loaded
+            .fail_loaded(&active, "runtime failed")
+            .unwrap();
+        assert!(matching_loaded.selected_candidate.is_none());
+    }
+
+    #[test]
+    fn persisted_selection_cannot_reference_quarantined_bytes() {
+        let mut state = ManagerState {
+            selected_candidate: Some(SelectedCandidate {
+                target: target(),
+                manifest_sha256: HASH_A.into(),
+                origin: ArtifactOrigin::SignedRelease,
+            }),
+            ..ManagerState::default()
+        };
+        state.quarantine.insert(
+            HASH_A.into(),
+            QuarantineEntry {
+                kernel_release: RELEASE.into(),
+                reason: "failed qualification".into(),
+            },
+        );
+
+        assert!(matches!(
+            state.validate(),
+            Err(Error::InvalidStateInvariant)
+        ));
+    }
+
+    #[test]
     fn invalid_attempt_is_rejected_before_it_enters_state() {
         let mut state = ManagerState::default();
         let mut invalid = attempt("");
@@ -2362,10 +2614,14 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         let attempt = attempt("boot-a");
         state.begin_attempt(attempt.clone()).unwrap();
         state.complete_attempt(&attempt).unwrap();
+        state
+            .select_candidate(&validate_test_manifest(&manifest(8)).unwrap())
+            .unwrap();
 
         state.clear_loaded(&attempt).unwrap();
         assert!(state.loaded_attempt.is_none());
         assert_eq!(state.last_known_good, Some(attempt.clone()));
+        assert!(state.selected_candidate.is_some());
         assert!(matches!(
             state.clear_loaded(&attempt),
             Err(Error::LoadedAttemptMismatch)
@@ -2482,15 +2738,16 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
-    fn state_schema_four_records_module_ownership_and_index_checkpoint() {
+    fn state_schema_five_records_selection_ownership_and_index_checkpoint() {
         let state = ManagerState::default();
-        assert_eq!(state.schema, 4);
+        assert_eq!(state.schema, 5);
+        assert!(state.selected_candidate.is_none());
         assert!(state.loaded_attempt.is_none());
 
         let mut previous = serde_json::to_value(&state).unwrap();
-        previous["schema"] = serde_json::json!(3);
+        previous["schema"] = serde_json::json!(4);
         let previous: ManagerState = serde_json::from_value(previous).unwrap();
-        assert!(matches!(previous.validate(), Err(Error::StateSchema(3))));
+        assert!(matches!(previous.validate(), Err(Error::StateSchema(4))));
     }
 
     #[test]
