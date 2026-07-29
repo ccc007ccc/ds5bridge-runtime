@@ -9,10 +9,10 @@ elsewhere.
 
 The product is **not yet installable end to end**. Exact-target metadata,
 crash-loop state, host/runtime inspection, lifecycle status, verified artifact
-preparation/cache and the shared UI exist, but fetching, privileged loading,
-package integration and release signing do not. The progress table at the end
-of this document is part of the architecture: an item is not treated as
-implemented until its acceptance test passes.
+acquisition/preparation/cache and the shared UI exist, but lifecycle job
+orchestration, privileged loading, package integration and release signing do
+not. The progress table at the end of this document is part of the architecture:
+an item is not treated as implemented until its acceptance test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -161,6 +161,18 @@ fetch the signed stable index with strict timeouts, response-size limits and a
 bounded redirect policy.
 Fetching metadata is safe to do automatically; installing or locally building
 is not.
+
+The acquisition library constructs URLs only from the embedded `owner/repo`
+and signed safe asset names. It disables automatic redirects, compression and
+environment proxies. Every redirect is resolved and checked before connecting;
+production permits HTTPS on the default port only, with an exact allowlist for
+GitHub and its release-asset hosts, and at most four hops. Global per-asset
+deadlines include DNS, TLS, redirects and body reads. Index, manifest and
+signature bodies have independent limits. Module bodies stream into new
+mode-`0600` files while checking advertised length, actual length and SHA-256;
+timeout, truncation, growth, hash failure or failure of either module removes
+the whole attempted pair. Public fetch APIs return a signature-verified index
+or contract-validated bundle rather than unverified metadata bytes.
 
 For a prebuilt bundle the manager performs, in order:
 
@@ -375,7 +387,7 @@ They describe tested code in the repositories, not intent.
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
-| D08 | Bounded signed metadata/artifact fetch | not started | hostile HTTP and interruption tests |
+| D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
 | D10 | Privileged load, health, unload and rollback | not started | exact-kernel VM plus injected failures |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |

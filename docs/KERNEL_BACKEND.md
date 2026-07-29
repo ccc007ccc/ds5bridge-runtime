@@ -104,11 +104,12 @@ state schemas are rejected rather than guessed or partially migrated.
 
 The schema-2 bundle verifier, exact-target selector, bounded dual-hash zstd
 preparation, independent ELF `.modinfo` checks, immutable content-addressed
-cache and schema-3 state machine are implemented and unit tested. Schema-1
-single-module metadata cannot be reinterpreted as a bundle. Network fetching,
-production public keys, `finit_module`, health checks and package/service
-integration are intentionally absent. With no trusted key in the embedded
-contract, remote module loading is impossible rather than implicitly insecure.
+cache, bounded fixed-origin HTTPS acquisition and schema-3 state machine are
+implemented and unit tested. Schema-1 single-module metadata cannot be
+reinterpreted as a bundle. Production public keys, lifecycle job orchestration,
+`finit_module`, health checks and package/service integration are intentionally
+absent. With no trusted key in the embedded contract, remote module loading is
+impossible rather than implicitly insecure.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

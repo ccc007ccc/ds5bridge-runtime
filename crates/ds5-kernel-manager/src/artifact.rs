@@ -275,7 +275,7 @@ pub fn prepare_bundle(
     Ok(prepared)
 }
 
-fn validate_receipt_bundle(
+pub(crate) fn validate_receipt_bundle(
     bundle: &ValidatedBundle,
     contract: &Contract,
     target: &Target,
