@@ -19,7 +19,7 @@ fn usage() {
     eprintln!(
         "usage:\n  \
 ds5-functionfs-fixture serve --root PATH --ready-file PATH\n  \
-ds5-functionfs-fixture exercise --root PATH --host PATH [--reports N]"
+ds5-functionfs-fixture exercise --root PATH --host PATH [--reports N] [--input-mode fixed|realtime]"
     );
 }
 
@@ -47,6 +47,24 @@ fn optional_usize(args: &[String], name: &str, default: usize) -> Result<usize> 
         bail!("{name} must be positive");
     }
     Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputMode {
+    Fixed,
+    Realtime,
+}
+
+fn input_mode(args: &[String]) -> Result<InputMode> {
+    let Some(position) = args.iter().position(|argument| argument == "--input-mode") else {
+        return Ok(InputMode::Fixed);
+    };
+    match args.get(position + 1).map(String::as_str) {
+        Some("fixed") => Ok(InputMode::Fixed),
+        Some("realtime") => Ok(InputMode::Realtime),
+        Some(value) => bail!("invalid --input-mode: {value}"),
+        None => bail!("missing value after --input-mode"),
+    }
 }
 
 fn fixture_feature(id: u8, length: usize) -> Vec<u8> {
@@ -153,6 +171,17 @@ fn read_host_report(host: &mut HidRaw, expected: &[u8]) -> Result<()> {
     bail!("host did not receive an interrupt-IN report within two seconds")
 }
 
+fn require_no_host_report(host: &mut HidRaw) -> Result<()> {
+    let mut buffer = [0u8; INPUT_REPORT_LENGTH];
+    if let Some(length) = host.read_report_within(&mut buffer, Duration::from_millis(20))? {
+        bail!(
+            "realtime HID input repeated a report without a fresh FunctionFS write: id 0x{:02x}/{length} bytes",
+            buffer[0]
+        );
+    }
+    Ok(())
+}
+
 fn read_gadget_report(output: &mut FunctionFsOutput, expected: &[u8]) -> Result<()> {
     let mut buffer = [0u8; INPUT_REPORT_LENGTH];
     for _ in 0..20 {
@@ -169,7 +198,7 @@ fn read_gadget_report(output: &mut FunctionFsOutput, expected: &[u8]) -> Result<
     bail!("gadget did not receive an interrupt-OUT report within two seconds")
 }
 
-fn exercise(root: &Path, host_path: &Path, reports: usize) -> Result<()> {
+fn exercise(root: &Path, host_path: &Path, reports: usize, input_mode: InputMode) -> Result<()> {
     let mut input = FunctionFsInput::open(&root.join("ep84"))?;
     let mut output = FunctionFsOutput::open(&root.join("ep03"))?;
     let mut host = HidRaw::open(host_path)?;
@@ -184,6 +213,22 @@ fn exercise(root: &Path, host_path: &Path, reports: usize) -> Result<()> {
         bail!("fixture feature report 0x{FEATURE_REPORT_ID:02x} differs");
     }
 
+    if input_mode == InputMode::Realtime {
+        let first = fixture_report::<INPUT_REPORT_LENGTH>(0x01, u32::MAX - 1);
+        let second = fixture_report::<INPUT_REPORT_LENGTH>(0x01, u32::MAX);
+        input
+            .write_report(&first)
+            .context("gadget realtime burst first report failed")?;
+        input
+            .write_report(&second)
+            .context("gadget realtime burst second report failed")?;
+        read_host_report(&mut host, &first)
+            .context("realtime burst lost or reordered first report")?;
+        read_host_report(&mut host, &second)
+            .context("realtime burst lost or reordered second report")?;
+        require_no_host_report(&mut host).context("realtime burst produced a duplicate")?;
+    }
+
     for sequence in 0..reports as u32 {
         let report = fixture_report::<INPUT_REPORT_LENGTH>(0x01, sequence);
         input
@@ -191,8 +236,12 @@ fn exercise(root: &Path, host_path: &Path, reports: usize) -> Result<()> {
             .with_context(|| format!("gadget interrupt IN sequence {sequence} failed"))?;
         read_host_report(&mut host, &report)
             .with_context(|| format!("host interrupt IN sequence {sequence} failed"))?;
-        read_host_report(&mut host, &report)
-            .with_context(|| format!("host did not retain interrupt IN sequence {sequence}"))?;
+        match input_mode {
+            InputMode::Fixed => read_host_report(&mut host, &report)
+                .with_context(|| format!("host did not retain interrupt IN sequence {sequence}"))?,
+            InputMode::Realtime => require_no_host_report(&mut host)
+                .with_context(|| format!("host repeated realtime sequence {sequence}"))?,
+        }
 
         let report = fixture_report::<OUTPUT_REPORT_LENGTH>(0x02, sequence);
         std::thread::scope(|scope| -> Result<()> {
@@ -211,7 +260,7 @@ fn exercise(root: &Path, host_path: &Path, reports: usize) -> Result<()> {
     }
 
     println!(
-        "feature 0x{FEATURE_REPORT_ID:02x} and {reports} native HID report pairs with retained input state passed"
+        "feature 0x{FEATURE_REPORT_ID:02x} and {reports} native HID report pairs passed in {input_mode:?} mode"
     );
     Ok(())
 }
@@ -232,6 +281,7 @@ fn main() -> Result<()> {
             Path::new(&value_after(&args, "--root")?),
             Path::new(&value_after(&args, "--host")?),
             optional_usize(&args, "--reports", 64)?,
+            input_mode(&args)?,
         ),
         _ => {
             usage();

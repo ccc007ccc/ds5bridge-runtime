@@ -15,7 +15,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import {
   type AudioStatus,
   type AudioTrimChannel,
-  type HidPollHz,
+  type HidPollMode,
   type InputStatus,
   burstExplanation,
   burstShare,
@@ -487,12 +487,12 @@ function RangeSetting({
 export function InputSection({
   input,
   busy = false,
-  onPollHz,
+  onPollMode,
   tokens = defaultTokens,
 }: Themed & {
   input: InputStatus;
   busy?: boolean;
-  onPollHz: (hz: HidPollHz) => void;
+  onPollMode: (mode: HidPollMode) => void;
 }) {
   return (
     <Section title={t("section.input")} tokens={tokens}>
@@ -502,24 +502,25 @@ export function InputSection({
         aria-label={t("input.polling")}
         style={{
           display: "grid",
-          gridTemplateColumns: `repeat(${input.poll_hz_choices.length}, minmax(0, 1fr))`,
+          gridTemplateColumns: `repeat(${input.poll_mode_choices.length}, minmax(0, 1fr))`,
           gap: 2,
           padding: 2,
           borderRadius: tokens.radius,
           background: tokens.surfaceRaised,
         }}
       >
-        {input.poll_hz_choices.map((hz) => {
-          const selected = input.poll_hz === hz;
+        {input.poll_mode_choices.map((mode) => {
+          const selected = input.poll_mode === mode;
+          const realtime = mode === "realtime";
           return (
             <button
-              key={hz}
+              key={mode}
               type="button"
               role="radio"
               aria-checked={selected}
-              data-testid={`input-poll-${hz}`}
+              data-testid={`input-poll-${mode}`}
               disabled={busy}
-              onClick={() => onPollHz(hz)}
+              onClick={() => onPollMode(mode)}
               style={{
                 minWidth: 0,
                 minHeight: 48,
@@ -534,9 +535,13 @@ export function InputSection({
                 lineHeight: 1.25,
               }}
             >
-              <span style={{ display: "block" }}>{hz} Hz</span>
+              <span style={{ display: "block" }}>
+                {realtime ? t("input.realtime") : `${mode} Hz`}
+              </span>
               <span style={{ display: "block", fontSize: tokens.fontSize * 0.72 }}>
-                {(1000 / hz).toFixed(0)} ms
+                {realtime
+                  ? t("input.freshOnly")
+                  : t("input.fixedInterval", { milliseconds: (1000 / Number(mode)).toFixed(0) })}
               </span>
             </button>
           );
@@ -807,7 +812,12 @@ export function Diagnostics({
     [t("diagnostics.state"), status.state],
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(daemonVersion)],
-    [t("diagnostics.pollHz"), `${status.input.poll_hz} Hz`],
+    [
+      t("diagnostics.pollMode"),
+      status.input.poll_mode === "realtime"
+        ? t("input.realtime")
+        : `${status.input.poll_mode} Hz`,
+    ],
     [t("diagnostics.audioBuffer"), String(status.audio.buffer_len)],
     [t("diagnostics.audioInterval"), `${status.audio.interval_us} us`],
   ];

@@ -19,7 +19,7 @@ import {
   type Status,
   type Telemetry,
   type AudioTrimUpdate,
-  type HidPollHz,
+  type HidPollMode,
 } from "./types.js";
 
 /** A byte pipe to the daemon. Line-oriented, because the protocol is. */
@@ -139,8 +139,8 @@ export class BridgeClient {
     return this.request<Status>("status");
   }
 
-  setInputPoll(hz: HidPollHz): Promise<Status> {
-    return this.request<Status>("input.poll", { hz });
+  setInputPoll(mode: HidPollMode): Promise<Status> {
+    return this.request<Status>("input.poll", { mode });
   }
 
   setAudio(options: { speaker?: boolean; mic?: boolean }): Promise<Status> {

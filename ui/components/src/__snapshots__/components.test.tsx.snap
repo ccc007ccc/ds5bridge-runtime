@@ -17,7 +17,7 @@ exports[`every component renders in both shells > decky: diagnostics 1`] = `
       state           bridged
 connection      connected
 protocol        1
-USB poll rate   1000 Hz
+USB input mode  Realtime
 audio buffer    96
 audio interval  21333 us
 controller      a0:fa:9c:35:29:6f
@@ -277,7 +277,7 @@ exports[`every component renders in both shells > desktop: diagnostics 1`] = `
       state           bridged
 connection      connected
 protocol        1
-USB poll rate   1000 Hz
+USB input mode  Realtime
 audio buffer    96
 audio interval  21333 us
 controller      a0:fa:9c:35:29:6f
@@ -747,7 +747,7 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
         状态              bridged
 连接              connected
 协议版本            1
-USB 轮询率         1000 Hz
+USB 输入模式        实时
 音频缓冲            96
 音频间隔            21333 us
 手柄地址            a0:fa:9c:35:29:6f

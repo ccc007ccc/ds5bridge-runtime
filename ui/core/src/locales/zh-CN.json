@@ -39,7 +39,10 @@
   },
   "input": {
     "polling": "USB 轮询",
-    "pollingHint": "更高挡位可降低主机接收延迟；蓝牙报告始终按实际到达速度读取。"
+    "pollingHint": "250/500 Hz 会按固定周期重复最新状态；实时档只转发每个新蓝牙报告，延迟最低。",
+    "realtime": "实时",
+    "freshOnly": "仅新帧",
+    "fixedInterval": "{milliseconds} 毫秒"
   },
   "reading": {
     "rate": "回报率",
@@ -102,7 +105,7 @@
     "speakerFrames": "扬声器帧",
     "micDecoded": "麦克风解码",
     "audioErrors": "音频错误",
-    "pollHz": "USB 轮询率",
+    "pollMode": "USB 输入模式",
     "audioBuffer": "音频缓冲",
     "audioInterval": "音频间隔"
   },

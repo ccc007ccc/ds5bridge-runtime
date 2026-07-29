@@ -16,7 +16,7 @@ use ds5_telemetry::{LinkQuality, Snapshot};
 /// The daemon and the plugin are packaged separately and updated independently,
 /// so a front end must be able to recognise a daemon it cannot talk to and say
 /// so, rather than rendering a panel full of blanks.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Fastest telemetry a client can subscribe to.
 ///
@@ -124,15 +124,15 @@ pub struct Status {
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct InputStatus {
-    pub poll_hz: u32,
-    pub poll_hz_choices: [u32; 3],
+    pub poll_mode: &'static str,
+    pub poll_mode_choices: [&'static str; 3],
 }
 
 impl InputStatus {
-    pub fn from_hz(poll_hz: u32) -> Self {
+    pub fn from_mode(mode: ds5_bridge::HidPollMode) -> Self {
         Self {
-            poll_hz,
-            poll_hz_choices: ds5_bridge::HID_POLL_HZ_CHOICES,
+            poll_mode: mode.as_str(),
+            poll_mode_choices: ds5_bridge::HID_POLL_MODE_CHOICES.map(|mode| mode.as_str()),
         }
     }
 }
@@ -345,7 +345,7 @@ mod tests {
         let value = serde_json::to_value(Status::from_state(
             &State::NoController,
             None,
-            InputStatus::from_hz(ds5_bridge::DEFAULT_HID_POLL_HZ),
+            InputStatus::from_mode(ds5_bridge::DEFAULT_HID_POLL_MODE),
             AudioStatus::from_state(&audio_state()),
         ))
         .unwrap();
@@ -362,7 +362,7 @@ mod tests {
         let value = serde_json::to_value(Status::from_state(
             &state,
             None,
-            InputStatus::from_hz(ds5_bridge::DEFAULT_HID_POLL_HZ),
+            InputStatus::from_mode(ds5_bridge::DEFAULT_HID_POLL_MODE),
             AudioStatus::from_state(&audio_state()),
         ))
         .unwrap();

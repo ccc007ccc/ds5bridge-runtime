@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ds5_gadget_hid::functionfs::{FunctionFsHid, FunctionFsInput, FunctionFsOutput};
-use ds5_usb::{UsbIdentity, NATIVE_IDENTITY, STAGE8_TEST_IDENTITY};
+use ds5_usb::{HidPollMode, UsbIdentity, NATIVE_IDENTITY, STAGE8_TEST_IDENTITY};
 use rustix::fs::{flock, linkat, openat, AtFlags, FlockOperation, Mode, OFlags, CWD};
 
 use super::SonyIdentityAuthorization;
@@ -28,7 +28,7 @@ const INTERNAL_AUDIO_RULE_PATH: &str = "/run/udev/rules.d/61-ds5bridge-internal-
 const OWNERSHIP_FILE_NAME: &str = "native.lock";
 const OWNERSHIP_REVISION: &str = "ds5bridge-native-owner-v1";
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
-const HID_POLL_HZ_PATH: &str = "/sys/module/ds5bridge_vhci/parameters/hid_poll_hz";
+const HID_POLL_MODE_PATH: &str = "/sys/module/ds5bridge_vhci/parameters/hid_poll_mode";
 const INTERNAL_AUDIO_RULE: &str = "# The gadget-side u_audio card is transport plumbing. Only the host-side USB\n\
 # Audio card is a user device. The fixed ALSA id is set by ds5bridge_gadget.\n\
 SUBSYSTEM==\"sound\", KERNEL==\"card[0-9]*\", ATTR{id}==\"DS5BridgeInt\", ENV{ACP_IGNORE}=\"1\", ENV{PULSE_IGNORE}=\"1\"\n";
@@ -39,7 +39,7 @@ pub struct GadgetPaths {
     pub runtime_root: PathBuf,
     pub udc_name: String,
     pub audio_rule_path: PathBuf,
-    pub hid_poll_hz_path: PathBuf,
+    pub hid_poll_mode_path: PathBuf,
 }
 
 impl Default for GadgetPaths {
@@ -49,7 +49,7 @@ impl Default for GadgetPaths {
             runtime_root: "/run/ds5bridge/functionfs".into(),
             udc_name: PROJECT_UDC.into(),
             audio_rule_path: INTERNAL_AUDIO_RULE_PATH.into(),
-            hid_poll_hz_path: HID_POLL_HZ_PATH.into(),
+            hid_poll_mode_path: HID_POLL_MODE_PATH.into(),
         }
     }
 }
@@ -95,8 +95,6 @@ pub enum Error {
     ForeignAudioRule(PathBuf),
     #[error("native gadget cleanup failed: {0}")]
     Cleanup(String),
-    #[error("unsupported virtual USB HID polling rate {0} Hz")]
-    UnsupportedHidPollRate(u32),
 }
 
 impl Error {
@@ -579,7 +577,7 @@ impl NativeGadget {
             &paths.gadget_root,
             &udc_class,
             &connect_ready,
-            &paths.hid_poll_hz_path,
+            &paths.hid_poll_mode_path,
         ] {
             if !required.exists() {
                 return Err(Error::Missing(required.to_path_buf()));
@@ -739,11 +737,8 @@ impl NativeGadget {
 
     /// Change only the completion cadence. The endpoint keeps its advertised
     /// 1 ms ceiling, so this is live and never re-enumerates the USB parent.
-    pub fn set_hid_poll_hz(&self, hz: u32) -> Result<()> {
-        if !ds5_usb::is_supported_hid_poll_hz(hz) {
-            return Err(Error::UnsupportedHidPollRate(hz));
-        }
-        write_attr(&self.paths.hid_poll_hz_path, hz)
+    pub fn set_hid_poll_mode(&self, mode: HidPollMode) -> Result<()> {
+        write_attr(&self.paths.hid_poll_mode_path, mode.as_str())
     }
 
     /// Open the project connection gate after every transport is healthy.
@@ -1173,11 +1168,11 @@ mod tests {
                 runtime_root: root.join("run/functionfs"),
                 udc_name: "ds5bridge-test-udc.0".into(),
                 audio_rule_path: root.join("run/udev/61-ds5bridge-internal-audio.rules"),
-                hid_poll_hz_path: root.join("sys/hid_poll_hz"),
+                hid_poll_mode_path: root.join("sys/hid_poll_mode"),
             };
             fs::create_dir_all(&paths.gadget_root).unwrap();
-            fs::create_dir_all(paths.hid_poll_hz_path.parent().unwrap()).unwrap();
-            fs::write(&paths.hid_poll_hz_path, "1000\n").unwrap();
+            fs::create_dir_all(paths.hid_poll_mode_path.parent().unwrap()).unwrap();
+            fs::write(&paths.hid_poll_mode_path, "realtime\n").unwrap();
             Self { root, paths }
         }
     }
@@ -1200,13 +1195,13 @@ mod tests {
             Path::new("/run/ds5bridge/functionfs/ds5hid")
         );
         assert_eq!(paths.audio_rule_path, Path::new(INTERNAL_AUDIO_RULE_PATH));
-        assert_eq!(paths.hid_poll_hz_path, Path::new(HID_POLL_HZ_PATH));
+        assert_eq!(paths.hid_poll_mode_path, Path::new(HID_POLL_MODE_PATH));
         assert_ne!(GADGET_NAME, "ds5bridge_probe");
         assert_ne!(PROJECT_UDC, "dummy_udc.0");
     }
 
     #[test]
-    fn hid_poll_rate_is_written_live_and_invalid_values_do_not_mutate_it() {
+    fn hid_poll_mode_is_written_live_without_reenumeration() {
         let fixture = TestPaths::new("hid-poll");
         let gadget = NativeGadget {
             _ownership: None,
@@ -1224,22 +1219,19 @@ mod tests {
             connected: false,
         };
 
-        gadget.set_hid_poll_hz(500).unwrap();
+        gadget.set_hid_poll_mode(HidPollMode::Fixed500).unwrap();
         assert_eq!(
-            fs::read_to_string(&fixture.paths.hid_poll_hz_path)
+            fs::read_to_string(&fixture.paths.hid_poll_mode_path)
                 .unwrap()
                 .trim(),
             "500"
         );
-        assert!(matches!(
-            gadget.set_hid_poll_hz(333),
-            Err(Error::UnsupportedHidPollRate(333))
-        ));
+        gadget.set_hid_poll_mode(HidPollMode::Realtime).unwrap();
         assert_eq!(
-            fs::read_to_string(&fixture.paths.hid_poll_hz_path)
+            fs::read_to_string(&fixture.paths.hid_poll_mode_path)
                 .unwrap()
                 .trim(),
-            "500"
+            "realtime"
         );
     }
 

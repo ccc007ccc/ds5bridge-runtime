@@ -24,16 +24,16 @@ Descriptor contract revision 2 changes exactly one byte from that capture: HID
 interrupt IN `bInterval` is 4 instead of 6, advertising a 1 ms ceiling instead
 of 4 ms. HID OUT, every audio descriptor, the 289-byte HID report descriptor,
 Feature reports, strings and hardware identity stay native. The kernel exposes
-live 250, 500 and 1000 Hz completion gears; changing gear does not disconnect or
-re-enumerate the USB parent.
+fixed 250/500 Hz and realtime fresh-report modes; changing mode does not
+disconnect or re-enumerate the USB parent.
 
 Bluetooth input is consumed at its actual arrival rate, independent of the
-selected USB gear. The newest complete state is held in the kernel endpoint's
-fixed 64-byte latest-state slot and returned on each selected host service
-opportunity. Repeating a retained state during a Bluetooth delivery gap matches
-physical controller hardware and prevents NAK gaps. Every trigger, rumble or
-light output is still sent immediately in USB order. Host CPUs also use the full
-Opus quality settings rather than the firmware's MCU-specific limits.
+selected fixed gear. Four-entry, drop-oldest queues in userspace and the kernel
+preserve normal Bluetooth report bursts while bounding latency. Fixed modes
+return the latest complete state on schedule; realtime consumes each fresh state
+once and NAKs when empty. Every trigger, rumble or light output is still sent
+immediately in USB order. Host CPUs also use the full Opus quality settings
+rather than the firmware's MCU-specific limits.
 
 ## USB audio activity
 

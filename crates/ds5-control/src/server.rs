@@ -503,7 +503,7 @@ fn write_fully(stream: &mut UnixStream, bytes: &[u8], stop: &AtomicBool) -> bool
 fn status_of(supervisor: &Supervisor) -> Status {
     let state = supervisor.state();
     let uptime = supervisor.uptime().map(|value| value.as_millis() as u64);
-    let input = InputStatus::from_hz(supervisor.hid_poll_hz());
+    let input = InputStatus::from_mode(supervisor.hid_poll_mode());
     let audio = AudioStatus::from_state(&supervisor.audio_state());
     Status::from_state(&state, uptime, input, audio)
 }
@@ -531,36 +531,28 @@ fn handle(line: &str, supervisor: &Supervisor, subscription: &AtomicU32) -> Opti
                 Response::failed(id.unwrap_or(0), "internal", error.to_string())
             }),
         "input.poll" => {
-            let Some(hz) = request
+            let Some(mode) = request
                 .params
-                .get("hz")
-                .and_then(|value| value.as_u64())
-                .and_then(|value| u32::try_from(value).ok())
+                .get("mode")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.parse::<ds5_bridge::HidPollMode>().ok())
             else {
                 return id.map(|id| {
                     encode(&Response::failed(
                         id,
                         "bad_request",
-                        "input.poll requires an integer hz value",
+                        "input.poll requires mode 250, 500 or realtime",
                     ))
                 });
             };
-            if !ds5_bridge::HID_POLL_HZ_CHOICES.contains(&hz) {
-                Response::failed(
-                    id.unwrap_or(0),
-                    "bad_request",
-                    format!("unsupported HID polling rate {hz} Hz; choose 250, 500 or 1000"),
-                )
-            } else {
-                match supervisor.set_hid_poll_hz(hz) {
-                    Ok(()) => serde_json::to_value(status_of(supervisor))
-                        .map(|value| Response::ok(id.unwrap_or(0), value))
-                        .unwrap_or_else(|error| {
-                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                        }),
-                    Err(error) => {
-                        Response::failed(id.unwrap_or(0), code_for(&error), error.to_string())
-                    }
+            match supervisor.set_hid_poll_mode(mode) {
+                Ok(()) => serde_json::to_value(status_of(supervisor))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    }),
+                Err(error) => {
+                    Response::failed(id.unwrap_or(0), code_for(&error), error.to_string())
                 }
             }
         }
@@ -750,7 +742,6 @@ fn code_for(error: &ds5_bridge::Error) -> &'static str {
         ds5_bridge::Error::NoController => "no_controller",
         ds5_bridge::Error::MultipleControllers(_) => "blocked",
         ds5_bridge::Error::Busy => "busy",
-        ds5_bridge::Error::UnsupportedHidPollRate(_) => "bad_request",
         ds5_bridge::Error::Access(_) => "blocked",
         ds5_bridge::Error::Native(ds5_bridge::native::session::Error::NoController) => {
             "no_controller"
@@ -1038,10 +1029,10 @@ mod tests {
         // Whatever this machine looks like, an unstarted supervisor is not
         // bridging.
         assert_ne!(response["result"]["state"], "bridged");
-        assert_eq!(response["result"]["input"]["poll_hz"], 1000);
+        assert_eq!(response["result"]["input"]["poll_mode"], "realtime");
         assert_eq!(
-            response["result"]["input"]["poll_hz_choices"],
-            serde_json::json!([250, 500, 1000])
+            response["result"]["input"]["poll_mode_choices"],
+            serde_json::json!(["250", "500", "realtime"])
         );
     }
 
@@ -1052,25 +1043,34 @@ mod tests {
         let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
 
         (&stream)
-            .write_all(b"{\"id\":21,\"method\":\"input.poll\",\"params\":{\"hz\":500}}\n")
+            .write_all(b"{\"id\":21,\"method\":\"input.poll\",\"params\":{\"mode\":\"500\"}}\n")
             .unwrap();
         let response = read_until(&mut reader, |value| value["id"] == 21);
-        assert_eq!(response["result"]["input"]["poll_hz"], 500);
-        assert_eq!(harness.supervisor.hid_poll_hz(), 500);
+        assert_eq!(response["result"]["input"]["poll_mode"], "500");
+        assert_eq!(
+            harness.supervisor.hid_poll_mode(),
+            ds5_bridge::HidPollMode::Fixed500
+        );
 
         (&stream)
-            .write_all(b"{\"id\":22,\"method\":\"input.poll\",\"params\":{\"hz\":333}}\n")
+            .write_all(b"{\"id\":22,\"method\":\"input.poll\",\"params\":{\"mode\":\"1000\"}}\n")
             .unwrap();
         let response = read_until(&mut reader, |value| value["id"] == 22);
         assert_eq!(response["error"]["code"], "bad_request");
-        assert_eq!(harness.supervisor.hid_poll_hz(), 500);
+        assert_eq!(
+            harness.supervisor.hid_poll_mode(),
+            ds5_bridge::HidPollMode::Fixed500
+        );
 
         (&stream)
-            .write_all(b"{\"id\":23,\"method\":\"input.poll\",\"params\":{\"hz\":500.5}}\n")
+            .write_all(b"{\"id\":23,\"method\":\"input.poll\",\"params\":{\"mode\":500}}\n")
             .unwrap();
         let response = read_until(&mut reader, |value| value["id"] == 23);
         assert_eq!(response["error"]["code"], "bad_request");
-        assert_eq!(harness.supervisor.hid_poll_hz(), 500);
+        assert_eq!(
+            harness.supervisor.hid_poll_mode(),
+            ds5_bridge::HidPollMode::Fixed500
+        );
     }
 
     #[test]

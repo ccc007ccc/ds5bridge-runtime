@@ -83,7 +83,7 @@ function bridgeFixture(): Bridge {
     toggle: vi.fn(),
     setSpeaker: vi.fn(),
     setMic: vi.fn(),
-    setPollHz: vi.fn(),
+    setPollMode: vi.fn(),
     setBuffer: vi.fn(),
     setAudioInterval: vi.fn(),
     setTrim: vi.fn(),
@@ -142,11 +142,11 @@ describe("the shared operational panel", () => {
       }
 
       fireEvent.click(screen.getByTestId("page-input"));
-      for (const hz of [250, 500, 1000]) {
-        expect(screen.getByTestId(`input-poll-${hz}`)).toBeTruthy();
+      for (const mode of ["250", "500", "realtime"]) {
+        expect(screen.getByTestId(`input-poll-${mode}`)).toBeTruthy();
       }
       fireEvent.click(screen.getByTestId("input-poll-500"));
-      expect(bridge.setPollHz).toHaveBeenCalledWith(500);
+      expect(bridge.setPollMode).toHaveBeenCalledWith("500");
 
       fireEvent.click(screen.getByTestId("page-audio"));
       for (const control of [
@@ -164,7 +164,7 @@ describe("the shared operational panel", () => {
 
       fireEvent.click(screen.getByTestId("page-diagnostics"));
       const diagnostics = screen.getByTestId("diagnostics").textContent ?? "";
-      expect(diagnostics).toContain("1000 Hz");
+      expect(diagnostics).toContain("Realtime");
       expect(diagnostics).toContain("21333 us");
     });
   }
@@ -174,13 +174,13 @@ describe("the input section", () => {
   it("changes only to one of the daemon-advertised polling tiers", () => {
     const changed = vi.fn();
     render(
-      <InputSection input={DEFAULT_INPUT_STATUS} onPollHz={changed} />,
+      <InputSection input={DEFAULT_INPUT_STATUS} onPollMode={changed} />,
     );
-    expect(screen.getByTestId("input-poll-1000").getAttribute("aria-checked")).toBe(
+    expect(screen.getByTestId("input-poll-realtime").getAttribute("aria-checked")).toBe(
       "true",
     );
     fireEvent.click(screen.getByTestId("input-poll-250"));
-    expect(changed).toHaveBeenCalledWith(250);
+    expect(changed).toHaveBeenCalledWith("250");
   });
 });
 

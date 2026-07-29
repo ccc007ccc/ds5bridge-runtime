@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 export type BridgeState =
   | "no_controller"
@@ -29,16 +29,16 @@ export interface Status {
   audio: AudioStatus;
 }
 
-export type HidPollHz = 250 | 500 | 1000;
+export type HidPollMode = "250" | "500" | "realtime";
 
 export interface InputStatus {
-  poll_hz: HidPollHz;
-  poll_hz_choices: HidPollHz[];
+  poll_mode: HidPollMode;
+  poll_mode_choices: HidPollMode[];
 }
 
 export const DEFAULT_INPUT_STATUS: InputStatus = {
-  poll_hz: 1000,
-  poll_hz_choices: [250, 500, 1000],
+  poll_mode: "realtime",
+  poll_mode_choices: ["250", "500", "realtime"],
 };
 
 /** Runtime choices for the mandatory native USB audio path. */

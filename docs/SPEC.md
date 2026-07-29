@@ -43,12 +43,13 @@ eligible as bridge input.
 - Required Feature reports include calibration `0x05`, pairing `0x09` and
   firmware `0x20`; every Feature declared by the native descriptor is cached
   when supported.
-- Bluetooth input is forwarded at its real arrival rate. Only the newest
-  complete state may replace an unwritten state; malformed or partial reports
-  never replace the last valid one.
+- Bluetooth input is forwarded at its real arrival rate through bounded,
+  drop-oldest queues. Paired reports retain order; malformed or partial reports
+  never enter the queue.
 - The virtual high-speed HID IN endpoint advertises a 1 ms ceiling. Runtime
-  completion gears are 250, 500 and 1000 Hz, defaulting to 1000 Hz, and change
-  without USB re-enumeration. HID OUT retains the native 4 ms descriptor.
+  modes are fixed 250 Hz, fixed 500 Hz and realtime fresh-report delivery,
+  defaulting to realtime and changing without USB re-enumeration. HID OUT
+  retains the native 4 ms descriptor.
 - EP0 and interrupt OUT both forward valid native output reports through the
   single controller writer.
 

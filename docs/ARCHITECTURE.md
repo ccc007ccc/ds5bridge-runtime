@@ -83,12 +83,12 @@ standing claim so Steam cannot open new hidden nodes before the next retry.
 
 ### Input
 
-The hook exposes exact 64-byte wired-format input reports. A Bluetooth reader
-keeps only the newest complete report in a mailbox; the FunctionFS IN worker
-writes each newly arrived state as soon as the USB host endpoint is enabled.
-There is no fixed polling loop in userspace. The kernel retains the most recent
-complete state and services the host at the selected 250, 500 or 1000 Hz gear;
-Bluetooth reading remains event-driven and is never limited to that cadence.
+The hook exposes exact 64-byte wired-format input reports. The Bluetooth reader
+and kernel each use a four-entry, drop-oldest queue so paired bursts keep their
+order without allowing backpressure to grow into unbounded latency. There is no
+fixed polling loop in userspace. Fixed 250/500 Hz modes repeat the newest state;
+realtime forwards each fresh state once and NAKs empty host polls. Bluetooth
+reading remains event-driven and is never limited to the fixed cadence.
 
 ### Output and adaptive triggers
 

@@ -1,5 +1,6 @@
 //! One controller-to-composite Stage 8 session.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -25,6 +26,7 @@ const WIRED_INPUT_ID: u8 = 0x01;
 const WIRED_OUTPUT_ID: u8 = 0x02;
 const WIRED_JACK_OFFSET: usize = 54;
 const UAC_STATE_DEVICE: &str = "/dev/ds5bridge-uac-state";
+const INPUT_QUEUE_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Options {
@@ -32,7 +34,7 @@ pub struct Options {
     pub microphone: bool,
     pub buffer_len: u8,
     pub interval_us: u32,
-    pub hid_poll_hz: u32,
+    pub hid_poll_mode: ds5_usb::HidPollMode,
     pub trim: ds5_audio::AudioTrim,
 }
 
@@ -43,7 +45,7 @@ impl Default for Options {
             microphone: true,
             buffer_len: ds5_audio::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: ds5_audio::DEFAULT_AUDIO_INTERVAL_US,
-            hid_poll_hz: ds5_usb::DEFAULT_HID_POLL_HZ,
+            hid_poll_mode: ds5_usb::DEFAULT_HID_POLL_MODE,
             trim: ds5_audio::AudioTrim::UNITY,
         }
     }
@@ -105,12 +107,10 @@ struct WorkerFailure {
 struct InputFrame {
     report: [u8; WIRED_INPUT_LENGTH],
     arrival_ns: u64,
-    sequence: u64,
 }
 
 struct InputState {
-    frame: Option<InputFrame>,
-    next_sequence: u64,
+    frames: VecDeque<InputFrame>,
 }
 
 struct InputMailbox {
@@ -122,46 +122,44 @@ impl InputMailbox {
     fn new() -> Self {
         Self {
             state: Mutex::new(InputState {
-                frame: None,
-                next_sequence: 1,
+                frames: VecDeque::with_capacity(INPUT_QUEUE_DEPTH),
             }),
             updated: Condvar::new(),
         }
     }
 
-    fn publish(&self, candidate: &[u8], arrival_ns: u64) -> bool {
+    /// Returns `None` for malformed input and whether an old frame had to be
+    /// discarded for a valid report. Keeping the newest bounded burst avoids
+    /// both Bluetooth pair coalescing and unbounded latency under backpressure.
+    fn publish(&self, candidate: &[u8], arrival_ns: u64) -> Option<bool> {
         let mut report = [0u8; WIRED_INPUT_LENGTH];
         if !update_latest_input(&mut report, candidate) {
-            return false;
+            return None;
         }
 
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sequence = state.next_sequence;
-        state.next_sequence = state.next_sequence.wrapping_add(1).max(1);
-        state.frame = Some(InputFrame {
-            report,
-            arrival_ns,
-            sequence,
-        });
+        let dropped = state.frames.len() == INPUT_QUEUE_DEPTH;
+        if dropped {
+            state.frames.pop_front();
+        }
+        state.frames.push_back(InputFrame { report, arrival_ns });
         self.updated.notify_one();
-        true
+        Some(dropped)
     }
 
-    fn wait_after(&self, sequence: u64, timeout: Duration) -> Option<InputFrame> {
+    fn wait(&self, timeout: Duration) -> Option<InputFrame> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (state, _) = self
+        let (mut state, _) = self
             .updated
-            .wait_timeout_while(state, timeout, |state| {
-                state.frame.is_none_or(|frame| frame.sequence == sequence)
-            })
+            .wait_timeout_while(state, timeout, |state| state.frames.is_empty())
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.frame.filter(|frame| frame.sequence != sequence)
+        state.frames.pop_front()
     }
 }
 
@@ -273,12 +271,12 @@ impl NativeSession {
         ds5_diagnostic::record(
             "native",
             format_args!(
-                "start speaker={} mic={} buffer_len={} interval_us={} hid_poll_hz={} sony_identity={} external_claim={}",
+                "start speaker={} mic={} buffer_len={} interval_us={} hid_poll_mode={} sony_identity={} external_claim={}",
                 options.speaker,
                 options.microphone,
                 options.buffer_len,
                 options.interval_us,
-                options.hid_poll_hz,
+                options.hid_poll_mode,
                 authorization.is_some(),
                 external_claim.is_some()
             ),
@@ -419,10 +417,10 @@ impl NativeSession {
                 .gadget
                 .as_ref()
                 .expect("session owns the gadget")
-                .set_hid_poll_hz(options.hid_poll_hz)?;
+                .set_hid_poll_mode(options.hid_poll_mode)?;
             ds5_diagnostic::record(
                 "native",
-                format_args!("hid_poll_configured hz={}", options.hid_poll_hz),
+                format_args!("hid_poll_configured mode={}", options.hid_poll_mode),
             );
             session
                 .gadget
@@ -644,12 +642,12 @@ impl NativeSession {
         }
     }
 
-    pub fn set_hid_poll_hz(&self, hz: u32) -> Result<()> {
+    pub fn set_hid_poll_mode(&self, mode: ds5_usb::HidPollMode) -> Result<()> {
         self.gadget
             .as_ref()
             .ok_or_else(|| Error::WorkerFailed("native gadget is not available".into()))?
-            .set_hid_poll_hz(hz)?;
-        ds5_diagnostic::record("native", format_args!("hid_poll_changed hz={hz}"));
+            .set_hid_poll_mode(mode)?;
+        ds5_diagnostic::record("native", format_args!("hid_poll_changed mode={mode}"));
         Ok(())
     }
 
@@ -924,6 +922,7 @@ fn run_input_reader(
     let mut report = [0u8; ds5_hidraw::MAX_REPORT];
     let mut window_reports = 0u64;
     let mut window_malformed = 0u64;
+    let mut window_dropped = 0u64;
     let mut since = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let length = match controller.read_report_within(&mut report, POLL_SLICE) {
@@ -932,10 +931,13 @@ fn run_input_reader(
             Err(error) => return Err(error.to_string()),
         };
         let arrival = started.elapsed().as_nanos() as u64;
-        if !mailbox.publish(&report[..length], arrival) {
-            metrics.record_malformed();
-            window_malformed += 1;
-            continue;
+        match mailbox.publish(&report[..length], arrival) {
+            Some(dropped) => window_dropped += u64::from(dropped),
+            None => {
+                metrics.record_malformed();
+                window_malformed += 1;
+                continue;
+            }
         }
         window_reports += 1;
         shared
@@ -945,12 +947,13 @@ fn run_input_reader(
             ds5_diagnostic::record(
                 "hid",
                 format_args!(
-                    "bluetooth_input_window reports={} malformed={} last_length={}",
-                    window_reports, window_malformed, length
+                    "bluetooth_input_window reports={} malformed={} dropped_oldest={} last_length={}",
+                    window_reports, window_malformed, window_dropped, length
                 ),
             );
             window_reports = 0;
             window_malformed = 0;
+            window_dropped = 0;
             since = Instant::now();
         }
     }
@@ -965,23 +968,21 @@ fn run_input_writer(
     started: Instant,
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
-    let mut sequence = 0;
     let mut window_reports = 0u64;
     let mut window_timeouts = 0u64;
     let mut since = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        let Some(frame) = mailbox.wait_after(sequence, POLL_SLICE) else {
+        let Some(frame) = mailbox.wait(POLL_SLICE) else {
             continue;
         };
-        sequence = frame.sequence;
         if !usb_enabled.load(Ordering::Acquire) {
             continue;
         }
 
         // A host may stop polling interrupt IN before teardown reaches the UDC
         // unbind. Never let that turn worker shutdown into an unbounded join;
-        // the mailbox keeps only the newest state, so a timed-out write can be
-        // discarded and the next Bluetooth report supersedes it.
+        // the mailbox is bounded and drops oldest first, so a timed-out write
+        // can be discarded without allowing latency to grow indefinitely.
         match endpoint.write_report_within(&frame.report, POLL_SLICE) {
             Ok(Some(())) => window_reports += 1,
             Ok(None) => {
@@ -1131,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn input_mailbox_replaces_an_unwritten_frame_with_the_newest_state() {
+    fn input_mailbox_preserves_a_bluetooth_report_burst_in_order() {
         let mailbox = InputMailbox::new();
         let mut first = [0u8; WIRED_INPUT_LENGTH];
         first[0] = WIRED_INPUT_ID;
@@ -1139,12 +1140,35 @@ mod tests {
         let mut second = first;
         second[10] = 0x22;
 
-        assert!(mailbox.publish(&first, 10));
-        assert!(mailbox.publish(&second, 20));
+        assert_eq!(mailbox.publish(&first, 10), Some(false));
+        assert_eq!(mailbox.publish(&second, 20), Some(false));
 
-        let frame = mailbox.wait_after(0, Duration::ZERO).unwrap();
+        let frame = mailbox.wait(Duration::ZERO).unwrap();
+        assert_eq!(frame.report[10], 0x11);
+        assert_eq!(frame.arrival_ns, 10);
+        let frame = mailbox.wait(Duration::ZERO).unwrap();
         assert_eq!(frame.report[10], 0x22);
         assert_eq!(frame.arrival_ns, 20);
-        assert!(mailbox.wait_after(frame.sequence, Duration::ZERO).is_none());
+        assert!(mailbox.wait(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn input_mailbox_drops_the_oldest_frame_when_its_latency_bound_is_full() {
+        let mailbox = InputMailbox::new();
+        for sequence in 0..=INPUT_QUEUE_DEPTH {
+            let mut report = [0u8; WIRED_INPUT_LENGTH];
+            report[0] = WIRED_INPUT_ID;
+            report[10] = sequence as u8;
+            assert_eq!(
+                mailbox.publish(&report, sequence as u64),
+                Some(sequence == INPUT_QUEUE_DEPTH)
+            );
+        }
+
+        for expected in 1..=INPUT_QUEUE_DEPTH {
+            let frame = mailbox.wait(Duration::ZERO).unwrap();
+            assert_eq!(frame.report[10], expected as u8);
+        }
+        assert!(mailbox.wait(Duration::ZERO).is_none());
     }
 }

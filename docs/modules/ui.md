@@ -69,8 +69,9 @@ runtime objects and failed teardown. The UI has to explain the exact reason
 instead of showing a switch that silently does nothing.
 
 **Input** has the live report numbers, arrival distribution and a segmented
-250/500/1000 Hz USB polling control. The measured Bluetooth arrival rate is
-shown separately so a selected USB gear is never mistaken for radio throughput.
+250/500/realtime USB input control. The measured Bluetooth arrival rate is
+shown separately so a fixed USB gear is never mistaken for radio throughput;
+realtime is labelled as fresh-report delivery rather than 1000 Hz.
 
 The live numbers that say whether the link is healthy are:
 

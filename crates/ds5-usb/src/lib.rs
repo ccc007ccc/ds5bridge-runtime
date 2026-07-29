@@ -81,12 +81,69 @@ pub const NATIVE_HID_REPORT_SHA256: &str =
 pub const BRIDGE_DESCRIPTOR_SHA256: &str =
     "b78c32dd8f23aaf972c2da205173f49c047aa0cfd185671785bded67c1a99eca";
 
-pub const DEFAULT_HID_POLL_HZ: u32 = 1000;
-pub const HID_POLL_HZ_CHOICES: [u32; 3] = [250, 500, 1000];
-
-pub const fn is_supported_hid_poll_hz(value: u32) -> bool {
-    value == 250 || value == 500 || value == 1000
+/// Runtime HID input delivery policy. Fixed modes repeat the newest complete
+/// controller state at the selected host cadence; realtime forwards each fresh
+/// Bluetooth state once and NAKs host polls when no new state is available.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum HidPollMode {
+    Fixed250,
+    Fixed500,
+    #[default]
+    Realtime,
 }
+
+impl HidPollMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed250 => "250",
+            Self::Fixed500 => "500",
+            Self::Realtime => "realtime",
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Fixed250 => 0,
+            Self::Fixed500 => 1,
+            Self::Realtime => 2,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Fixed250),
+            1 => Some(Self::Fixed500),
+            2 => Some(Self::Realtime),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for HidPollMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for HidPollMode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "250" => Ok(Self::Fixed250),
+            "500" => Ok(Self::Fixed500),
+            "realtime" => Ok(Self::Realtime),
+            _ => Err(()),
+        }
+    }
+}
+
+pub const DEFAULT_HID_POLL_MODE: HidPollMode = HidPollMode::Realtime;
+pub const HID_POLL_MODE_CHOICES: [HidPollMode; 3] = [
+    HidPollMode::Fixed250,
+    HidPollMode::Fixed500,
+    HidPollMode::Realtime,
+];
 
 pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: u32 = 3;
 pub const FUNCTIONFS_STRINGS_MAGIC: u32 = 2;
@@ -243,8 +300,8 @@ pub const BRIDGE_CONFIGURATION_DESCRIPTOR: [u8; USB_CONFIGURATION_DESCRIPTOR_LEN
 /// interface three while preserving the requested endpoint addresses.
 /// FunctionFS HID descriptors used by the bridge at both full and high speed.
 /// The project UDC is high-speed, where `bInterval=4` requests one interrupt
-/// service opportunity every 1 ms. Runtime gears may complete the endpoint at
-/// 250, 500 or 1000 Hz without changing this advertised ceiling.
+/// service opportunity every 1 ms. Runtime fixed-rate gears or fresh-report
+/// delivery can change without altering this advertised ceiling.
 pub const FUNCTIONFS_HID_DESCRIPTORS: [u8; HID_FUNCTION_DESCRIPTOR_LENGTH] = [
     0x09, 0x04, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22,
     0x21, 0x01, 0x07, 0x05, 0x84, 0x03, 0x40, 0x00, 0x04, 0x07, 0x05, 0x03, 0x03, 0x40, 0x00, 0x06,

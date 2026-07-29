@@ -10,7 +10,7 @@ pub use ds5_audio::{
     AudioTrim, DEFAULT_AUDIO_INTERVAL_US, MAX_TRIM_MILLIBELS, MIN_TRIM_MILLIBELS,
     TRIM_STEP_MILLIBELS,
 };
-pub use ds5_usb::{DEFAULT_HID_POLL_HZ, HID_POLL_HZ_CHOICES};
+pub use ds5_usb::{HidPollMode, DEFAULT_HID_POLL_MODE, HID_POLL_MODE_CHOICES};
 pub use supervisor::Supervisor;
 
 use std::path::PathBuf;
@@ -24,8 +24,6 @@ pub enum Error {
     MultipleControllers(usize),
     #[error("a bridge lifecycle transition is already in progress")]
     Busy,
-    #[error("unsupported virtual USB HID polling rate {0} Hz")]
-    UnsupportedHidPollRate(u32),
     #[error(transparent)]
     Access(#[from] ds5_access::Error),
     #[error(transparent)]

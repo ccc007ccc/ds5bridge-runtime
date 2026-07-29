@@ -19,7 +19,7 @@ import {
   type Telemetry,
   type TransportFactory,
   type AudioTrimChannel,
-  type HidPollHz,
+  type HidPollMode,
 } from "@ds5bridge/core";
 
 export interface Bridge {
@@ -35,8 +35,8 @@ export interface Bridge {
   toggle: (on: boolean) => void;
   setSpeaker: (on: boolean) => void;
   setMic: (on: boolean) => void;
-  /** Host-visible virtual USB HID completion cadence. */
-  setPollHz: (hz: HidPollHz) => void;
+  /** Host-visible virtual USB HID input delivery policy. */
+  setPollMode: (mode: HidPollMode) => void;
   /** Controller-side buffer depth, applied without interrupting playback. */
   setBuffer: (len: number) => void;
   /** Bluetooth audio report cadence in microseconds. */
@@ -116,15 +116,15 @@ export function useBridge(
   );
   const setMic = useCallback((on: boolean) => setAudio({ mic: on }), [setAudio]);
 
-  const setPollHz = useCallback((hz: HidPollHz) => {
+  const setPollMode = useCallback((mode: HidPollMode) => {
     const client = clientRef.current;
     if (!client) return;
     setLastError(null);
     setStatus((current) => ({
       ...current,
-      input: { ...current.input, poll_hz: hz },
+      input: { ...current.input, poll_mode: mode },
     }));
-    client.setInputPoll(hz).then(setStatus, (error: unknown) => {
+    client.setInputPoll(mode).then(setStatus, (error: unknown) => {
       setLastError(error instanceof Error ? error.message : String(error));
     });
   }, []);
@@ -248,7 +248,7 @@ export function useBridge(
   return {
     setBuffer,
     setAudioInterval,
-    setPollHz,
+    setPollMode,
     setTrim,
     resetTrim,
     selfTest,

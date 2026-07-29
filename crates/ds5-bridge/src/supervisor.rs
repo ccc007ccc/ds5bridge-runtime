@@ -48,7 +48,7 @@ pub struct Supervisor {
     mic_wanted: AtomicBool,
     buffer_len: AtomicU8,
     audio_interval: AtomicU32,
-    hid_poll_hz: AtomicU32,
+    hid_poll_mode: AtomicU8,
     audio_trim: Mutex<AudioTrim>,
     /// Kept after an unexpected disconnect so reconnect nodes are hidden from
     /// Steam before the next native session starts. Explicit stop releases it.
@@ -69,7 +69,7 @@ impl Supervisor {
             mic_wanted: AtomicBool::new(false),
             buffer_len: AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
             audio_interval: AtomicU32::new(ds5_audio::DEFAULT_AUDIO_INTERVAL_US),
-            hid_poll_hz: AtomicU32::new(ds5_usb::DEFAULT_HID_POLL_HZ),
+            hid_poll_mode: AtomicU8::new(ds5_usb::DEFAULT_HID_POLL_MODE.code()),
             audio_trim: Mutex::new(AudioTrim::UNITY),
             claim: Mutex::new(None),
             cleanup_failure: Mutex::new(None),
@@ -240,20 +240,18 @@ impl Supervisor {
         self.audio_interval.load(Ordering::Relaxed)
     }
 
-    pub fn set_hid_poll_hz(&self, hz: u32) -> Result<()> {
-        if !ds5_usb::is_supported_hid_poll_hz(hz) {
-            return Err(Error::UnsupportedHidPollRate(hz));
-        }
+    pub fn set_hid_poll_mode(&self, mode: ds5_usb::HidPollMode) -> Result<()> {
         if let Phase::Active(running) = &*self.lock() {
-            running.session.set_hid_poll_hz(hz)?;
+            running.session.set_hid_poll_mode(mode)?;
         }
-        self.hid_poll_hz.store(hz, Ordering::Relaxed);
-        ds5_diagnostic::record("supervisor", format_args!("hid_poll_set hz={hz}"));
+        self.hid_poll_mode.store(mode.code(), Ordering::Relaxed);
+        ds5_diagnostic::record("supervisor", format_args!("hid_poll_set mode={mode}"));
         Ok(())
     }
 
-    pub fn hid_poll_hz(&self) -> u32 {
-        self.hid_poll_hz.load(Ordering::Relaxed)
+    pub fn hid_poll_mode(&self) -> ds5_usb::HidPollMode {
+        ds5_usb::HidPollMode::from_code(self.hid_poll_mode.load(Ordering::Relaxed))
+            .expect("the supervisor stores only valid HID poll modes")
     }
 
     pub fn set_audio_trim(&self, trim: AudioTrim) {
@@ -409,18 +407,18 @@ impl Supervisor {
             microphone: self.mic_wanted.load(Ordering::Relaxed),
             buffer_len: self.buffer_len.load(Ordering::Relaxed),
             interval_us: self.audio_interval.load(Ordering::Relaxed),
-            hid_poll_hz: self.hid_poll_hz.load(Ordering::Relaxed),
+            hid_poll_mode: self.hid_poll_mode(),
             trim: self.audio_trim(),
         };
         ds5_diagnostic::record(
             "supervisor",
             format_args!(
-                "build address={address} speaker={} mic={} buffer_len={} interval_us={} hid_poll_hz={} trim={:?}",
+                "build address={address} speaker={} mic={} buffer_len={} interval_us={} hid_poll_mode={} trim={:?}",
                 options.speaker,
                 options.microphone,
                 options.buffer_len,
                 options.interval_us,
-                options.hid_poll_hz,
+                options.hid_poll_mode,
                 options.trim
             ),
         );
@@ -607,16 +605,13 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_hid_poll_rate_does_not_change_the_desired_setting() {
+    fn hid_poll_mode_defaults_to_realtime_and_changes_without_a_session() {
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
-        assert_eq!(supervisor.hid_poll_hz(), ds5_usb::DEFAULT_HID_POLL_HZ);
-        supervisor.set_hid_poll_hz(500).unwrap();
-        assert_eq!(supervisor.hid_poll_hz(), 500);
-        assert!(matches!(
-            supervisor.set_hid_poll_hz(333),
-            Err(Error::UnsupportedHidPollRate(333))
-        ));
-        assert_eq!(supervisor.hid_poll_hz(), 500);
+        assert_eq!(supervisor.hid_poll_mode(), ds5_usb::HidPollMode::Realtime);
+        supervisor
+            .set_hid_poll_mode(ds5_usb::HidPollMode::Fixed500)
+            .unwrap();
+        assert_eq!(supervisor.hid_poll_mode(), ds5_usb::HidPollMode::Fixed500);
     }
 
     #[test]

@@ -39,7 +39,10 @@
   },
   "input": {
     "polling": "USB polling",
-    "pollingHint": "Higher rates reduce host delivery latency; Bluetooth reports are always consumed as they arrive."
+    "pollingHint": "250/500 Hz repeat the newest state on schedule. Realtime forwards every fresh Bluetooth report once for the lowest latency.",
+    "realtime": "Realtime",
+    "freshOnly": "fresh only",
+    "fixedInterval": "{milliseconds} ms"
   },
   "reading": {
     "rate": "Report rate",
@@ -102,7 +105,7 @@
     "speakerFrames": "speaker frames",
     "micDecoded": "mic decoded",
     "audioErrors": "audio errors",
-    "pollHz": "USB poll rate",
+    "pollMode": "USB input mode",
     "audioBuffer": "audio buffer",
     "audioInterval": "audio interval"
   },

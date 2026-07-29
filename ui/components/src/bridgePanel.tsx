@@ -181,7 +181,7 @@ export function BridgePanel({
             <InputSection
               input={bridge.status.input}
               busy={bridge.busy}
-              onPollHz={bridge.setPollHz}
+              onPollMode={bridge.setPollMode}
               tokens={tokens}
             />
             <LiveNumbers
