@@ -123,6 +123,10 @@ preparation, independent ELF `.modinfo` checks, immutable content-addressed
 cache, bounded fixed-origin HTTPS acquisition and schema-5 state machine are
 implemented and unit tested. The schema-5 state machine prevents overlapping
 load attempts and retains exact ownership across a daemon restart.
+Policy-isolated resolvers now reopen only the selected or last-known-good
+content address requested by their caller; they bind the complete target,
+manifest hash and, for an explicit selection, its signed-release or local-build
+origin. Neither resolver enumerates the cache or falls back to the other record.
 Schema-1 single-module metadata cannot be
 reinterpreted as a bundle. A transaction-wide state lock now covers pending,
 contract-order insertion, injected health qualification, reverse non-forced

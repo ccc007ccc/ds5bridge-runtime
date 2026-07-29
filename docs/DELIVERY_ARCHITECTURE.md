@@ -274,6 +274,13 @@ only that verified manifest snapshot; its frequent controller-attach check reads
 the small ABI/version attributes and device identities, never rehashing or
 reparsing `.ko` files in the input path.
 
+Candidate resolution is policy-isolated. Startup asks only for the exact
+last-known-good content address. A manual or controller-event load asks only for
+the exact explicitly selected address. Both paths bind the complete target and
+manifest hash; selection additionally binds whether the cache came from a
+signed release or an explicit local build. A resolver never lists the cache,
+chooses by modification time or silently substitutes the other record.
+
 The durable attempt sequence is:
 
 ```text

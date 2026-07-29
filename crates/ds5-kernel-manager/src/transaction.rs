@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::artifact::{load_cached_bundle, CachedBundle, PreparationError};
 use crate::{
-    load_state, save_state_atomic, Attempt, Contract, ManagerState, StateLock, Target,
-    ValidatedModule,
+    load_state, save_state_atomic, ArtifactOrigin, Attempt, Contract, ManagerState,
+    SelectedCandidate, StateLock, Target, ValidatedModule,
 };
 
 #[cfg(target_os = "linux")]
@@ -81,6 +81,27 @@ pub enum OwnershipError {
 }
 
 pub type OwnershipResult<T> = std::result::Result<T, OwnershipError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CandidateError {
+    #[error(transparent)]
+    State(#[from] crate::Error),
+    #[error(transparent)]
+    Cache(#[from] PreparationError),
+    #[error("recorded candidate architecture {recorded} does not match current {current}")]
+    ArchitectureMismatch { recorded: String, current: String },
+    #[error("recorded candidate kernel {recorded} does not match current {current}")]
+    KernelMismatch { recorded: String, current: String },
+    #[error("recorded cache manifest does not match the selected candidate")]
+    ManifestMismatch,
+    #[error("recorded cache origin {actual:?} does not match selected origin {recorded:?}")]
+    OriginMismatch {
+        recorded: ArtifactOrigin,
+        actual: ArtifactOrigin,
+    },
+}
+
+pub type CandidateResult<T> = std::result::Result<T, CandidateError>;
 
 /// Operations permitted to change kernel module state.
 ///
@@ -213,6 +234,106 @@ pub fn load_owned_cached_bundle(
         return Err(OwnershipError::ManifestMismatch);
     }
     Ok(Some(cached))
+}
+
+/// Revalidate the immutable cache entry explicitly selected by an install job.
+///
+/// This path is for manual and controller-event policy. It never falls back to
+/// last-known-good and never enumerates cache entries.
+pub fn load_selected_cached_bundle(
+    state_path: &Path,
+    cache_root: &Path,
+    contract: &Contract,
+    target: &Target,
+) -> CandidateResult<Option<CachedBundle>> {
+    let state = load_state(state_path)?;
+    let Some(selected) = selected_candidate_for_target(&state, target)? else {
+        return Ok(None);
+    };
+    let cached = load_cached_bundle(
+        &cache_root.join(&selected.manifest_sha256),
+        contract,
+        target,
+    )?;
+    validate_selected_cache(&selected, &cached)?;
+    Ok(Some(cached))
+}
+
+/// Revalidate only the exact compatible bundle that previously passed health.
+///
+/// Startup policy uses this path. A newly installed selection cannot become a
+/// boot candidate until a successful transaction promotes it to known-good.
+pub fn load_last_known_good_cached_bundle(
+    state_path: &Path,
+    cache_root: &Path,
+    contract: &Contract,
+    target: &Target,
+) -> CandidateResult<Option<CachedBundle>> {
+    let state = load_state(state_path)?;
+    let Some(attempt) = last_known_good_for_target(&state, target)? else {
+        return Ok(None);
+    };
+    let cached = load_cached_bundle(&cache_root.join(&attempt.manifest_sha256), contract, target)?;
+    if cached.bundle.manifest_sha256 != attempt.manifest_sha256 {
+        return Err(CandidateError::ManifestMismatch);
+    }
+    Ok(Some(cached))
+}
+
+fn selected_candidate_for_target(
+    state: &ManagerState,
+    target: &Target,
+) -> CandidateResult<Option<SelectedCandidate>> {
+    state.validate()?;
+    let Some(selected) = state.selected_candidate.as_ref() else {
+        return Ok(None);
+    };
+    if selected.target.architecture != target.architecture {
+        return Err(CandidateError::ArchitectureMismatch {
+            recorded: selected.target.architecture.clone(),
+            current: target.architecture.clone(),
+        });
+    }
+    if selected.target.kernel_release != target.kernel_release {
+        return Err(CandidateError::KernelMismatch {
+            recorded: selected.target.kernel_release.clone(),
+            current: target.kernel_release.clone(),
+        });
+    }
+    Ok(Some(selected.clone()))
+}
+
+fn last_known_good_for_target(
+    state: &ManagerState,
+    target: &Target,
+) -> CandidateResult<Option<Attempt>> {
+    state.validate()?;
+    let Some(attempt) = state.last_known_good.as_ref() else {
+        return Ok(None);
+    };
+    if attempt.kernel_release != target.kernel_release {
+        return Err(CandidateError::KernelMismatch {
+            recorded: attempt.kernel_release.clone(),
+            current: target.kernel_release.clone(),
+        });
+    }
+    Ok(Some(attempt.clone()))
+}
+
+fn validate_selected_cache(
+    selected: &SelectedCandidate,
+    cached: &CachedBundle,
+) -> CandidateResult<()> {
+    if cached.bundle.manifest_sha256 != selected.manifest_sha256 {
+        return Err(CandidateError::ManifestMismatch);
+    }
+    if cached.bundle.origin != selected.origin {
+        return Err(CandidateError::OriginMismatch {
+            recorded: selected.origin,
+            actual: cached.bundle.origin,
+        });
+    }
+    Ok(())
 }
 
 fn current_owned_attempt(
@@ -508,6 +629,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const RELEASE: &str = "6.16.12-test";
 
     fn module(name: &str, abi: u32, dependencies: &[&str]) -> ValidatedModule {
@@ -585,6 +707,14 @@ mod tests {
         }
     }
 
+    fn selected_candidate(hash: &str, origin: ArtifactOrigin) -> SelectedCandidate {
+        SelectedCandidate {
+            target: target(),
+            manifest_sha256: hash.into(),
+            origin,
+        }
+    }
+
     struct Fixture {
         _root: tempfile::TempDir,
         state: PathBuf,
@@ -646,6 +776,110 @@ mod tests {
         assert!(matches!(
             load_owned_cached_bundle(&fixture.state, &cache_root, &contract, &target(), ""),
             Err(OwnershipError::InvalidBootId)
+        ));
+    }
+
+    #[test]
+    fn selected_and_known_good_records_never_fallback_to_each_other() {
+        let mut state = loaded_state("old-boot", RELEASE);
+        state.selected_candidate = Some(selected_candidate(
+            HASH_B,
+            ArtifactOrigin::ExplicitLocalBuild,
+        ));
+
+        assert_eq!(
+            selected_candidate_for_target(&state, &target())
+                .unwrap()
+                .unwrap()
+                .manifest_sha256,
+            HASH_B
+        );
+        assert_eq!(
+            last_known_good_for_target(&state, &target())
+                .unwrap()
+                .unwrap()
+                .manifest_sha256,
+            HASH
+        );
+
+        let empty = ManagerState::default();
+        assert!(selected_candidate_for_target(&empty, &target())
+            .unwrap()
+            .is_none());
+        assert!(last_known_good_for_target(&empty, &target())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn selected_record_is_bound_to_architecture_and_complete_kernel_release() {
+        let state = ManagerState {
+            selected_candidate: Some(selected_candidate(HASH, ArtifactOrigin::SignedRelease)),
+            ..ManagerState::default()
+        };
+        let mut another_architecture = target();
+        another_architecture.architecture = "aarch64".into();
+        assert!(matches!(
+            selected_candidate_for_target(&state, &another_architecture),
+            Err(CandidateError::ArchitectureMismatch { .. })
+        ));
+
+        let mut another_kernel = target();
+        another_kernel.kernel_release.push_str("-new");
+        assert!(matches!(
+            selected_candidate_for_target(&state, &another_kernel),
+            Err(CandidateError::KernelMismatch { .. })
+        ));
+        let known_good = loaded_state("old-boot", RELEASE);
+        assert!(matches!(
+            last_known_good_for_target(&known_good, &another_kernel),
+            Err(CandidateError::KernelMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn selected_cache_must_match_manifest_and_install_origin() {
+        let cached = cached_bundle();
+        let selected = selected_candidate(HASH, ArtifactOrigin::SignedRelease);
+        validate_selected_cache(&selected, &cached).unwrap();
+
+        let wrong_hash = selected_candidate(HASH_B, ArtifactOrigin::SignedRelease);
+        assert!(matches!(
+            validate_selected_cache(&wrong_hash, &cached),
+            Err(CandidateError::ManifestMismatch)
+        ));
+        let wrong_origin = selected_candidate(HASH, ArtifactOrigin::ExplicitLocalBuild);
+        assert!(matches!(
+            validate_selected_cache(&wrong_origin, &cached),
+            Err(CandidateError::OriginMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn selected_cache_resolution_uses_only_the_recorded_content_address() {
+        let fixture = Fixture::new();
+        let state = ManagerState {
+            selected_candidate: Some(selected_candidate(HASH_B, ArtifactOrigin::SignedRelease)),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&fixture.state, &state).unwrap();
+        let cache_root = fixture
+            .state
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("cache");
+
+        assert!(matches!(
+            load_selected_cached_bundle(
+                &fixture.state,
+                &cache_root,
+                &Contract::embedded().unwrap(),
+                &target(),
+            ),
+            Err(CandidateError::Cache(PreparationError::Io { path, .. }))
+                if path == cache_root.join(HASH_B)
         ));
     }
 
