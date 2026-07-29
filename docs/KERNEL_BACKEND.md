@@ -114,11 +114,14 @@ Schema-1 single-module metadata cannot be
 reinterpreted as a bundle. A transaction-wide state lock now covers pending,
 contract-order insertion, injected health qualification, reverse non-forced
 rollback and explicit unload. Its failure tests retain pending/ownership on any
-incomplete cleanup and never remove host dependencies. Production public keys,
-the Linux `finit_module`/`delete_module` adapter, native health checks, lifecycle
-job orchestration and package/service integration are still absent. With no
-trusted key in the embedded contract, remote module loading is impossible
-rather than implicitly insecure.
+incomplete cleanup and never remove host dependencies. The Linux adapter uses a
+fixed root-owned dependency loader, bounded execution, same-descriptor hash
+verification, `finit_module` without bypass flags and non-blocking
+`delete_module` without force. It is unit tested but not yet connected to a
+lifecycle job. Production public keys, native health checks, lifecycle job
+orchestration and package/service integration are still absent. With no trusted
+key in the embedded contract, remote module loading is impossible rather than
+implicitly insecure.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

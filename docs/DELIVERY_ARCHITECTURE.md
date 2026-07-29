@@ -249,6 +249,15 @@ verified pair from its private cache, using allowlisted dependencies and
 tree. Before loading, it proves that conflicting project modules and runtime
 objects are absent or owned by the current healthy session.
 
+The Linux adapter discovers `modprobe` only at a fixed system path and accepts
+it only as a root-owned executable not writable by group/other. It clears the
+environment, passes only contract dependency names with `--ignore-install`,
+uses no force option and kills a dependency command after a bounded timeout.
+Each project `.ko` is opened with `O_NOFOLLOW`; owner, mode, link count, exact
+size and signed hash are checked on the same descriptor passed to
+`finit_module(flags=0)`. Removal uses only non-blocking `delete_module` and
+never the force-unload flag.
+
 The durable attempt sequence is:
 
 ```text
@@ -431,7 +440,7 @@ They describe tested code in the repositories, not intent.
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
-| D10 | Privileged load, health, unload and rollback | partial | locked load/unload transaction and injected rollback failures pass; Linux syscall backend, native health contract and exact-kernel injection pending |
+| D10 | Privileged load, health, unload and rollback | partial | locked transactions, same-fd Linux syscall adapter and injected rollback/flag tests pass; native health wiring and exact-kernel injection pending |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |

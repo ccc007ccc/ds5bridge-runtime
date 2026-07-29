@@ -15,12 +15,25 @@ use crate::{
     ValidatedModule,
 };
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModuleError {
     #[error("invalid kernel module name: {0}")]
     InvalidName(String),
     #[error("unsafe kernel module file: {0}")]
     UnsafeFile(PathBuf),
+    #[error("unsafe kernel module runtime path: {0}")]
+    UnsafeRuntimePath(PathBuf),
+    #[error("kernel module {module} hash mismatch: expected {expected}, got {actual}")]
+    HashMismatch {
+        module: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("kernel module operations require effective uid 0")]
+    RequiresRoot,
     #[error("kernel module I/O during {operation} at {path}: {source}")]
     Io {
         operation: &'static str,
@@ -34,6 +47,8 @@ pub enum ModuleError {
     DependencyFailed { module: String, status: Option<i32> },
     #[error("loading kernel dependency {module} timed out")]
     DependencyTimeout { module: String },
+    #[error("kernel dependency {0} is still absent after modprobe succeeded")]
+    DependencyMissing(String),
     #[error("project module is already loaded: {0}")]
     AlreadyLoaded(String),
     #[error("kernel {operation} for {module} failed: {source}")]
