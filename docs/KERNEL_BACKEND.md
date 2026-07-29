@@ -111,10 +111,14 @@ cache, bounded fixed-origin HTTPS acquisition and schema-4 state machine are
 implemented and unit tested. The schema-4 state machine prevents overlapping
 load attempts and retains exact ownership across a daemon restart.
 Schema-1 single-module metadata cannot be
-reinterpreted as a bundle. Production public keys, lifecycle job orchestration,
-`finit_module`, health checks and package/service integration are intentionally
-absent. With no trusted key in the embedded contract, remote module loading is
-impossible rather than implicitly insecure.
+reinterpreted as a bundle. A transaction-wide state lock now covers pending,
+contract-order insertion, injected health qualification, reverse non-forced
+rollback and explicit unload. Its failure tests retain pending/ownership on any
+incomplete cleanup and never remove host dependencies. Production public keys,
+the Linux `finit_module`/`delete_module` adapter, native health checks, lifecycle
+job orchestration and package/service integration are still absent. With no
+trusted key in the embedded contract, remote module loading is impossible
+rather than implicitly insecure.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

@@ -1,15 +1,17 @@
 //! Verify and track the kernel backend before any privileged load operation.
 //!
-//! Network transport and `finit_module` deliberately live outside this crate.
 //! This layer turns signed release metadata into one exact, validated module
 //! bundle and persists the attempt state that prevents failed kernel bytes from
-//! becoming a boot loop.
+//! becoming a boot loop. Privileged module operations sit behind the narrow
+//! transaction traits so failure paths can be qualified without touching the
+//! running kernel.
 
 #![forbid(unsafe_code)]
 
 pub mod artifact;
 pub mod fetch;
 pub mod platform;
+pub mod transaction;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -1227,6 +1229,27 @@ impl ManagerState {
         self.last_known_good = Some(attempt.clone());
         self.loaded_attempt = Some(attempt.clone());
         self.pending_attempt = None;
+        Ok(())
+    }
+
+    /// Cancel a candidate that never reached a project-module insertion.
+    pub fn cancel_attempt(&mut self, attempt: &Attempt) -> Result<()> {
+        self.validate()?;
+        if self.pending_attempt.as_ref() != Some(attempt) {
+            return Err(Error::AttemptMismatch);
+        }
+        self.pending_attempt = None;
+        Ok(())
+    }
+
+    /// Quarantine one exact pending attempt after all inserted project modules
+    /// have been removed successfully.
+    pub fn fail_attempt(&mut self, attempt: &Attempt, reason: impl Into<String>) -> Result<()> {
+        self.validate()?;
+        if self.pending_attempt.as_ref() != Some(attempt) {
+            return Err(Error::AttemptMismatch);
+        }
+        self.fail_pending(reason)?;
         Ok(())
     }
 

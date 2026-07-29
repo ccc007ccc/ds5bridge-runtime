@@ -1,0 +1,905 @@
+//! Crash-safe kernel bundle load and unload transactions.
+//!
+//! The transaction owns the manager-state lock across every kernel operation.
+//! The concrete syscall backend and native health probe are injected so all
+//! rollback branches can be exercised without loading a module on the host.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::artifact::{load_cached_bundle, CachedBundle, PreparationError};
+use crate::{
+    load_state, save_state_atomic, Attempt, Contract, ManagerState, StateLock, Target,
+    ValidatedModule,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModuleError {
+    #[error("invalid kernel module name: {0}")]
+    InvalidName(String),
+    #[error("unsafe kernel module file: {0}")]
+    UnsafeFile(PathBuf),
+    #[error("kernel module I/O during {operation} at {path}: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("no trusted modprobe executable is available")]
+    DependencyLoaderUnavailable,
+    #[error("loading kernel dependency {module} failed with status {status:?}")]
+    DependencyFailed { module: String, status: Option<i32> },
+    #[error("loading kernel dependency {module} timed out")]
+    DependencyTimeout { module: String },
+    #[error("project module is already loaded: {0}")]
+    AlreadyLoaded(String),
+    #[error("kernel {operation} for {module} failed: {source}")]
+    Syscall {
+        operation: &'static str,
+        module: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("injected kernel operation failure: {0}")]
+    Injected(String),
+}
+
+pub type ModuleResult<T> = std::result::Result<T, ModuleError>;
+
+/// Operations permitted to change kernel module state.
+///
+/// Implementations must never force vermagic/modversion checks or force an
+/// unload. Dependencies are host modules and are deliberately not removed by
+/// rollback; only project modules successfully inserted by this transaction
+/// are eligible for removal.
+pub trait KernelModules {
+    fn is_loaded(&mut self, name: &str) -> ModuleResult<bool>;
+    fn ensure_dependencies(&mut self, dependencies: &[String]) -> ModuleResult<()>;
+    fn insert(&mut self, module: &ValidatedModule, path: &Path) -> ModuleResult<()>;
+    fn remove(&mut self, name: &str) -> ModuleResult<()>;
+}
+
+pub trait BundleHealth {
+    /// Qualify module ABI parameters, owned runtime nodes and the native bridge.
+    fn qualify(&mut self, bundle: &CachedBundle) -> std::result::Result<(), String>;
+}
+
+pub trait BundleQuiesce {
+    /// Stop owned bridge activity and remove USB/audio runtime before unload.
+    fn quiesce(&mut self, attempt: &Attempt) -> std::result::Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackDisposition {
+    Cancelled,
+    Quarantined,
+    PendingRecovery {
+        failed_unloads: Vec<String>,
+        state_error: Option<String>,
+    },
+}
+
+impl fmt::Display for RollbackDisposition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("candidate cancelled"),
+            Self::Quarantined => formatter.write_str("candidate quarantined"),
+            Self::PendingRecovery {
+                failed_unloads,
+                state_error,
+            } => write!(
+                formatter,
+                "pending recovery (failed unloads: {failed_unloads:?}, state error: {state_error:?})"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Preparation(#[from] PreparationError),
+    #[error(transparent)]
+    State(#[from] crate::Error),
+    #[error("validated bundle has inconsistent prepared-module topology")]
+    BundleTopology,
+    #[error("cannot inspect project module {module} before load: {reason}")]
+    Preflight { module: String, reason: String },
+    #[error("foreign or unowned project module is already loaded: {0}")]
+    ForeignModule(String),
+    #[error("cannot load allowlisted kernel dependencies: {0}")]
+    Dependencies(String),
+    #[error("candidate {phase} failed for {subject}: {reason}; {rollback}")]
+    Candidate {
+        phase: &'static str,
+        subject: String,
+        reason: String,
+        rollback: RollbackDisposition,
+    },
+    #[error(
+        "candidate passed health but ownership-state commit failed; modules remain loaded for recovery: {source}"
+    )]
+    CompletionState {
+        #[source]
+        source: crate::Error,
+    },
+    #[error("no manager-owned module bundle is recorded as loaded")]
+    NotOwned,
+    #[error("loaded ownership belongs to boot {recorded}, not current boot {current}")]
+    OwnershipBoot { recorded: String, current: String },
+    #[error("loaded ownership targets kernel {recorded}, not current kernel {current}")]
+    OwnershipKernel { recorded: String, current: String },
+    #[error("cannot inspect owned module {module} before unload: {reason}")]
+    UnloadPreflight { module: String, reason: String },
+    #[error("owned module disappeared before unload: {0}")]
+    OwnedModuleMissing(String),
+    #[error("cannot quiesce the owned bridge before module unload: {0}")]
+    Quiesce(String),
+    #[error("non-forced unload failed for {module}: {reason}; already removed: {removed:?}")]
+    Unload {
+        module: String,
+        reason: String,
+        removed: Vec<String>,
+    },
+    #[error(
+        "modules were unloaded but clearing ownership state failed; recovery must reconcile it: {source}"
+    )]
+    UnloadState {
+        #[source]
+        source: crate::Error,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Revalidate one immutable cache entry and load it as one durable attempt.
+pub fn load_cached_transaction(
+    state_path: &Path,
+    cache_directory: &Path,
+    contract: &Contract,
+    target: &Target,
+    boot_id: &str,
+    kernel: &mut impl KernelModules,
+    health: &mut impl BundleHealth,
+) -> Result<Attempt> {
+    let cached = load_cached_bundle(cache_directory, contract, target)?;
+    load_validated_transaction(state_path, &cached, boot_id, kernel, health)
+}
+
+fn load_validated_transaction(
+    state_path: &Path,
+    cached: &CachedBundle,
+    boot_id: &str,
+    kernel: &mut impl KernelModules,
+    health: &mut impl BundleHealth,
+) -> Result<Attempt> {
+    validate_prepared_topology(cached)?;
+    let attempt = Attempt {
+        boot_id: boot_id.to_owned(),
+        kernel_release: cached.bundle.kernel_release.clone(),
+        manifest_sha256: cached.bundle.manifest_sha256.clone(),
+    };
+
+    let _lock = StateLock::acquire(state_path)?;
+    let mut state = load_state(state_path)?;
+    state.begin_attempt(attempt.clone())?;
+    save_state_atomic(state_path, &state)?;
+
+    for module in &cached.bundle.modules {
+        match kernel.is_loaded(&module.name) {
+            Ok(false) => {}
+            Ok(true) => {
+                cancel_before_insertion(state_path, &mut state, &attempt)?;
+                return Err(Error::ForeignModule(module.name.clone()));
+            }
+            Err(error) => {
+                cancel_before_insertion(state_path, &mut state, &attempt)?;
+                return Err(Error::Preflight {
+                    module: module.name.clone(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+
+    let dependencies = ordered_dependencies(cached);
+    if let Err(error) = kernel.ensure_dependencies(&dependencies) {
+        cancel_before_insertion(state_path, &mut state, &attempt)?;
+        return Err(Error::Dependencies(error.to_string()));
+    }
+
+    let mut inserted = Vec::with_capacity(cached.bundle.modules.len());
+    for (module, prepared) in cached.bundle.modules.iter().zip(&cached.modules) {
+        if let Err(error) = kernel.insert(module, &prepared.path) {
+            let conflict = matches!(error, ModuleError::AlreadyLoaded(_));
+            let rollback = rollback_candidate(
+                state_path,
+                &mut state,
+                &attempt,
+                &inserted,
+                kernel,
+                !conflict,
+                "module insertion failed",
+            );
+            return Err(Error::Candidate {
+                phase: "module insertion",
+                subject: module.name.clone(),
+                reason: error.to_string(),
+                rollback,
+            });
+        }
+        inserted.push(module.name.clone());
+    }
+
+    if let Err(reason) = health.qualify(cached) {
+        let rollback = rollback_candidate(
+            state_path,
+            &mut state,
+            &attempt,
+            &inserted,
+            kernel,
+            true,
+            "native backend health check failed",
+        );
+        return Err(Error::Candidate {
+            phase: "health check",
+            subject: cached.bundle.bundle_name.clone(),
+            reason: nonempty_reason(reason, "health check failed"),
+            rollback,
+        });
+    }
+
+    state.complete_attempt(&attempt)?;
+    save_state_atomic(state_path, &state).map_err(|source| Error::CompletionState { source })?;
+    Ok(attempt)
+}
+
+/// Unload exactly the current-boot bundle recorded as manager-owned.
+///
+/// The caller-provided quiesce operation must remove the native USB/audio
+/// runtime first. Project modules are then removed in reverse contract order;
+/// dependencies are left to the distribution.
+pub fn unload_owned_transaction(
+    state_path: &Path,
+    contract: &Contract,
+    target: &Target,
+    boot_id: &str,
+    kernel: &mut impl KernelModules,
+    quiesce: &mut impl BundleQuiesce,
+) -> Result<Attempt> {
+    contract.validate()?;
+    let _lock = StateLock::acquire(state_path)?;
+    let mut state = load_state(state_path)?;
+    let attempt = state.loaded_attempt.clone().ok_or(Error::NotOwned)?;
+    if attempt.boot_id != boot_id {
+        return Err(Error::OwnershipBoot {
+            recorded: attempt.boot_id,
+            current: boot_id.to_owned(),
+        });
+    }
+    if attempt.kernel_release != target.kernel_release {
+        return Err(Error::OwnershipKernel {
+            recorded: attempt.kernel_release,
+            current: target.kernel_release.clone(),
+        });
+    }
+
+    for module in &contract.bundle.load_order {
+        match kernel.is_loaded(module) {
+            Ok(true) => {}
+            Ok(false) => return Err(Error::OwnedModuleMissing(module.clone())),
+            Err(error) => {
+                return Err(Error::UnloadPreflight {
+                    module: module.clone(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+
+    quiesce
+        .quiesce(&attempt)
+        .map_err(|reason| Error::Quiesce(nonempty_reason(reason, "quiesce failed")))?;
+
+    let mut removed = Vec::with_capacity(contract.bundle.load_order.len());
+    for module in contract.bundle.load_order.iter().rev() {
+        if let Err(error) = kernel.remove(module) {
+            return Err(Error::Unload {
+                module: module.clone(),
+                reason: error.to_string(),
+                removed,
+            });
+        }
+        removed.push(module.clone());
+    }
+
+    state.clear_loaded(&attempt)?;
+    save_state_atomic(state_path, &state).map_err(|source| Error::UnloadState { source })?;
+    Ok(attempt)
+}
+
+fn validate_prepared_topology(cached: &CachedBundle) -> Result<()> {
+    if cached.bundle.modules.len() != cached.modules.len()
+        || cached
+            .bundle
+            .modules
+            .iter()
+            .zip(&cached.modules)
+            .any(|(module, prepared)| module.name != prepared.name)
+    {
+        return Err(Error::BundleTopology);
+    }
+    Ok(())
+}
+
+fn ordered_dependencies(cached: &CachedBundle) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut dependencies = Vec::new();
+    for dependency in cached
+        .bundle
+        .modules
+        .iter()
+        .flat_map(|module| &module.kernel_dependencies)
+    {
+        if seen.insert(dependency.as_str()) {
+            dependencies.push(dependency.clone());
+        }
+    }
+    dependencies
+}
+
+fn cancel_before_insertion(
+    state_path: &Path,
+    state: &mut ManagerState,
+    attempt: &Attempt,
+) -> Result<()> {
+    state.cancel_attempt(attempt)?;
+    save_state_atomic(state_path, state)?;
+    Ok(())
+}
+
+fn rollback_candidate(
+    state_path: &Path,
+    state: &mut ManagerState,
+    attempt: &Attempt,
+    inserted: &[String],
+    kernel: &mut impl KernelModules,
+    quarantine: bool,
+    quarantine_reason: &'static str,
+) -> RollbackDisposition {
+    let mut failed_unloads = Vec::new();
+    for module in inserted.iter().rev() {
+        if let Err(error) = kernel.remove(module) {
+            failed_unloads.push(format!("{module}: {error}"));
+        }
+    }
+    if !failed_unloads.is_empty() {
+        return RollbackDisposition::PendingRecovery {
+            failed_unloads,
+            state_error: None,
+        };
+    }
+
+    let transition = if quarantine {
+        state.fail_attempt(attempt, quarantine_reason)
+    } else {
+        state.cancel_attempt(attempt)
+    };
+    if let Err(error) = transition {
+        return RollbackDisposition::PendingRecovery {
+            failed_unloads,
+            state_error: Some(error.to_string()),
+        };
+    }
+    if let Err(error) = save_state_atomic(state_path, state) {
+        return RollbackDisposition::PendingRecovery {
+            failed_unloads,
+            state_error: Some(error.to_string()),
+        };
+    }
+
+    if quarantine {
+        RollbackDisposition::Quarantined
+    } else {
+        RollbackDisposition::Cancelled
+    }
+}
+
+fn nonempty_reason(reason: String, fallback: &'static str) -> String {
+    if reason.is_empty() {
+        fallback.to_owned()
+    } else {
+        reason
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact::PreparedModule;
+    use crate::{ArtifactOrigin, ValidatedBundle};
+    use std::collections::BTreeSet;
+
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const RELEASE: &str = "6.16.12-test";
+
+    fn module(name: &str, abi: u32, dependencies: &[&str]) -> ValidatedModule {
+        ValidatedModule {
+            name: name.into(),
+            role: format!("{name}-role"),
+            version: "0.1.0".into(),
+            abi,
+            implementation_stage: 8,
+            vermagic: format!("{RELEASE} SMP "),
+            upstream_commit: None,
+            kernel_dependencies: dependencies.iter().map(|value| (*value).into()).collect(),
+            file: format!("{name}.ko.zst"),
+            size: 1,
+            compressed_sha256: HASH.into(),
+            uncompressed_file: format!("{name}.ko"),
+            uncompressed_size: 1,
+            uncompressed_sha256: HASH.into(),
+        }
+    }
+
+    fn cached_bundle() -> CachedBundle {
+        let modules = vec![
+            module("ds5bridge_vhci", 4, &["udc-core"]),
+            module(
+                "ds5bridge_gadget",
+                2,
+                &["libcomposite", "u_audio", "udc-core"],
+            ),
+        ];
+        CachedBundle {
+            path: "/cache/manifest".into(),
+            modules: modules
+                .iter()
+                .map(|module| PreparedModule {
+                    name: module.name.clone(),
+                    path: PathBuf::from("/cache/manifest").join(&module.uncompressed_file),
+                })
+                .collect(),
+            bundle: ValidatedBundle {
+                origin: ArtifactOrigin::SignedRelease,
+                target_id: "test-x86_64".into(),
+                architecture: "x86_64".into(),
+                kernel_release: RELEASE.into(),
+                bundle_name: "ds5bridge-native-usb".into(),
+                implementation_stage: 8,
+                descriptor_contract_revision: 2,
+                manifest_sha256: HASH.into(),
+                modules,
+            },
+        }
+    }
+
+    fn target() -> Target {
+        Target {
+            architecture: "x86_64".into(),
+            kernel_release: RELEASE.into(),
+        }
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        state: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let state = root.path().join("state/state.json");
+            Self { _root: root, state }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeKernel {
+        loaded: BTreeSet<String>,
+        events: Vec<String>,
+        fail_dependencies: bool,
+        fail_insert: Option<String>,
+        conflict_insert: Option<String>,
+        fail_remove: Option<String>,
+    }
+
+    impl KernelModules for FakeKernel {
+        fn is_loaded(&mut self, name: &str) -> ModuleResult<bool> {
+            self.events.push(format!("inspect:{name}"));
+            Ok(self.loaded.contains(name))
+        }
+
+        fn ensure_dependencies(&mut self, dependencies: &[String]) -> ModuleResult<()> {
+            self.events
+                .push(format!("dependencies:{}", dependencies.join(",")));
+            if self.fail_dependencies {
+                Err(ModuleError::Injected("dependencies".into()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn insert(&mut self, module: &ValidatedModule, _path: &Path) -> ModuleResult<()> {
+            self.events.push(format!("insert:{}", module.name));
+            if self.conflict_insert.as_deref() == Some(module.name.as_str()) {
+                return Err(ModuleError::AlreadyLoaded(module.name.clone()));
+            }
+            if self.fail_insert.as_deref() == Some(module.name.as_str()) {
+                return Err(ModuleError::Injected(format!("insert {}", module.name)));
+            }
+            if !self.loaded.insert(module.name.clone()) {
+                return Err(ModuleError::AlreadyLoaded(module.name.clone()));
+            }
+            Ok(())
+        }
+
+        fn remove(&mut self, name: &str) -> ModuleResult<()> {
+            self.events.push(format!("remove:{name}"));
+            if self.fail_remove.as_deref() == Some(name) {
+                return Err(ModuleError::Injected(format!("remove {name}")));
+            }
+            self.loaded.remove(name);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeHealth {
+        calls: usize,
+        failure: Option<String>,
+    }
+
+    impl BundleHealth for FakeHealth {
+        fn qualify(&mut self, _bundle: &CachedBundle) -> std::result::Result<(), String> {
+            self.calls += 1;
+            match self.failure.take() {
+                Some(reason) => Err(reason),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeQuiesce {
+        calls: usize,
+        failure: Option<String>,
+    }
+
+    impl BundleQuiesce for FakeQuiesce {
+        fn quiesce(&mut self, _attempt: &Attempt) -> std::result::Result<(), String> {
+            self.calls += 1;
+            match self.failure.take() {
+                Some(reason) => Err(reason),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn load_success(fixture: &Fixture, kernel: &mut FakeKernel) -> Attempt {
+        load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn healthy_pair_is_loaded_in_order_and_owned_durably() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel::default();
+        let mut health = FakeHealth::default();
+        let attempt = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut health,
+        )
+        .unwrap();
+
+        assert_eq!(health.calls, 1);
+        assert_eq!(
+            kernel.events,
+            [
+                "inspect:ds5bridge_vhci",
+                "inspect:ds5bridge_gadget",
+                "dependencies:udc-core,libcomposite,u_audio",
+                "insert:ds5bridge_vhci",
+                "insert:ds5bridge_gadget",
+            ]
+        );
+        let state = load_state(&fixture.state).unwrap();
+        assert_eq!(state.last_known_good, Some(attempt.clone()));
+        assert_eq!(state.loaded_attempt, Some(attempt));
+        assert!(state.pending_attempt.is_none());
+    }
+
+    #[test]
+    fn foreign_module_cancels_pending_without_quarantining_candidate() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel::default();
+        kernel.loaded.insert("ds5bridge_vhci".into());
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::ForeignModule(ref name) if name == "ds5bridge_vhci"));
+        let state = load_state(&fixture.state).unwrap();
+        assert!(state.pending_attempt.is_none());
+        assert!(state.quarantine.is_empty());
+    }
+
+    #[test]
+    fn dependency_failure_happens_before_insertion_and_does_not_quarantine() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel {
+            fail_dependencies: true,
+            ..FakeKernel::default()
+        };
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::Dependencies(_)));
+        assert!(!kernel
+            .events
+            .iter()
+            .any(|event| event.starts_with("insert:")));
+        let state = load_state(&fixture.state).unwrap();
+        assert!(state.pending_attempt.is_none());
+        assert!(state.quarantine.is_empty());
+    }
+
+    #[test]
+    fn second_insert_failure_unloads_first_and_quarantines_exact_pair() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel {
+            fail_insert: Some("ds5bridge_gadget".into()),
+            ..FakeKernel::default()
+        };
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Candidate {
+                rollback: RollbackDisposition::Quarantined,
+                ..
+            }
+        ));
+        assert!(kernel.loaded.is_empty());
+        assert!(kernel.events.ends_with(&["remove:ds5bridge_vhci".into()]));
+        let state = load_state(&fixture.state).unwrap();
+        assert!(state.pending_attempt.is_none());
+        assert!(state.quarantine.contains_key(HASH));
+    }
+
+    #[test]
+    fn insertion_conflict_rolls_back_without_blaming_candidate_bytes() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel {
+            conflict_insert: Some("ds5bridge_gadget".into()),
+            ..FakeKernel::default()
+        };
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Candidate {
+                rollback: RollbackDisposition::Cancelled,
+                ..
+            }
+        ));
+        let state = load_state(&fixture.state).unwrap();
+        assert!(state.pending_attempt.is_none());
+        assert!(state.quarantine.is_empty());
+    }
+
+    #[test]
+    fn health_failure_unloads_in_reverse_order_then_quarantines() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel::default();
+        let mut health = FakeHealth {
+            failure: Some("native nodes incomplete".into()),
+            ..FakeHealth::default()
+        };
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut health,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Candidate {
+                phase: "health check",
+                rollback: RollbackDisposition::Quarantined,
+                ..
+            }
+        ));
+        assert!(kernel.events.ends_with(&[
+            "remove:ds5bridge_gadget".into(),
+            "remove:ds5bridge_vhci".into(),
+        ]));
+        assert!(load_state(&fixture.state)
+            .unwrap()
+            .quarantine
+            .contains_key(HASH));
+    }
+
+    #[test]
+    fn rollback_failure_keeps_pending_for_same_boot_recovery() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel {
+            fail_insert: Some("ds5bridge_gadget".into()),
+            fail_remove: Some("ds5bridge_vhci".into()),
+            ..FakeKernel::default()
+        };
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            "boot-a",
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Candidate {
+                rollback: RollbackDisposition::PendingRecovery { .. },
+                ..
+            }
+        ));
+        let state = load_state(&fixture.state).unwrap();
+        assert!(state.pending_attempt.is_some());
+        assert!(state.quarantine.is_empty());
+        assert!(kernel.loaded.contains("ds5bridge_vhci"));
+    }
+
+    #[test]
+    fn explicit_unload_quiesces_then_removes_reverse_order_and_keeps_lkg() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel::default();
+        let attempt = load_success(&fixture, &mut kernel);
+        kernel.events.clear();
+        let mut quiesce = FakeQuiesce::default();
+
+        let unloaded = unload_owned_transaction(
+            &fixture.state,
+            &Contract::embedded().unwrap(),
+            &target(),
+            "boot-a",
+            &mut kernel,
+            &mut quiesce,
+        )
+        .unwrap();
+
+        assert_eq!(unloaded, attempt.clone());
+        assert_eq!(quiesce.calls, 1);
+        assert!(kernel.events.ends_with(&[
+            "remove:ds5bridge_gadget".into(),
+            "remove:ds5bridge_vhci".into(),
+        ]));
+        let state = load_state(&fixture.state).unwrap();
+        assert!(state.loaded_attempt.is_none());
+        assert_eq!(state.last_known_good, Some(attempt));
+    }
+
+    #[test]
+    fn unload_failure_retains_ownership_and_never_forces_or_removes_dependencies() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel::default();
+        let attempt = load_success(&fixture, &mut kernel);
+        kernel.events.clear();
+        kernel.fail_remove = Some("ds5bridge_vhci".into());
+
+        let error = unload_owned_transaction(
+            &fixture.state,
+            &Contract::embedded().unwrap(),
+            &target(),
+            "boot-a",
+            &mut kernel,
+            &mut FakeQuiesce::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Unload {
+                ref module,
+                ref removed,
+                ..
+            } if module == "ds5bridge_vhci" && removed == &["ds5bridge_gadget"]
+        ));
+        assert_eq!(
+            load_state(&fixture.state).unwrap().loaded_attempt,
+            Some(attempt)
+        );
+        assert!(kernel.loaded.contains("ds5bridge_vhci"));
+        assert!(!kernel.loaded.contains("ds5bridge_gadget"));
+        assert!(!kernel.events.iter().any(|event| event.contains("udc-core")));
+    }
+
+    #[test]
+    fn unload_refuses_absent_or_cross_boot_ownership_before_quiescing() {
+        let fixture = Fixture::new();
+        let mut kernel = FakeKernel::default();
+        let mut quiesce = FakeQuiesce::default();
+        assert!(matches!(
+            unload_owned_transaction(
+                &fixture.state,
+                &Contract::embedded().unwrap(),
+                &target(),
+                "boot-a",
+                &mut kernel,
+                &mut quiesce,
+            ),
+            Err(Error::NotOwned)
+        ));
+
+        load_success(&fixture, &mut kernel);
+        assert!(matches!(
+            unload_owned_transaction(
+                &fixture.state,
+                &Contract::embedded().unwrap(),
+                &target(),
+                "boot-b",
+                &mut kernel,
+                &mut quiesce,
+            ),
+            Err(Error::OwnershipBoot { .. })
+        ));
+        assert_eq!(quiesce.calls, 0);
+    }
+
+    #[test]
+    fn inconsistent_prepared_topology_never_persists_pending() {
+        let fixture = Fixture::new();
+        let mut cached = cached_bundle();
+        cached.modules.reverse();
+        let error = load_validated_transaction(
+            &fixture.state,
+            &cached,
+            "boot-a",
+            &mut FakeKernel::default(),
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::BundleTopology));
+        assert!(!fixture.state.exists());
+    }
+}

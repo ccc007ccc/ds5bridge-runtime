@@ -431,7 +431,7 @@ They describe tested code in the repositories, not intent.
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
-| D10 | Privileged load, health, unload and rollback | partial | current-boot ownership state exists; syscall transaction, health contract and exact-kernel failure injection pending |
+| D10 | Privileged load, health, unload and rollback | partial | locked load/unload transaction and injected rollback failures pass; Linux syscall backend, native health contract and exact-kernel injection pending |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |
