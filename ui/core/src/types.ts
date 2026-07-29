@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 7;
+export const PROTOCOL_VERSION = 8;
 
 export type BridgeState =
   | "no_controller"
@@ -38,6 +38,7 @@ export type LifecycleState =
   | "module_missing"
   | "module_partial"
   | "module_incompatible"
+  | "module_unowned"
   | "module_loaded"
   | "security_blocked";
 export type RuntimeBundleState =
@@ -100,6 +101,23 @@ export interface RuntimeBundleStatus {
   udc_present: boolean;
   uac_state_present: boolean;
   uac_device_present: boolean;
+  ownership: RuntimeOwnershipStatus;
+}
+
+export type RuntimeOwnershipState = "missing" | "owned" | "unowned" | "stale" | "invalid";
+
+export interface RuntimeOwnershipStatus {
+  state: RuntimeOwnershipState;
+  current_boot_recorded: boolean;
+  manifest_sha256?: string;
+  reason?:
+    | "platform_unavailable"
+    | "ownership_not_recorded"
+    | "ownership_stale"
+    | "ownership_state_invalid"
+    | "ownership_cache_invalid"
+    | "owned_runtime_mismatch";
+  detail?: string;
 }
 
 export interface RuntimeModuleStatus {
@@ -109,7 +127,12 @@ export interface RuntimeModuleStatus {
   actual_abi?: number;
   version?: string;
   compatible: boolean;
-  reason?: "not_loaded" | "abi_unavailable" | "abi_mismatch";
+  reason?:
+    | "not_loaded"
+    | "abi_unavailable"
+    | "abi_mismatch"
+    | "version_unavailable"
+    | "version_mismatch";
 }
 
 export interface ActionCapability {
@@ -145,6 +168,7 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
     udc_present: false,
     uac_state_present: false,
     uac_device_present: false,
+    ownership: { state: "missing", current_boot_recorded: false },
   },
   release_trust_configured: false,
   actions: {

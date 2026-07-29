@@ -363,6 +363,11 @@ describe("kernel lifecycle controls", () => {
       udc_present: true,
       uac_state_present: true,
       uac_device_present: true,
+      ownership: {
+        state: "unowned" as const,
+        current_boot_recorded: false,
+        reason: "ownership_not_recorded" as const,
+      },
     },
     actions: {
       ...DEFAULT_SYSTEM_STATUS.actions,
@@ -394,6 +399,8 @@ describe("kernel lifecycle controls", () => {
     );
     expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
     expect(screen.getByText("ABI 3 / 4")).toBeTruthy();
+    expect(screen.getByText("Not manager-owned")).toBeTruthy();
+    expect(screen.getByText(/will not be adopted/)).toBeTruthy();
     expect(screen.getByTestId("system-install")).toHaveProperty("disabled", true);
     expect(screen.getByText(/No production kernel-release signing key/)).toBeTruthy();
     fireEvent.click(screen.getByTestId("system-refresh"));
@@ -417,6 +424,8 @@ describe("kernel lifecycle controls", () => {
       />,
     );
     expect(screen.getByText("模块不兼容")).toBeTruthy();
+    expect(screen.getByText("不属于当前管理器")).toBeTruthy();
+    expect(screen.getByText(/不会自动接管/)).toBeTruthy();
     expect(screen.getByRole("radio", { name: "连接手柄时" })).toBeTruthy();
     expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
   });

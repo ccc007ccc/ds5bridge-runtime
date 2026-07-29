@@ -46,6 +46,7 @@
       "module_missing": "需要安装模块",
       "module_partial": "模块不完整",
       "module_incompatible": "模块不兼容",
+      "module_unowned": "模块所有权未通过",
       "module_loaded": "模块已加载",
       "security_blocked": "被安全策略阻止"
     },
@@ -53,10 +54,26 @@
     "kernel": "运行中的内核",
     "provider": "适配来源",
     "security": "模块安全策略",
+    "ownership": "管理器所有权",
     "modules": "内核模块包",
     "modulesUnknown": "暂时无法读取模块状态。",
     "unavailable": "不可用",
     "abi": "ABI {actual} / {expected}",
+    "ownershipState": {
+      "missing": "尚未加载",
+      "owned": "已验证为本次启动所有",
+      "unowned": "不属于当前管理器",
+      "stale": "属于其他启动或内核",
+      "invalid": "所有权验证失败"
+    },
+    "ownershipReason": {
+      "platform_unavailable": "无法读取当前内核或启动标识。",
+      "ownership_not_recorded": "检测到的 DS5Bridge 模块不是由当前管理器加载，不会自动接管。",
+      "ownership_stale": "所有权记录属于其他启动或内核，不能继续使用。",
+      "ownership_state_invalid": "内核管理器状态无效或路径不安全。",
+      "ownership_cache_invalid": "无法重新验证记录为已加载的精确缓存。",
+      "owned_runtime_mismatch": "当前运行的模块已不再匹配其验证缓存。"
+    },
     "providerName": {
       "steam_os": "SteamOS / Neptune",
       "arch": "Arch 系",
@@ -158,6 +175,9 @@
   "diagnostics": {
     "state": "状态",
     "systemState": "系统状态",
+    "moduleOwnership": "模块所有权",
+    "moduleManifest": "模块清单",
+    "moduleOwnershipDetail": "所有权详情",
     "connection": "连接",
     "protocol": "协议版本",
     "loadPolicy": "加载策略",

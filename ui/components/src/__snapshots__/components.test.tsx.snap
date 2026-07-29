@@ -16,6 +16,7 @@ exports[`every component renders in both shells > decky: diagnostics 1`] = `
     >
       state           bridged
 system state    probe_failed
+module ownershipmissing
 connection      connected
 protocol        1
 load policy     startup
@@ -286,6 +287,7 @@ exports[`every component renders in both shells > desktop: diagnostics 1`] = `
     >
       state           bridged
 system state    probe_failed
+module ownershipmissing
 connection      connected
 protocol        1
 load policy     startup
@@ -766,6 +768,7 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
       >
         状态              bridged
 系统状态            probe_failed
+模块所有权           missing
 连接              connected
 协议版本            1
 加载策略            startup

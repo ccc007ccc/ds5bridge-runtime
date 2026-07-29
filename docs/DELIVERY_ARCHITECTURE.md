@@ -268,6 +268,12 @@ probe model. This phase deliberately does not require a controller: per-session
 HID/audio health remains the supervisor's responsibility after a controller is
 attached.
 
+Immutable cache bytes are revalidated when the service starts, on an explicit
+refresh and after a lifecycle transaction changes ownership. The daemon retains
+only that verified manifest snapshot; its frequent controller-attach check reads
+the small ABI/version attributes and device identities, never rehashing or
+reparsing `.ko` files in the input path.
+
 The durable attempt sequence is:
 
 ```text
@@ -450,11 +456,11 @@ They describe tested code in the repositories, not intent.
 | D04 | Atomic pending/LKG/quarantine/index/ownership state | done | schema-4 locked state and boot-recovery tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
-| D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
+| D07 | Always-available lifecycle service and protocol | done | protocol-8 socket/status/ownership/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
 | D10 | Privileged load, health, unload and rollback | partial | locked transactions, same-fd Linux syscalls, exact native-readiness probing and injected rollback/flag tests pass; lifecycle job and exact-kernel injection pending |
-| D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
+| D11 | Startup/controller/manual policy | partial | private fail-closed persistence and current-boot ownership are mandatory for every attach; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |
 | D14 | SteamOS Decky bootstrap/install/uninstall | partial | audited root/API manifest and package guards exist; fixed bootstrap, service install/remove and fresh SteamOS acceptance pending |

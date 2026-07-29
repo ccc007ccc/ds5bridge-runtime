@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 
 use ds5_kernel_manager::artifact::CachedBundle;
 use ds5_kernel_manager::platform::{self, HostPlatform, UnsignedModulePolicy};
-use ds5_kernel_manager::transaction::BundleHealth;
+use ds5_kernel_manager::transaction::{load_owned_cached_bundle, BundleHealth, OwnershipError};
 use ds5_kernel_manager::Contract;
 use rustix::fs::{open, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
+pub const KERNEL_STATE_PATH: &str = "/var/lib/ds5bridge/kernel/state/state.json";
+pub const KERNEL_CACHE_ROOT: &str = "/var/lib/ds5bridge/kernel/cache";
 const SETTINGS_SCHEMA: u32 = 1;
 const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
 const MAX_SYSFS_VALUE: u64 = 4 * 1024;
@@ -113,6 +115,7 @@ impl Default for LifecycleStatus {
                 udc_present: false,
                 uac_state_present: false,
                 uac_device_present: false,
+                ownership: RuntimeOwnershipStatus::missing(),
             },
             release_trust_configured: false,
             settings_error: None,
@@ -137,6 +140,7 @@ pub enum LifecycleState {
     ModuleMissing,
     ModulePartial,
     ModuleIncompatible,
+    ModuleUnowned,
     ModuleLoaded,
     SecurityBlocked,
 }
@@ -148,14 +152,53 @@ pub struct RuntimeBundleStatus {
     pub udc_present: bool,
     pub uac_state_present: bool,
     pub uac_device_present: bool,
+    pub ownership: RuntimeOwnershipStatus,
 }
 
 impl RuntimeBundleStatus {
-    pub fn can_attach(&self) -> bool {
+    fn native_ready(&self) -> bool {
         self.state == RuntimeBundleState::LoadedCompatible
             && self.udc_present
             && self.uac_state_present
             && self.uac_device_present
+    }
+
+    pub fn can_attach(&self) -> bool {
+        self.native_ready() && self.ownership.state == RuntimeOwnershipState::Owned
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeOwnershipState {
+    Missing,
+    Owned,
+    Unowned,
+    Stale,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RuntimeOwnershipStatus {
+    pub state: RuntimeOwnershipState,
+    pub current_boot_recorded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl RuntimeOwnershipStatus {
+    const fn missing() -> Self {
+        Self {
+            state: RuntimeOwnershipState::Missing,
+            current_boot_recorded: false,
+            manifest_sha256: None,
+            reason: None,
+            detail: None,
+        }
     }
 }
 
@@ -221,21 +264,44 @@ impl ActionCapability {
 struct PlatformSnapshot {
     platform: Option<HostPlatform>,
     error: Option<String>,
+    ownership: OwnershipSnapshot,
 }
 
 impl PlatformSnapshot {
-    fn probe() -> Self {
+    fn probe(contract: &Contract, manager_paths: &ManagerPaths) -> Self {
         match platform::probe_host() {
-            Ok(platform) => Self {
-                platform: Some(platform),
-                error: None,
-            },
+            Ok(platform) => {
+                let ownership = resolve_ownership(contract, manager_paths, &platform);
+                Self {
+                    platform: Some(platform),
+                    error: None,
+                    ownership,
+                }
+            }
             Err(error) => Self {
                 platform: None,
                 error: Some(error.to_string()),
+                ownership: OwnershipSnapshot::Failed {
+                    state: RuntimeOwnershipState::Invalid,
+                    current_boot_recorded: false,
+                    reason: "platform_unavailable",
+                    detail: None,
+                },
             },
         }
     }
+}
+
+#[derive(Debug, Clone)]
+enum OwnershipSnapshot {
+    Missing,
+    Verified(CachedBundle),
+    Failed {
+        state: RuntimeOwnershipState,
+        current_boot_recorded: bool,
+        reason: &'static str,
+        detail: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +311,21 @@ struct RuntimePaths {
     uac_state: PathBuf,
     uac_device_number: PathBuf,
     uac_device: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct ManagerPaths {
+    state: PathBuf,
+    cache_root: PathBuf,
+}
+
+impl Default for ManagerPaths {
+    fn default() -> Self {
+        Self {
+            state: KERNEL_STATE_PATH.into(),
+            cache_root: KERNEL_CACHE_ROOT.into(),
+        }
+    }
 }
 
 impl Default for RuntimePaths {
@@ -281,7 +362,7 @@ impl BundleHealth for NativeBundleHealth {
         let deadline = Instant::now() + self.timeout;
         loop {
             let status = candidate_runtime_bundle(bundle, &self.paths);
-            if status.can_attach() {
+            if status.native_ready() {
                 return Ok(());
             }
             let now = Instant::now();
@@ -303,16 +384,22 @@ pub struct Lifecycle {
     settings_error: Mutex<Option<String>>,
     platform: RwLock<PlatformSnapshot>,
     runtime_paths: RuntimePaths,
+    manager_paths: ManagerPaths,
 }
 
 impl Lifecycle {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::open_with_paths(path.into(), RuntimePaths::default())
+        Self::open_with_paths(
+            path.into(),
+            RuntimePaths::default(),
+            ManagerPaths::default(),
+        )
     }
 
     fn open_with_paths(
         settings_path: PathBuf,
         runtime_paths: RuntimePaths,
+        manager_paths: ManagerPaths,
     ) -> Result<Self, String> {
         let contract = Contract::embedded().map_err(|error| error.to_string())?;
         let (settings, settings_error) = match load_settings(&settings_path) {
@@ -327,13 +414,15 @@ impl Lifecycle {
             Ok(None) => (Settings::default(), None),
             Err(error) => (Settings::fail_closed(), Some(error)),
         };
+        let platform = PlatformSnapshot::probe(&contract, &manager_paths);
         Ok(Self {
             contract,
             settings_path,
             settings: Mutex::new(settings),
             settings_error: Mutex::new(settings_error),
-            platform: RwLock::new(PlatformSnapshot::probe()),
+            platform: RwLock::new(platform),
             runtime_paths,
+            manager_paths,
         })
     }
 
@@ -341,7 +430,8 @@ impl Lifecycle {
         *self
             .platform
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PlatformSnapshot::probe();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            PlatformSnapshot::probe(&self.contract, &self.manager_paths);
     }
 
     pub fn load_policy(&self) -> LoadPolicy {
@@ -370,7 +460,11 @@ impl Lifecycle {
     }
 
     pub fn runtime_bundle(&self) -> RuntimeBundleStatus {
-        runtime_bundle(&self.contract, &self.runtime_paths)
+        let snapshot = self
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runtime_bundle(&self.contract, &self.runtime_paths, &snapshot.ownership)
     }
 
     pub fn status(&self, bridge_active: bool) -> LifecycleStatus {
@@ -380,21 +474,25 @@ impl Lifecycle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let load_policy = self.load_policy();
-        let bundle = self.runtime_bundle();
+        let bundle = runtime_bundle(&self.contract, &self.runtime_paths, &snapshot.ownership);
         let release_trust_configured = !self.contract.trusted_public_keys.is_empty();
         let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
             platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
         });
         let state = if snapshot.platform.is_none() {
             LifecycleState::ProbeFailed
-        } else if security_blocked && bundle.state != RuntimeBundleState::LoadedCompatible {
+        } else if bundle.can_attach() {
+            LifecycleState::ModuleLoaded
+        } else if bundle.ownership.state != RuntimeOwnershipState::Missing {
+            LifecycleState::ModuleUnowned
+        } else if security_blocked {
             LifecycleState::SecurityBlocked
         } else {
             match bundle.state {
                 RuntimeBundleState::Missing => LifecycleState::ModuleMissing,
                 RuntimeBundleState::Partial => LifecycleState::ModulePartial,
                 RuntimeBundleState::Incompatible => LifecycleState::ModuleIncompatible,
-                RuntimeBundleState::LoadedCompatible => LifecycleState::ModuleLoaded,
+                RuntimeBundleState::LoadedCompatible => LifecycleState::ModuleUnowned,
             }
         };
         let release_unavailable = if release_trust_configured {
@@ -433,7 +531,11 @@ impl Lifecycle {
     }
 }
 
-fn runtime_bundle(contract: &Contract, paths: &RuntimePaths) -> RuntimeBundleStatus {
+fn runtime_bundle(
+    contract: &Contract,
+    paths: &RuntimePaths,
+    ownership: &OwnershipSnapshot,
+) -> RuntimeBundleStatus {
     let expected = contract
         .bundle
         .modules
@@ -444,7 +546,9 @@ fn runtime_bundle(contract: &Contract, paths: &RuntimePaths) -> RuntimeBundleSta
             version: None,
         })
         .collect::<Vec<_>>();
-    runtime_bundle_from_expected(&expected, paths)
+    let mut status = runtime_bundle_from_expected(&expected, paths);
+    status.ownership = classify_ownership(&status, ownership, paths);
+    status
 }
 
 fn candidate_runtime_bundle(bundle: &CachedBundle, paths: &RuntimePaths) -> RuntimeBundleStatus {
@@ -492,6 +596,104 @@ fn runtime_bundle_from_expected(
         udc_present: is_directory(&paths.udc),
         uac_state_present: is_directory(&paths.uac_state),
         uac_device_present: uac_device_matches_sysfs(paths),
+        ownership: RuntimeOwnershipStatus::missing(),
+    }
+}
+
+fn classify_ownership(
+    runtime: &RuntimeBundleStatus,
+    owned: &OwnershipSnapshot,
+    paths: &RuntimePaths,
+) -> RuntimeOwnershipStatus {
+    match owned {
+        OwnershipSnapshot::Verified(cached) => {
+            let manifest_sha256 = Some(cached.bundle.manifest_sha256.clone());
+            let exact = candidate_runtime_bundle(cached, paths);
+            if exact.native_ready() {
+                RuntimeOwnershipStatus {
+                    state: RuntimeOwnershipState::Owned,
+                    current_boot_recorded: true,
+                    manifest_sha256,
+                    reason: None,
+                    detail: None,
+                }
+            } else {
+                RuntimeOwnershipStatus {
+                    state: RuntimeOwnershipState::Invalid,
+                    current_boot_recorded: true,
+                    manifest_sha256,
+                    reason: Some("owned_runtime_mismatch"),
+                    detail: Some(describe_health_failure(&exact)),
+                }
+            }
+        }
+        OwnershipSnapshot::Missing if runtime.modules.iter().any(|module| module.loaded) => {
+            RuntimeOwnershipStatus {
+                state: RuntimeOwnershipState::Unowned,
+                current_boot_recorded: false,
+                manifest_sha256: None,
+                reason: Some("ownership_not_recorded"),
+                detail: None,
+            }
+        }
+        OwnershipSnapshot::Missing => RuntimeOwnershipStatus::missing(),
+        OwnershipSnapshot::Failed {
+            state,
+            current_boot_recorded,
+            reason,
+            detail,
+        } => RuntimeOwnershipStatus {
+            state: *state,
+            current_boot_recorded: *current_boot_recorded,
+            manifest_sha256: None,
+            reason: Some(reason),
+            detail: detail.clone(),
+        },
+    }
+}
+
+fn resolve_ownership(
+    contract: &Contract,
+    manager_paths: &ManagerPaths,
+    platform: &HostPlatform,
+) -> OwnershipSnapshot {
+    match load_owned_cached_bundle(
+        &manager_paths.state,
+        &manager_paths.cache_root,
+        contract,
+        &platform.target,
+        &platform.boot_id,
+    ) {
+        Ok(Some(cached)) => OwnershipSnapshot::Verified(cached),
+        Ok(None) => OwnershipSnapshot::Missing,
+        Err(
+            error @ (OwnershipError::BootMismatch { .. } | OwnershipError::KernelMismatch { .. }),
+        ) => OwnershipSnapshot::Failed {
+            state: RuntimeOwnershipState::Stale,
+            current_boot_recorded: false,
+            reason: "ownership_stale",
+            detail: Some(error.to_string()),
+        },
+        Err(error @ OwnershipError::State(_)) => OwnershipSnapshot::Failed {
+            state: RuntimeOwnershipState::Invalid,
+            current_boot_recorded: false,
+            reason: "ownership_state_invalid",
+            detail: Some(error.to_string()),
+        },
+        Err(error @ (OwnershipError::Cache(_) | OwnershipError::ManifestMismatch)) => {
+            OwnershipSnapshot::Failed {
+                state: RuntimeOwnershipState::Invalid,
+                current_boot_recorded: true,
+                reason: "ownership_cache_invalid",
+                detail: Some(error.to_string()),
+            }
+        }
+        Err(error @ OwnershipError::InvalidBootId) => OwnershipSnapshot::Failed {
+            state: RuntimeOwnershipState::Invalid,
+            current_boot_recorded: false,
+            reason: "platform_unavailable",
+            detail: Some(error.to_string()),
+        },
     }
 }
 
@@ -749,8 +951,20 @@ mod tests {
         }
     }
 
+    fn manager_paths(root: &Path) -> ManagerPaths {
+        ManagerPaths {
+            state: root.join("kernel/state/state.json"),
+            cache_root: root.join("kernel/cache"),
+        }
+    }
+
     fn open_lifecycle(root: &Path) -> Lifecycle {
-        Lifecycle::open_with_paths(root.join("state/lifecycle.json"), runtime_paths(root)).unwrap()
+        Lifecycle::open_with_paths(
+            root.join("state/lifecycle.json"),
+            runtime_paths(root),
+            manager_paths(root),
+        )
+        .unwrap()
     }
 
     fn write(root: &Path, relative: &str, value: &str) {
@@ -945,7 +1159,9 @@ mod tests {
         assert!(!bundle.can_attach());
 
         write_native_nodes(directory.path());
-        assert!(lifecycle.runtime_bundle().can_attach());
+        let bundle = lifecycle.runtime_bundle();
+        assert!(bundle.native_ready());
+        assert!(!bundle.can_attach());
     }
 
     #[test]
@@ -965,6 +1181,73 @@ mod tests {
         write_runtime_module(directory.path(), "ds5bridge_gadget", 2, "0.0.9");
         let error = health.qualify(&cached).unwrap_err();
         assert!(error.contains("ds5bridge_gadget:version_mismatch"));
+    }
+
+    #[test]
+    fn runtime_attach_requires_verified_manager_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        write_runtime_module(directory.path(), "ds5bridge_vhci", 4, "0.10.0");
+        write_runtime_module(directory.path(), "ds5bridge_gadget", 2, "0.1.0");
+        write_native_nodes(directory.path());
+        let paths = runtime_paths(directory.path());
+        let contract = Contract::embedded().unwrap();
+        let expected = contract
+            .bundle
+            .modules
+            .iter()
+            .map(|module| RuntimeModuleExpectation {
+                name: module.name.as_str(),
+                accepted_abis: module.accepted_abis.as_slice(),
+                version: None,
+            })
+            .collect::<Vec<_>>();
+        let mut runtime = runtime_bundle_from_expected(&expected, &paths);
+        assert!(runtime.native_ready());
+
+        runtime.ownership = classify_ownership(&runtime, &OwnershipSnapshot::Missing, &paths);
+        assert_eq!(runtime.ownership.state, RuntimeOwnershipState::Unowned);
+        assert!(!runtime.can_attach());
+
+        runtime.ownership = classify_ownership(
+            &runtime,
+            &OwnershipSnapshot::Verified(cached_bundle(directory.path())),
+            &paths,
+        );
+        assert_eq!(runtime.ownership.state, RuntimeOwnershipState::Owned);
+        assert!(runtime.can_attach());
+    }
+
+    #[test]
+    fn stale_or_invalid_ownership_is_visible_and_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = runtime_paths(directory.path());
+        let runtime = runtime_bundle_from_expected(&[], &paths);
+        let stale = classify_ownership(
+            &runtime,
+            &OwnershipSnapshot::Failed {
+                state: RuntimeOwnershipState::Stale,
+                current_boot_recorded: false,
+                reason: "ownership_stale",
+                detail: Some("boot mismatch".into()),
+            },
+            &paths,
+        );
+        assert_eq!(stale.state, RuntimeOwnershipState::Stale);
+        assert_eq!(stale.reason, Some("ownership_stale"));
+        assert!(stale.detail.is_some());
+
+        let invalid = classify_ownership(
+            &runtime,
+            &OwnershipSnapshot::Failed {
+                state: RuntimeOwnershipState::Invalid,
+                current_boot_recorded: true,
+                reason: "ownership_cache_invalid",
+                detail: Some("manifest mismatch".into()),
+            },
+            &paths,
+        );
+        assert_eq!(invalid.state, RuntimeOwnershipState::Invalid);
+        assert_eq!(invalid.reason, Some("ownership_cache_invalid"));
     }
 
     #[test]

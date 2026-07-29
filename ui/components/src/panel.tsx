@@ -136,6 +136,8 @@ export function SystemSection({
   onRemove: () => void;
 }) {
   const platform = system.platform;
+  const bundleOwned = system.bundle.ownership.state === "owned";
+  const bundleRecorded = system.bundle.ownership.current_boot_recorded;
   const actions = [
     {
       id: "system-install",
@@ -155,16 +157,10 @@ export function SystemSection({
     },
     {
       id: "system-load",
-      label:
-        system.bundle.state === "loaded_compatible"
-          ? t("system.action.unload")
-          : t("system.action.load"),
-      icon: system.bundle.state === "loaded_compatible" ? FaStop : FaPlay,
-      capability:
-        system.bundle.state === "loaded_compatible"
-          ? system.actions.unload
-          : system.actions.load,
-      run: system.bundle.state === "loaded_compatible" ? onUnload : onLoad,
+      label: bundleRecorded ? t("system.action.unload") : t("system.action.load"),
+      icon: bundleRecorded ? FaStop : FaPlay,
+      capability: bundleRecorded ? system.actions.unload : system.actions.load,
+      run: bundleRecorded ? onUnload : onLoad,
     },
     {
       id: "system-remove",
@@ -221,6 +217,18 @@ export function SystemSection({
             ? t(`system.unsigned.${platform.security.unsigned_module_policy}`)
             : t("system.unavailable")}
         </span>
+        <span style={{ color: tokens.textDim }}>{t("system.ownership")}</span>
+        <span
+          style={{
+            color: bundleOwned
+              ? tokens.good
+              : system.bundle.ownership.state === "missing"
+                ? tokens.textDim
+                : tokens.poor,
+          }}
+        >
+          {t(`system.ownershipState.${system.bundle.ownership.state}`)}
+        </span>
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
@@ -268,6 +276,11 @@ export function SystemSection({
         ) : (
           <span style={{ color: tokens.textDim }}>{t("system.modulesUnknown")}</span>
         )}
+        {system.bundle.ownership.reason ? (
+          <span style={{ color: tokens.poor, fontSize: tokens.fontSize * 0.82 }}>
+            {t(`system.ownershipReason.${system.bundle.ownership.reason}`)}
+          </span>
+        ) : null}
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
@@ -1292,6 +1305,7 @@ export function Diagnostics({
   const rows: [string, string][] = [
     [t("diagnostics.state"), status.state],
     [t("diagnostics.systemState"), status.system.state],
+    [t("diagnostics.moduleOwnership"), status.system.bundle.ownership.state],
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(daemonVersion)],
     [t("diagnostics.loadPolicy"), status.system.load_policy],
@@ -1318,6 +1332,15 @@ export function Diagnostics({
     [t("diagnostics.audioBuffer"), String(status.audio.buffer_len)],
     [t("diagnostics.audioInterval"), `${status.audio.interval_us} us`],
   ];
+  if (status.system.bundle.ownership.manifest_sha256) {
+    rows.push([
+      t("diagnostics.moduleManifest"),
+      status.system.bundle.ownership.manifest_sha256,
+    ]);
+  }
+  if (status.system.bundle.ownership.detail) {
+    rows.push([t("diagnostics.moduleOwnershipDetail"), status.system.bundle.ownership.detail]);
+  }
   if (status.system.platform) {
     rows.push(
       [t("diagnostics.provider"), status.system.platform.provider],

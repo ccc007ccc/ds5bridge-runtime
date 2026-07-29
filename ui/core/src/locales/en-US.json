@@ -46,6 +46,7 @@
       "module_missing": "Module required",
       "module_partial": "Partial bundle",
       "module_incompatible": "Incompatible",
+      "module_unowned": "Ownership blocked",
       "module_loaded": "Loaded",
       "security_blocked": "Blocked by policy"
     },
@@ -53,10 +54,26 @@
     "kernel": "Running kernel",
     "provider": "Provider",
     "security": "Module policy",
+    "ownership": "Manager ownership",
     "modules": "Kernel bundle",
     "modulesUnknown": "Module state is not available.",
     "unavailable": "Unavailable",
     "abi": "ABI {actual} / {expected}",
+    "ownershipState": {
+      "missing": "Not loaded",
+      "owned": "Verified for this boot",
+      "unowned": "Not manager-owned",
+      "stale": "Recorded for another boot/kernel",
+      "invalid": "Ownership verification failed"
+    },
+    "ownershipReason": {
+      "platform_unavailable": "Running kernel and boot identity are unavailable.",
+      "ownership_not_recorded": "Loaded DS5Bridge modules were not loaded by this manager and will not be adopted.",
+      "ownership_stale": "The ownership record belongs to another boot or kernel and cannot be used.",
+      "ownership_state_invalid": "The kernel-manager state is invalid or unsafe.",
+      "ownership_cache_invalid": "The exact cache entry recorded as loaded cannot be revalidated.",
+      "owned_runtime_mismatch": "The loaded runtime no longer matches its verified cache entry."
+    },
     "providerName": {
       "steam_os": "SteamOS / Neptune",
       "arch": "Arch family",
@@ -158,6 +175,9 @@
   "diagnostics": {
     "state": "state",
     "systemState": "system state",
+    "moduleOwnership": "module ownership",
+    "moduleManifest": "module manifest",
+    "moduleOwnershipDetail": "ownership detail",
     "connection": "connection",
     "protocol": "protocol",
     "loadPolicy": "load policy",
