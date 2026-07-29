@@ -133,13 +133,21 @@ fn read_host_report(host: &mut HidRaw, expected: &[u8]) -> Result<()> {
     let mut buffer = [0u8; INPUT_REPORT_LENGTH];
     for _ in 0..20 {
         if let Some(length) = host.read_report_within(&mut buffer, Duration::from_millis(100))? {
-            if &buffer[..length] != expected {
+            if length != expected.len() || buffer[0] != expected[0] {
                 bail!(
-                    "host input report differs: expected {} bytes, got {length}",
-                    expected.len()
+                    "host input report is malformed: expected id 0x{:02x}/{} bytes, got id 0x{:02x}/{length} bytes",
+                    expected[0],
+                    expected.len(),
+                    buffer[0]
                 );
             }
-            return Ok(());
+            if &buffer[..length] == expected {
+                return Ok(());
+            }
+            // The native HID IN endpoint retains its preceding complete state
+            // until the FunctionFS producer publishes a replacement. A host
+            // poll racing that replacement may therefore return one final
+            // well-formed older fixture report before the requested sequence.
         }
     }
     bail!("host did not receive an interrupt-IN report within two seconds")
@@ -183,6 +191,8 @@ fn exercise(root: &Path, host_path: &Path, reports: usize) -> Result<()> {
             .with_context(|| format!("gadget interrupt IN sequence {sequence} failed"))?;
         read_host_report(&mut host, &report)
             .with_context(|| format!("host interrupt IN sequence {sequence} failed"))?;
+        read_host_report(&mut host, &report)
+            .with_context(|| format!("host did not retain interrupt IN sequence {sequence}"))?;
 
         let report = fixture_report::<OUTPUT_REPORT_LENGTH>(0x02, sequence);
         std::thread::scope(|scope| -> Result<()> {
@@ -200,7 +210,9 @@ fn exercise(root: &Path, host_path: &Path, reports: usize) -> Result<()> {
         })?;
     }
 
-    println!("feature 0x{FEATURE_REPORT_ID:02x} and {reports} native HID report pairs passed");
+    println!(
+        "feature 0x{FEATURE_REPORT_ID:02x} and {reports} native HID report pairs with retained input state passed"
+    );
     Ok(())
 }
 

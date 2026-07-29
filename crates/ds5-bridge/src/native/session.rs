@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use std::{ffi::OsStr, process::Command};
+use std::{ffi::OsStr, path::Path, process::Command};
 
 use ds5_audio::{Audio, AudioHandle};
 use ds5_gadget_hid::functionfs::{Error as FunctionFsError, Event};
@@ -24,6 +24,7 @@ const WIRED_OUTPUT_LENGTH: usize = 48;
 const WIRED_INPUT_ID: u8 = 0x01;
 const WIRED_OUTPUT_ID: u8 = 0x02;
 const WIRED_JACK_OFFSET: usize = 54;
+const UAC_STATE_DEVICE: &str = "/dev/ds5bridge-uac-state";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Options {
@@ -267,11 +268,31 @@ impl NativeSession {
         authorization: Option<SonyIdentityAuthorization>,
         external_claim: Option<(&str, &ds5_access::Claim)>,
     ) -> Result<Self> {
+        ds5_diagnostic::record(
+            "native",
+            format_args!(
+                "start speaker={} mic={} buffer_len={} interval_us={} sony_identity={} external_claim={}",
+                options.speaker,
+                options.microphone,
+                options.buffer_len,
+                options.interval_us,
+                authorization.is_some(),
+                external_claim.is_some()
+            ),
+        );
         // This lock is the first mutation boundary. A concurrent or older live
         // session is rejected before its claim or controller nodes are touched;
         // a dead owner's exact objects are recovered while the lock is held.
         let ownership = NativeGadget::acquire(GadgetPaths::default())?;
         let initial = exactly_one(discover_hooked())?;
+        ds5_diagnostic::record(
+            "native",
+            format_args!(
+                "controller_selected address={} hidraw={}",
+                initial.address,
+                initial.hidraw_path.display()
+            ),
+        );
 
         let mut owned_claim = None;
         let prepared = {
@@ -313,6 +334,15 @@ impl NativeSession {
                 let real_mac = features.real_mac().to_owned();
                 let virtual_mac = features.virtual_mac().to_owned();
                 let unavailable_features = features.unavailable().keys().copied().collect();
+                ds5_diagnostic::record(
+                    "native",
+                    format_args!(
+                        "features real_mac={} virtual_mac={} unavailable={:?}",
+                        features.real_mac(),
+                        features.virtual_mac(),
+                        features.unavailable().keys().collect::<Vec<_>>()
+                    ),
+                );
                 let control_state = features.control_state().clone();
                 let shared = Arc::new(ds5_audio::Shared::new());
                 let microphone_path = ds5_protocol::microphone_socket_path(
@@ -335,6 +365,7 @@ impl NativeSession {
                     }
                     None => NativeGadget::create_non_sony_owned(ownership)?,
                 };
+                ds5_diagnostic::record("native", "gadget_created_disconnected");
 
                 Ok(PreparedSession {
                     controller,
@@ -386,6 +417,7 @@ impl NativeSession {
                 .as_ref()
                 .expect("session owns the gadget")
                 .wait_for_internal_pcm(START_TIMEOUT)?;
+            ds5_diagnostic::record("native", "internal_pcm_ready");
             let audio = Audio::start_alsa(
                 writer,
                 Arc::clone(&shared),
@@ -394,6 +426,7 @@ impl NativeSession {
             )
             .map_err(|error| Error::Audio(error.to_string()))?;
             session.audio = Some(audio);
+            ds5_diagnostic::record("native", "audio_pipeline_started");
             let audio = session
                 .audio
                 .as_ref()
@@ -408,11 +441,22 @@ impl NativeSession {
             audio.set_trim(options.trim);
             audio.set_buffer_len(options.buffer_len);
             audio.set_audio_interval(options.interval_us.clamp(15_000, 30_000));
+            ds5_diagnostic::record(
+                "native",
+                format_args!(
+                    "audio_configured speaker={} mic={} buffer_len={} interval_us={}",
+                    options.speaker,
+                    options.microphone,
+                    options.buffer_len,
+                    options.interval_us.clamp(15_000, 30_000)
+                ),
+            );
             let transport = session
                 .pending_transport
                 .take()
                 .expect("transport remains owned until workers start");
             session.spawn_workers(controller, transport, control_state, shared, metrics)?;
+            ds5_diagnostic::record("native", "workers_started");
 
             if !session.is_healthy() {
                 return Err(Error::WorkerFailed(
@@ -426,12 +470,17 @@ impl NativeSession {
                 .as_mut()
                 .expect("session owns the gadget")
                 .connect()?;
+            ds5_diagnostic::record("native", "usb_connected");
             Ok(())
         })();
 
         match startup {
-            Ok(()) => Ok(session),
+            Ok(()) => {
+                ds5_diagnostic::record("native", "start_complete");
+                Ok(session)
+            }
             Err(error) => {
+                ds5_diagnostic::record("native", format_args!("startup_error error={error}"));
                 let startup_reason = error.to_string();
                 match session.shutdown_inner() {
                     Ok(()) => Err(error),
@@ -470,6 +519,7 @@ impl NativeSession {
         let input_mailbox = Arc::new(InputMailbox::new());
         let input_reader_mailbox = Arc::clone(&input_mailbox);
         let input_started = Instant::now();
+        let uac_handle = handle.clone();
 
         self.spawn("FunctionFS control", move |stop| {
             run_control(
@@ -503,6 +553,7 @@ impl NativeSession {
         self.spawn("HID output", move |stop| {
             run_output(output, handle, metrics, output_enabled, stop)
         })?;
+        self.spawn("UAC state", move |stop| run_uac_state(uac_handle, stop))?;
         Ok(())
     }
 
@@ -518,7 +569,17 @@ impl NativeSession {
                 name.to_ascii_lowercase().replace(' ', "-")
             ))
             .spawn(move || {
+                ds5_diagnostic::record("worker", format_args!("start name={name}"));
                 let result = run(&stop);
+                match &result {
+                    Ok(()) => {
+                        ds5_diagnostic::record("worker", format_args!("stop name={name} result=ok"))
+                    }
+                    Err(error) => ds5_diagnostic::record(
+                        "worker",
+                        format_args!("stop name={name} error={error}"),
+                    ),
+                }
                 failure.record(name, result, &stop);
             })
             .map_err(|source| Error::Spawn {
@@ -619,6 +680,7 @@ impl NativeSession {
             return Ok(());
         }
         let mut failures = Vec::new();
+        ds5_diagnostic::record("native", "shutdown_begin");
 
         if let Some(gadget) = self.gadget.as_mut() {
             if let Err(error) = gadget.disconnect() {
@@ -656,8 +718,13 @@ impl NativeSession {
         }
 
         if failures.is_empty() {
+            ds5_diagnostic::record("native", "shutdown_complete");
             Ok(())
         } else {
+            ds5_diagnostic::record(
+                "native",
+                format_args!("shutdown_error failures={}", failures.join(" | ")),
+            );
             Err(failures.join("; "))
         }
     }
@@ -697,6 +764,31 @@ impl Drop for NativeSession {
     }
 }
 
+fn run_uac_state(audio: AudioHandle, stop: &AtomicBool) -> std::result::Result<(), String> {
+    let mut reader = ds5_audio::uac_state::UacStateReader::open(Path::new(UAC_STATE_DEVICE))
+        .map_err(|error| format!("open {UAC_STATE_DEVICE}: {error}"))?;
+    while !stop.load(Ordering::Acquire) {
+        let Some(state) = reader
+            .next_within(POLL_SLICE)
+            .map_err(|error| format!("read {UAC_STATE_DEVICE}: {error}"))?
+        else {
+            continue;
+        };
+        audio.set_host_playback_active(state.playback_active);
+        audio.set_host_mic_active(state.capture_active);
+        ds5_diagnostic::record(
+            "uac",
+            format_args!(
+                "state generation={} playback_active={} capture_active={}",
+                state.generation, state.playback_active, state.capture_active
+            ),
+        );
+    }
+    audio.set_host_playback_active(false);
+    audio.set_host_mic_active(false);
+    Ok(())
+}
+
 fn exactly_one(mut controllers: Vec<HookedController>) -> Result<HookedController> {
     match controllers.len() {
         0 => Err(Error::NoController),
@@ -732,6 +824,14 @@ fn run_control(
         }
         match control.service_next_within(&mut state, POLL_SLICE) {
             Ok(Some(result)) => {
+                ds5_diagnostic::record(
+                    "functionfs",
+                    format_args!(
+                        "event={:?} received_report={}",
+                        result.event,
+                        result.received_report.is_some()
+                    ),
+                );
                 match result.event {
                     Event::Enable | Event::Resume => usb_enabled.store(true, Ordering::Release),
                     Event::Disable | Event::Suspend | Event::Unbind => {
@@ -745,7 +845,31 @@ fn run_control(
                         && report.data.len() == WIRED_OUTPUT_LENGTH
                         && report.data.first() == Some(&WIRED_OUTPUT_ID)
                     {
+                        ds5_diagnostic::record(
+                            "functionfs",
+                            format_args!(
+                                "wired_output report_id={} length={}",
+                                report.report_id,
+                                report.data.len()
+                            ),
+                        );
                         audio.forward_output(report.data);
+                    } else if report.report_type == HidReportType::Feature
+                        && report.report_id == 0x08
+                        && report.data.len() == 48
+                    {
+                        // USB feature 0x08/command 0x02 is accepted by a wired
+                        // DualSense during application probing. Forwarding the
+                        // same command over Bluetooth powers the controller
+                        // off, so successful local consumption is intentional.
+                        ds5_diagnostic::record(
+                            "functionfs",
+                            format_args!(
+                                "feature_consumed report_id={} command={}",
+                                report.report_id,
+                                report.data.get(1).copied().unwrap_or_default()
+                            ),
+                        );
                     }
                 }
                 if result.event == Event::Unbind {
@@ -777,6 +901,9 @@ fn run_input_reader(
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let mut report = [0u8; ds5_hidraw::MAX_REPORT];
+    let mut window_reports = 0u64;
+    let mut window_malformed = 0u64;
+    let mut since = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let length = match controller.read_report_within(&mut report, POLL_SLICE) {
             Ok(Some(length)) => length,
@@ -786,11 +913,25 @@ fn run_input_reader(
         let arrival = started.elapsed().as_nanos() as u64;
         if !mailbox.publish(&report[..length], arrival) {
             metrics.record_malformed();
+            window_malformed += 1;
             continue;
         }
+        window_reports += 1;
         shared
             .jack
             .store(report[WIRED_JACK_OFFSET], Ordering::Relaxed);
+        if since.elapsed() >= Duration::from_secs(1) {
+            ds5_diagnostic::record(
+                "hid",
+                format_args!(
+                    "bluetooth_input_window reports={} malformed={} last_length={}",
+                    window_reports, window_malformed, length
+                ),
+            );
+            window_reports = 0;
+            window_malformed = 0;
+            since = Instant::now();
+        }
     }
     Ok(())
 }
@@ -804,6 +945,9 @@ fn run_input_writer(
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let mut sequence = 0;
+    let mut window_reports = 0u64;
+    let mut window_timeouts = 0u64;
+    let mut since = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let Some(frame) = mailbox.wait_after(sequence, POLL_SLICE) else {
             continue;
@@ -818,8 +962,11 @@ fn run_input_writer(
         // the mailbox keeps only the newest state, so a timed-out write can be
         // discarded and the next Bluetooth report supersedes it.
         match endpoint.write_report_within(&frame.report, POLL_SLICE) {
-            Ok(Some(())) => {}
-            Ok(None) => continue,
+            Ok(Some(())) => window_reports += 1,
+            Ok(None) => {
+                window_timeouts += 1;
+                continue;
+            }
             Err(FunctionFsError::Disconnected)
                 if stop.load(Ordering::Acquire) || !usb_enabled.load(Ordering::Acquire) =>
             {
@@ -837,6 +984,18 @@ fn run_input_writer(
         }
         let latency = started.elapsed().as_nanos() as u64 - frame.arrival_ns;
         metrics.record_report(frame.arrival_ns, latency);
+        if since.elapsed() >= Duration::from_secs(1) {
+            ds5_diagnostic::record(
+                "hid",
+                format_args!(
+                    "usb_input_window reports={} write_timeouts={} last_latency_ns={}",
+                    window_reports, window_timeouts, latency
+                ),
+            );
+            window_reports = 0;
+            window_timeouts = 0;
+            since = Instant::now();
+        }
     }
     Ok(())
 }
@@ -877,6 +1036,10 @@ fn run_output(
         };
         if length == WIRED_OUTPUT_LENGTH && report[0] == WIRED_OUTPUT_ID {
             metrics.record_output_report();
+            ds5_diagnostic::record(
+                "hid",
+                format_args!("usb_output length={} report_id={}", length, report[0]),
+            );
             audio.forward_output(report[..length].to_vec());
         }
     }

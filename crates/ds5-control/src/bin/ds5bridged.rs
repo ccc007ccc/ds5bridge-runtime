@@ -14,7 +14,8 @@
 //! Usage:
 //!
 //! ```text
-//! ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--quiet]
+//! ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--mic]
+//!             [--diagnostic-log PATH] [--quiet]
 //! ```
 
 use std::process::ExitCode;
@@ -48,6 +49,8 @@ struct Options {
     seconds: Option<u64>,
     socket: std::path::PathBuf,
     auto: bool,
+    microphone: bool,
+    diagnostic_log: Option<std::path::PathBuf>,
     quiet: bool,
 }
 
@@ -56,6 +59,8 @@ fn parse_options() -> Result<Options, String> {
         seconds: None,
         socket: ds5_control::SOCKET_PATH.into(),
         auto: true,
+        microphone: false,
+        diagnostic_log: None,
         quiet: false,
     };
     let mut args = std::env::args().skip(1);
@@ -69,6 +74,11 @@ fn parse_options() -> Result<Options, String> {
                 options.socket = args.next().ok_or("--socket needs a path")?.into();
             }
             "--no-auto" => options.auto = false,
+            "--mic" => options.microphone = true,
+            "--diagnostic-log" => {
+                options.diagnostic_log =
+                    Some(args.next().ok_or("--diagnostic-log needs a path")?.into());
+            }
             "--quiet" => options.quiet = true,
             "--help" | "-h" => return Err("help".into()),
             // A bare number is kept because it is what every hardware test run
@@ -89,7 +99,10 @@ fn main() -> ExitCode {
             if message != "help" {
                 eprintln!("{message}");
             }
-            eprintln!("usage: ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--quiet]");
+            eprintln!(
+                "usage: ds5bridged [--seconds N] [--socket PATH] [--no-auto] [--mic] \
+                 [--diagnostic-log PATH] [--quiet]"
+            );
             return if message == "help" {
                 ExitCode::SUCCESS
             } else {
@@ -97,6 +110,31 @@ fn main() -> ExitCode {
             };
         }
     };
+
+    // Open the file before claiming the controller. Diagnostic mode must fail
+    // closed if its destination is not writable; otherwise a risky test could
+    // run while silently collecting nothing.
+    let diagnostic_guard = match options.diagnostic_log.as_ref() {
+        Some(path) => match ds5_diagnostic::install(path) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    ds5_diagnostic::record(
+        "daemon",
+        format_args!(
+            "start auto={} mic={} socket={} kernel={} boot_id={}",
+            options.auto,
+            options.microphone,
+            options.socket.display(),
+            read_trimmed("/proc/sys/kernel/osrelease"),
+            read_trimmed("/proc/sys/kernel/random/boot_id")
+        ),
+    );
 
     // Registered before anything is claimed, so there is no window in which a
     // signal arriving would skip the release.
@@ -132,6 +170,7 @@ fn main() -> ExitCode {
     // The native USB composite always includes HID and UAC. Failure of either
     // side aborts the whole session; there is no controller-only fallback.
     let supervisor = Arc::new(Supervisor::new(Arc::clone(&metrics)));
+    supervisor.set_audio(None, Some(options.microphone));
 
     let accept = {
         let server = Arc::clone(&server);
@@ -169,6 +208,10 @@ fn main() -> ExitCode {
                 _ => println!("controller session ended; waiting for active reconnect"),
             }
             announced.clear();
+            ds5_diagnostic::record(
+                "supervisor",
+                format_args!("session_reaped state={}", describe(&supervisor.state())),
+            );
         }
 
         // Attaching here rather than once at startup is what makes reconnecting
@@ -184,8 +227,17 @@ fn main() -> ExitCode {
             next_attach = Instant::now() + RETRY_AFTER;
             if let State::Available { .. } = ds5_bridge::probe_state() {
                 match supervisor.start() {
-                    Ok(_) => {}
-                    Err(error) => eprintln!("cannot bridge: {error}"),
+                    Ok(state) => ds5_diagnostic::record(
+                        "supervisor",
+                        format_args!("auto_attach_ok state={}", describe(&state)),
+                    ),
+                    Err(error) => {
+                        ds5_diagnostic::record(
+                            "supervisor",
+                            format_args!("auto_attach_error error={error}"),
+                        );
+                        eprintln!("cannot bridge: {error}");
+                    }
                 }
             }
         }
@@ -199,7 +251,26 @@ fn main() -> ExitCode {
                 println!("{state}");
             }
             if supervisor.is_bridged() {
-                print_line(&Telemetry::between(&now, &previous));
+                let telemetry = Telemetry::between(&now, &previous);
+                print_line(&telemetry);
+                ds5_diagnostic::record(
+                    "telemetry",
+                    format_args!(
+                        "reports={} rate_hz={:.1} stalls_per_second={:.1} mic_frames={} \
+                         mic_decoded={} mic_level={:.4} speaker_frames={} output_reports={} \
+                         audio_errors={} errors={}",
+                        telemetry.reports,
+                        telemetry.rate_hz,
+                        telemetry.stalls_per_second,
+                        telemetry.mic_frames,
+                        telemetry.mic_decoded,
+                        telemetry.mic_level,
+                        telemetry.speaker_frames,
+                        telemetry.output_reports,
+                        telemetry.audio_errors,
+                        telemetry.errors,
+                    ),
+                );
             }
             previous = now;
         }
@@ -225,16 +296,34 @@ fn main() -> ExitCode {
     // controller comes back however this program ended.
     let release = supervisor.stop();
     drop(server);
-    match release {
+    let exit = match release {
         Ok(_) => {
+            ds5_diagnostic::record("daemon", "controller_release_ok");
             println!("controller handed back");
             ExitCode::SUCCESS
         }
         Err(error) => {
+            ds5_diagnostic::record(
+                "daemon",
+                format_args!("controller_release_error error={error}"),
+            );
             eprintln!("controller release failed and will be retried during shutdown: {error}");
             ExitCode::FAILURE
         }
+    };
+    if let Some(guard) = diagnostic_guard.as_ref() {
+        ds5_diagnostic::record(
+            "diagnostic",
+            format_args!("shutdown dropped_records={}", guard.dropped()),
+        );
     }
+    exit
+}
+
+fn read_trimmed(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|error| format!("unavailable:{error}"))
 }
 
 fn describe(state: &State) -> String {

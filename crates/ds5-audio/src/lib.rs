@@ -30,10 +30,11 @@ pub mod codec;
 pub mod engine;
 pub mod gain;
 pub mod ring;
+pub mod uac_state;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ds5_telemetry::Metrics;
 use ds5_transport::{Message, ReportSink, Transmitter};
@@ -45,6 +46,58 @@ pub use ring::{ByteRing, MicRing, Waker};
 
 use engine::{Command, Engine};
 use ring::ByteRing as Ring;
+
+#[derive(Debug, Default)]
+struct MicGateState {
+    allowed: bool,
+    host_active: bool,
+    effective: Option<bool>,
+}
+
+/// Turns the controller microphone stream on only while the USB host consumes
+/// it. The user's switch is permission; USB capture activity is demand.
+pub(crate) struct MicGate {
+    outbox: Sender<Message>,
+    state: Mutex<MicGateState>,
+}
+
+impl MicGate {
+    fn new(outbox: Sender<Message>) -> Self {
+        Self {
+            outbox,
+            state: Mutex::new(MicGateState::default()),
+        }
+    }
+
+    fn set_allowed(&self, allowed: bool) {
+        self.update(|state| state.allowed = allowed);
+    }
+
+    pub(crate) fn set_host_active(&self, active: bool) {
+        self.update(|state| state.host_active = active);
+    }
+
+    fn update(&self, change: impl FnOnce(&mut MicGateState)) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        change(&mut state);
+        let effective = state.allowed && state.host_active;
+        if state.effective == Some(effective) {
+            return;
+        }
+        state.effective = Some(effective);
+        let _ = self.outbox.send(Message::SetMic(effective));
+        ds5_diagnostic::record(
+            "audio",
+            format_args!(
+                "mic_gate allowed={} host_active={} effective={}",
+                state.allowed, state.host_active, effective
+            ),
+        );
+    }
+}
 
 /// Whole report pairs needed to cover the requested wall-clock duration.
 ///
@@ -77,6 +130,7 @@ pub enum StartError {
 pub struct Audio {
     outbox: Sender<Message>,
     speaker: Sender<Command>,
+    mic: Arc<MicGate>,
     stop: Arc<AtomicBool>,
     engine: Option<std::thread::JoinHandle<()>>,
     transmitter: Option<std::thread::JoinHandle<()>>,
@@ -98,6 +152,9 @@ impl Audio {
         let speaker_pcm = Arc::new(Ring::new(256 * 1024));
         let mic_pcm = Arc::new(Ring::new(64 * 1024));
 
+        let (outbox, inbox) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicGate::new(outbox.clone()));
+
         // One doorbell, two producers: ALSA playback and the microphone input
         // side channel. It exists before either worker starts.
         let waker = Arc::clone(&shared.waker);
@@ -111,7 +168,6 @@ impl Audio {
         )
         .map_err(StartError::Alsa)?;
 
-        let (outbox, inbox) = std::sync::mpsc::channel();
         let (speaker, speaker_rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -164,6 +220,7 @@ impl Audio {
         Ok(Audio {
             outbox,
             speaker,
+            mic,
             stop,
             engine: Some(engine),
             transmitter: Some(transmitter),
@@ -238,7 +295,15 @@ impl Audio {
     }
 
     pub fn set_mic(&self, enabled: bool) {
-        let _ = self.outbox.send(Message::SetMic(enabled));
+        self.mic.set_allowed(enabled);
+    }
+
+    pub fn set_host_mic_active(&self, active: bool) {
+        self.mic.set_host_active(active);
+    }
+
+    pub fn set_host_playback_active(&self, active: bool) {
+        self.command(Command::HostPlayback(active));
     }
 
     pub fn set_speaker(&self, enabled: bool) {
@@ -294,6 +359,7 @@ impl Audio {
         AudioHandle {
             outbox: self.outbox.clone(),
             speaker: self.speaker.clone(),
+            mic: Arc::clone(&self.mic),
             engine: self.engine.as_ref().map(|handle| handle.thread().clone()),
         }
     }
@@ -324,6 +390,7 @@ impl Drop for Audio {
 pub struct AudioHandle {
     outbox: Sender<Message>,
     speaker: Sender<Command>,
+    mic: Arc<MicGate>,
     engine: Option<std::thread::Thread>,
 }
 
@@ -333,7 +400,15 @@ impl AudioHandle {
     }
 
     pub fn set_mic(&self, enabled: bool) {
-        let _ = self.outbox.send(Message::SetMic(enabled));
+        self.mic.set_allowed(enabled);
+    }
+
+    pub fn set_host_mic_active(&self, active: bool) {
+        self.mic.set_host_active(active);
+    }
+
+    pub fn set_host_playback_active(&self, active: bool) {
+        self.command(Command::HostPlayback(active));
     }
 
     pub fn set_speaker(&self, enabled: bool) {
@@ -378,6 +453,7 @@ impl AudioHandle {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::{tone_frames, AudioHandle, Command};
@@ -396,6 +472,7 @@ mod tests {
         // Consume any unrelated permit before measuring this handle's wake.
         std::thread::park_timeout(Duration::ZERO);
         let handle = AudioHandle {
+            mic: Arc::new(super::MicGate::new(outbox.clone())),
             outbox,
             speaker,
             engine: Some(std::thread::current()),

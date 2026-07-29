@@ -44,6 +44,15 @@ Ordinary stereo playback must not be copied into the haptic pair by DS5Bridge.
 Applications that want HD haptics address the four-channel route. UCM performs
 the same speaker/headphone semantic mapping as it does for a cabled controller.
 
+The one- and two-channel speaker/headphone routes are Linux UCM convenience
+views of that same raw PCM, not additional USB Audio render interfaces. The
+packaged WirePlumber rule keeps them visible to Linux desktops but removes USB
+ancestry from those convenience nodes for compatibility APIs. The matching
+`SpeakerHaptic` or `HeadphonesHaptic` four-channel node remains the only render
+endpoint associated with the emulated controller's USB Container ID. The rule
+matches the project VHCI card by long name and never changes a cabled
+controller.
+
 ## HID children
 
 Because the HID interface is on the same Sony parent, `hid-playstation` creates

@@ -14,11 +14,9 @@
 //! has a two-microphone array, so stereo is what it has to send.
 //!
 //! The real USB device exposes two PCM channels and Sony's ALSA UCM profile
-//! selects AUX0 for the mono "Mic" source. Decode the private Bluetooth
-//! stream as stereo and select its first channel as well. Asking libopus for
-//! mono would downmix both channels before UCM sees them, changing level and
-//! folding the second microphone's noise into a path where native USB does
-//! neither.
+//! selects AUX0 for the mono "Mic" source. The private Bluetooth stream is
+//! decoded as stereo so the two encoded channels can be tested separately
+//! instead of being irreversibly downmixed by libopus.
 //!
 //! This was wrong for a while in an instructive way: the fixture shipped in
 //! these tests was `0xB0` — CELT, *wideband*, *mono* — copied from the
@@ -36,6 +34,13 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 480;
 /// 200 bytes per 10 ms frame — the size of the 0x36 speaker block.
 const SPEAKER_BITRATE: i32 = 160_000;
+
+/// Bluetooth microphone channel currently selected for the A/B hardware test.
+///
+/// This selects AUX0, matching the internal microphone route exposed by
+/// Sony's native USB ALSA profile. AUX1 was tested separately without changing
+/// any other part of the audio path.
+pub const MIC_AUX_CHANNEL: usize = 0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -114,7 +119,7 @@ impl SpeakerEncoder {
     }
 }
 
-/// Decodes the microphone's 71-byte stereo frames and selects native AUX0.
+/// Decodes the microphone's 71-byte stereo frames and selects one AUX channel.
 pub struct MicDecoder {
     decoder: opus::Decoder,
     stereo: [i16; FRAME_SAMPLES * 2],
@@ -128,7 +133,7 @@ impl MicDecoder {
         })
     }
 
-    fn decode_aux0(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize> {
+    fn decode_selected_channel(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize> {
         let stereo_len = (out.len() * 2).min(self.stereo.len());
         let samples = self
             .decoder
@@ -137,7 +142,7 @@ impl MicDecoder {
             .iter_mut()
             .zip(self.stereo[..samples * 2].chunks_exact(2))
         {
-            *output = input[0];
+            *output = input[MIC_AUX_CHANNEL];
         }
         Ok(samples)
     }
@@ -148,19 +153,19 @@ impl MicDecoder {
         frame: &[u8; MIC_OPUS_FRAME_LEN],
         out: &mut [i16; FRAME_SAMPLES],
     ) -> Result<usize> {
-        self.decode_aux0(frame, out)
+        self.decode_selected_channel(frame, out)
     }
 
     /// Decode a packet of any length. The microphone's frames are fixed at 71
     /// bytes, but the speaker's are 200, and the loopback check needs both.
     pub fn decode_slice(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize> {
-        self.decode_aux0(packet, out)
+        self.decode_selected_channel(packet, out)
     }
 
     /// Fill in for one lost frame, letting the codec extrapolate rather than
     /// leaving a hard click of silence.
     pub fn conceal(&mut self, out: &mut [i16; FRAME_SAMPLES]) -> Result<usize> {
-        self.decode_aux0(&[], out)
+        self.decode_selected_channel(&[], out)
     }
 }
 
@@ -313,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn microphone_mono_matches_the_native_aux0_channel() {
+    fn microphone_mono_matches_the_selected_aux_channel() {
         let mut decoder = MicDecoder::new().unwrap();
         let mut mono = [0i16; FRAME_SAMPLES];
         let samples = decoder.decode(&CAPTURED_MIC_FRAME, &mut mono).unwrap();
@@ -328,7 +333,38 @@ mod tests {
         assert!(mono
             .iter()
             .zip(stereo.chunks_exact(2))
-            .all(|(actual, pair)| *actual == pair[0]));
+            .all(|(actual, pair)| *actual == pair[MIC_AUX_CHANNEL]));
+    }
+
+    #[test]
+    fn captured_microphone_channels_are_not_sample_identical() {
+        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo).unwrap();
+        let mut stereo = [0i16; FRAME_SAMPLES * 2];
+        let samples = decoder
+            .decode(&CAPTURED_MIC_FRAME, &mut stereo, false)
+            .unwrap();
+
+        let mut differing = 0usize;
+        let mut maximum_difference = 0u16;
+        let mut left_energy = 0u64;
+        let mut right_energy = 0u64;
+        let mut difference_energy = 0u64;
+        for pair in stereo[..samples * 2].chunks_exact(2) {
+            let left = i32::from(pair[0]);
+            let right = i32::from(pair[1]);
+            let difference = left - right;
+            differing += usize::from(difference != 0);
+            maximum_difference =
+                maximum_difference.max(difference.unsigned_abs().min(u32::from(u16::MAX)) as u16);
+            left_energy += (left * left) as u64;
+            right_energy += (right * right) as u64;
+            difference_energy += (difference * difference) as u64;
+        }
+
+        eprintln!(
+            "captured microphone stereo: differing={differing}/{samples} max_difference={maximum_difference} left_energy={left_energy} right_energy={right_energy} difference_energy={difference_energy}"
+        );
+        assert_ne!(differing, 0, "the captured channels are exact copies");
     }
 
     #[test]

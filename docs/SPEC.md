@@ -60,6 +60,12 @@ The built-in speaker/headphone choice follows the controller jack state. UCM
 creates the normal speaker/headphone/haptic and microphone/headset routes from
 the shared USB parent.
 
+Linux-only non-haptic speaker/headphone convenience routes remain available to
+desktop clients but must not be registered as additional render interfaces in
+the emulated controller's Windows USB Container. The four-channel haptic route
+is the sole Container-associated render endpoint. This policy must match only
+the DS5Bridge VHCI card and leave physical USB controllers untouched.
+
 Audio and controller output are mandatory. Failure to open either internal PCM,
 the ALSA control worker, codec engine, microphone receiver or transmitter tears
 down the complete USB parent. There is no input-only or synthetic-audio mode.
@@ -85,8 +91,11 @@ Latency priority is:
 5. microphone capture.
 
 Input must never wait for Opus, ALSA or controller output. One transmitter owns
-all Bluetooth writes and coalesces level state. Audio pairs that have missed
-their time are dropped; interactive state is never queued behind stale sound.
+all Bluetooth writes. Byte-identical state repeats are discarded, but every
+real USB state change is sent immediately and in order; a later report must not
+replace an unsent adaptive-trigger or rumble operation. Audio pairs that have
+missed their time are dropped; interactive state is never queued behind stale
+sound.
 
 Default controller audio cadence is `21,333 us` per two-frame `0x39` report and
 the default controller buffer byte is `96`. Both remain runtime-tunable for

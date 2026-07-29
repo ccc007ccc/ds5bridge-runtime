@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use alsa::mixer::{Mixer, SelemChannelId, SelemId};
 use alsa::pcm::{Access, Format, HwParams, PCM};
@@ -22,15 +23,26 @@ pub const INTERNAL_PCM: &str = "hw:DS5BridgeInt,0";
 
 const CAPTURE_FRAMES: usize = 512;
 const PLAYBACK_FRAMES: usize = 48;
-// The controller microphone arrives in 10 ms Opus frames. Leaving ALSA to
-// choose its defaults gave u_audio a 16,384-frame playback buffer: 341 ms of
-// queued microphone audio before the host could see it. One Opus frame of
-// buffering absorbs the packetised producer without hiding speech behind a
-// third of a second of stale samples.
+// The controller microphone arrives in 10 ms Opus bursts while the virtual
+// USB source consumes one millisecond at a time from an independent clock.
+// ALSA's own buffer stays small; the decoded-PCM ring below is the jitter and
+// clock-matching buffer.
 const MIC_PERIOD_FRAMES: i64 = 48;
-const MIC_BUFFER_FRAMES: i64 = FRAME_SAMPLES as i64;
-const MIC_PERIOD_BYTES: usize = PLAYBACK_FRAMES * 2;
-const MAX_MIC_BACKLOG_BYTES: usize = FRAME_SAMPLES * 2;
+const MIC_ALSA_BUFFER_FRAMES: i64 = FRAME_SAMPLES as i64;
+// Sixty milliseconds covers the 40-55 ms delivery gaps observed on the live
+// Bluetooth path. Together with ALSA's 10 ms buffer it remains far below the
+// old 341 ms default while avoiding a cycle of underrun, silence and catch-up.
+const MIC_PRIME_FRAMES: usize = FRAME_SAMPLES * 6;
+const MIC_TARGET_FRAMES: usize = FRAME_SAMPLES * 6;
+const MIC_RATE_DEADBAND_FRAMES: usize = FRAME_SAMPLES;
+// A backlog this large means the USB capture side stopped consuming. Only
+// then is old speech discarded, down to the target rather than every period.
+const MIC_HARD_LIMIT_FRAMES: usize = FRAME_SAMPLES * 20;
+// The two 48 kHz clocks are nominally equal, so a 0.3% correction range is
+// deliberately conservative. It is applied as an occasional 47/49 -> 48
+// linear resample, not as audible whole-period drops or insertions.
+const MIC_MAX_CORRECTION_PPM: i64 = 3_000;
+const MIC_DEPTH_FILTER_SHIFT: u32 = 6;
 const WAIT_MILLIS: u32 = 100;
 const MIC_CHANNELS: usize = 2;
 const PCM_SELEM: &str = "PCM";
@@ -220,6 +232,10 @@ fn open_controls(device: &str) -> Result<(Mixer, Arc<AudioControls>), String> {
 }
 
 fn configure(device: &str, direction: Direction, channels: u32) -> Result<PCM, String> {
+    ds5_diagnostic::record(
+        "alsa",
+        format_args!("configure_begin device={device} direction={direction:?} channels={channels}"),
+    );
     let pcm = PCM::new(device, direction, true)
         .map_err(|error| format!("cannot open {device} {direction:?}: {error}"))?;
     let mut microphone_timing = None;
@@ -249,9 +265,9 @@ fn configure(device: &str, direction: Direction, channels: u32) -> Result<PCM, S
                     format!("{device} {MIC_PERIOD_FRAMES}-frame microphone period: {error}")
                 })?;
             let buffer = params
-                .set_buffer_size_near(MIC_BUFFER_FRAMES)
+                .set_buffer_size_near(MIC_ALSA_BUFFER_FRAMES)
                 .map_err(|error| {
-                    format!("{device} {MIC_BUFFER_FRAMES}-frame microphone buffer: {error}")
+                    format!("{device} {MIC_ALSA_BUFFER_FRAMES}-frame microphone buffer: {error}")
                 })?;
             // Never silently regress to the hundreds-of-milliseconds ALSA
             // defaults that this explicit configuration is meant to remove.
@@ -282,6 +298,12 @@ fn configure(device: &str, direction: Direction, channels: u32) -> Result<PCM, S
     }
     pcm.prepare()
         .map_err(|error| format!("{device} prepare: {error}"))?;
+    ds5_diagnostic::record(
+        "alsa",
+        format_args!(
+            "configure_complete device={device} direction={direction:?} channels={channels}"
+        ),
+    );
     Ok(pcm)
 }
 
@@ -305,7 +327,7 @@ fn record_failure(
     failed.store(true, Ordering::Release);
 }
 
-pub fn spawn(
+pub(crate) fn spawn(
     config: AlsaConfig,
     speaker_pcm: Arc<ByteRing>,
     mic_pcm: Arc<ByteRing>,
@@ -316,6 +338,10 @@ pub fn spawn(
     let capture_pcm = configure(&config.device, Direction::Capture, SINK_CHANNELS as u32)?;
     let playback_pcm = configure(&config.device, Direction::Playback, MIC_CHANNELS as u32)?;
     let (mixer, controls_state) = open_controls(&config.device)?;
+    ds5_diagnostic::record(
+        "alsa",
+        format_args!("backend_open device={}", config.device),
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(AtomicBool::new(false));
@@ -419,6 +445,7 @@ fn run_controls(
     controls: Arc<AudioControls>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    ds5_diagnostic::record("alsa", "controls_worker_start");
     while !stop.load(Ordering::Acquire) {
         mixer
             .wait(Some(WAIT_MILLIS))
@@ -426,11 +453,15 @@ fn run_controls(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        mixer
+        let events = mixer
             .handle_events()
             .map_err(|error| format!("handle mixer event: {error}"))?;
-        refresh_control_settings(&mixer, &controls)?;
+        if events > 0 {
+            refresh_control_settings(&mixer, &controls)?;
+            ds5_diagnostic::record("alsa", format_args!("controls_changed events={events}"));
+        }
     }
+    ds5_diagnostic::record("alsa", "controls_worker_stop");
     Ok(())
 }
 
@@ -482,6 +513,10 @@ fn run_capture(
         .map_err(|error| format!("create S16 capture I/O: {error}"))?;
     let mut samples = [0i16; CAPTURE_FRAMES * SINK_CHANNELS];
     let mut bytes = [0u8; CAPTURE_FRAMES * SINK_CHANNELS * 2];
+    let mut since = Instant::now();
+    let mut window_frames = 0usize;
+    let mut stream_active = false;
+    ds5_diagnostic::record("alsa", "speaker_capture_worker_start");
 
     while !stop.load(Ordering::Acquire) {
         match io.readi(&mut samples) {
@@ -489,6 +524,14 @@ fn run_capture(
                 wait_or_recover(&pcm, "wait for capture")?;
             }
             Ok(frames) => {
+                if !stream_active {
+                    ds5_diagnostic::record(
+                        "alsa",
+                        format_args!("speaker_capture_started first_frames={frames}"),
+                    );
+                    stream_active = true;
+                }
+                window_frames += frames;
                 let sample_count = frames * SINK_CHANNELS;
                 let byte_count = sample_count * 2;
                 apply_mute(&mut samples[..sample_count], controls.load());
@@ -501,22 +544,81 @@ fn run_capture(
             }
             Err(error) => recover(&pcm, error)?,
         }
+        if since.elapsed() >= Duration::from_secs(1) {
+            ds5_diagnostic::record(
+                "alsa",
+                format_args!(
+                    "speaker_capture_window frames={} ring_bytes={}",
+                    window_frames,
+                    speaker_pcm.len()
+                ),
+            );
+            window_frames = 0;
+            since = Instant::now();
+        }
     }
+    ds5_diagnostic::record("alsa", "speaker_capture_worker_stop");
     Ok(())
 }
 
-fn mono_bytes_to_stereo(mono: &[u8], stereo: &mut [i16]) {
-    debug_assert_eq!(mono.len(), stereo.len());
-    for (input, output) in mono.chunks_exact(2).zip(stereo.chunks_exact_mut(2)) {
-        let sample = i16::from_le_bytes([input[0], input[1]]);
-        output.fill(sample);
+fn mono_sample(mono: &[u8], frame: usize) -> i32 {
+    let offset = frame * 2;
+    i32::from(i16::from_le_bytes([mono[offset], mono[offset + 1]]))
+}
+
+/// Convert a nearby number of mono source frames into one 48-frame stereo
+/// USB period. Equal-sized periods remain bit-exact; 47/49-frame periods use
+/// endpoint-preserving linear interpolation for the clock correction.
+fn resample_mono_to_stereo(mono: &[u8], input_frames: usize, stereo: &mut [i16]) {
+    let output_frames = stereo.len() / MIC_CHANNELS;
+    debug_assert!(input_frames > 1);
+    debug_assert!(mono.len() >= input_frames * 2);
+    debug_assert_eq!(stereo.len() % MIC_CHANNELS, 0);
+
+    if input_frames == output_frames {
+        for (frame, output) in stereo.chunks_exact_mut(MIC_CHANNELS).enumerate() {
+            output.fill(mono_sample(mono, frame) as i16);
+        }
+        return;
+    }
+
+    let denominator = output_frames - 1;
+    for (frame, output) in stereo.chunks_exact_mut(MIC_CHANNELS).enumerate() {
+        let position = frame * (input_frames - 1);
+        let left = position / denominator;
+        let fraction = position % denominator;
+        let right = (left + 1).min(input_frames - 1);
+        let a = mono_sample(mono, left);
+        let b = mono_sample(mono, right);
+        let numerator = a * (denominator - fraction) as i32 + b * fraction as i32;
+        let rounded = if numerator >= 0 {
+            (numerator + denominator as i32 / 2) / denominator as i32
+        } else {
+            (numerator - denominator as i32 / 2) / denominator as i32
+        };
+        output.fill(rounded.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
     }
 }
 
-fn trim_microphone_backlog(mic_pcm: &ByteRing, scratch: &mut [u8]) -> usize {
-    let available = mic_pcm.len();
-    let discard =
-        available.saturating_sub(MAX_MIC_BACKLOG_BYTES) / MIC_PERIOD_BYTES * MIC_PERIOD_BYTES;
+fn fade_in_period(stereo: &mut [i16]) {
+    let frames = stereo.len() / MIC_CHANNELS;
+    for (index, output) in stereo.chunks_exact_mut(MIC_CHANNELS).enumerate() {
+        let numerator = (index + 1) as i32;
+        for sample in output {
+            *sample = (i32::from(*sample) * numerator / frames as i32) as i16;
+        }
+    }
+}
+
+/// Drop speech only after the USB capture side has genuinely stopped. Normal
+/// 10/20/30 ms Bluetooth bursts are valid future audio and must remain queued.
+fn trim_excessive_microphone_backlog(mic_pcm: &ByteRing, scratch: &mut [u8]) -> usize {
+    let available_frames = mic_pcm.len() / 2;
+    if available_frames <= MIC_HARD_LIMIT_FRAMES {
+        return 0;
+    }
+    let discard_frames = (available_frames - MIC_TARGET_FRAMES) / PLAYBACK_FRAMES * PLAYBACK_FRAMES;
+    let discard = discard_frames * 2;
     let mut discarded = 0;
     while discarded < discard {
         let take = (discard - discarded).min(scratch.len());
@@ -529,6 +631,65 @@ fn trim_microphone_backlog(mic_pcm: &ByteRing, scratch: &mut [u8]) -> usize {
     discarded
 }
 
+#[derive(Debug)]
+struct MicRateMatcher {
+    filtered_depth_q8: i64,
+    adjustment_accumulator: i64,
+    correction_ppm: i64,
+}
+
+impl MicRateMatcher {
+    fn new(depth_frames: usize) -> Self {
+        Self {
+            filtered_depth_q8: depth_frames as i64 * 256,
+            adjustment_accumulator: 0,
+            correction_ppm: 0,
+        }
+    }
+
+    fn reset(&mut self, depth_frames: usize) {
+        self.filtered_depth_q8 = depth_frames as i64 * 256;
+        self.adjustment_accumulator = 0;
+        self.correction_ppm = 0;
+    }
+
+    /// Number of source frames to consume for the next 48-frame USB period.
+    /// The filtered queue depth removes the normal 100 Hz packet sawtooth from
+    /// the rate decision; the accumulator turns a ppm correction into sparse
+    /// one-sample adjustments.
+    fn input_frames(&mut self, depth_frames: usize) -> usize {
+        let observed_q8 = depth_frames as i64 * 256;
+        self.filtered_depth_q8 += (observed_q8 - self.filtered_depth_q8) >> MIC_DEPTH_FILTER_SHIFT;
+        let filtered = self.filtered_depth_q8 / 256;
+        let error = filtered - MIC_TARGET_FRAMES as i64;
+        let deadband = MIC_RATE_DEADBAND_FRAMES as i64;
+        self.correction_ppm = if error > deadband {
+            ((error - deadband) * MIC_MAX_CORRECTION_PPM / MIC_TARGET_FRAMES as i64)
+                .min(MIC_MAX_CORRECTION_PPM)
+        } else if error < -deadband {
+            ((error + deadband) * MIC_MAX_CORRECTION_PPM / MIC_TARGET_FRAMES as i64)
+                .max(-MIC_MAX_CORRECTION_PPM)
+        } else {
+            0
+        };
+
+        self.adjustment_accumulator += self.correction_ppm * PLAYBACK_FRAMES as i64;
+        if self.adjustment_accumulator >= 1_000_000 {
+            self.adjustment_accumulator -= 1_000_000;
+            PLAYBACK_FRAMES + 1
+        } else if self.adjustment_accumulator <= -1_000_000 {
+            self.adjustment_accumulator += 1_000_000;
+            PLAYBACK_FRAMES - 1
+        } else {
+            PLAYBACK_FRAMES
+        }
+    }
+
+    fn correction_ppm(&self) -> i64 {
+        self.correction_ppm
+    }
+}
+
 fn run_playback(
     pcm: PCM,
     mic_pcm: Arc<ByteRing>,
@@ -538,21 +699,62 @@ fn run_playback(
     let io = pcm
         .io_i16()
         .map_err(|error| format!("create S16 playback I/O: {error}"))?;
-    let mut mono = [0u8; PLAYBACK_FRAMES * 2];
+    let mut mono = [0u8; (PLAYBACK_FRAMES + 1) * 2];
     let mut stereo = [0i16; PLAYBACK_FRAMES * MIC_CHANNELS];
-    let mut stale = [0u8; MAX_MIC_BACKLOG_BYTES];
+    let mut stale = [0u8; FRAME_SAMPLES * 2];
     let mut offset = PLAYBACK_FRAMES;
+    let mut primed = false;
+    let mut fade_in = false;
+    let mut rate_matcher = MicRateMatcher::new(0);
+    let mut since = Instant::now();
+    let mut window_frames = 0usize;
+    let mut window_source_frames = 0usize;
+    let mut window_zero_frames = 0usize;
+    let mut window_discarded = 0usize;
+    ds5_diagnostic::record("alsa", "microphone_playback_worker_start");
 
     while !stop.load(Ordering::Acquire) {
         if offset == PLAYBACK_FRAMES {
-            // The USB host may leave its capture alternate setting idle while
-            // the controller keeps producing microphone frames. Resume from
-            // at most the newest 10 ms instead of replaying up to 64 KiB of
-            // speech that accumulated before recording began.
-            trim_microphone_backlog(&mic_pcm, &mut stale);
-            let copied = mic_pcm.pop_up_to(&mut mono);
-            mono[copied..].fill(0);
-            mono_bytes_to_stereo(&mono, &mut stereo);
+            let discarded = trim_excessive_microphone_backlog(&mic_pcm, &mut stale);
+            window_discarded += discarded;
+            let depth_frames = mic_pcm.len() / 2;
+            if discarded > 0 {
+                // A deliberate jump to current speech gets a fresh clock
+                // estimate and a one-period fade instead of inheriting the
+                // old queue error or exposing the cut as a click.
+                rate_matcher.reset(depth_frames);
+                fade_in = true;
+            }
+            if !primed && depth_frames >= MIC_PRIME_FRAMES {
+                primed = true;
+                fade_in = true;
+                rate_matcher.reset(depth_frames);
+            }
+
+            if primed {
+                let input_frames = rate_matcher.input_frames(depth_frames);
+                let input_bytes = input_frames * 2;
+                if mic_pcm.pop(&mut mono[..input_bytes]) {
+                    resample_mono_to_stereo(&mono[..input_bytes], input_frames, &mut stereo);
+                    window_source_frames += input_frames;
+                    if fade_in {
+                        fade_in_period(&mut stereo);
+                        fade_in = false;
+                    }
+                } else {
+                    // A genuine underrun is allowed to become silence, but it
+                    // must re-prime before speech resumes instead of toggling
+                    // between one live period and one zero period.
+                    primed = false;
+                    fade_in = false;
+                    rate_matcher.reset(0);
+                    stereo.fill(0);
+                    window_zero_frames += PLAYBACK_FRAMES;
+                }
+            } else {
+                stereo.fill(0);
+                window_zero_frames += PLAYBACK_FRAMES;
+            }
             apply_mute(&mut stereo, controls.load());
             offset = 0;
         }
@@ -561,13 +763,36 @@ fn run_playback(
             Ok(0) => {
                 wait_or_recover(&pcm, "wait for playback")?;
             }
-            Ok(frames) => offset += frames,
+            Ok(frames) => {
+                offset += frames;
+                window_frames += frames;
+            }
             Err(error) if error.errno() == libc::EAGAIN => {
                 wait_or_recover(&pcm, "wait for playback")?;
             }
             Err(error) => recover(&pcm, error)?,
         }
+        if since.elapsed() >= Duration::from_secs(1) {
+            ds5_diagnostic::record(
+                "alsa",
+                format_args!(
+                    "microphone_playback_window frames={} source_frames={} zero_frames={} ring_bytes={} discarded_bytes={} correction_ppm={}",
+                    window_frames,
+                    window_source_frames,
+                    window_zero_frames,
+                    mic_pcm.len(),
+                    window_discarded,
+                    rate_matcher.correction_ppm()
+                ),
+            );
+            window_frames = 0;
+            window_source_frames = 0;
+            window_zero_frames = 0;
+            window_discarded = 0;
+            since = Instant::now();
+        }
     }
+    ds5_diagnostic::record("alsa", "microphone_playback_worker_stop");
     Ok(())
 }
 
@@ -579,7 +804,7 @@ mod tests {
     fn microphone_mono_is_duplicated_into_native_stereo() {
         let mono = [0x34, 0x12, 0x00, 0x80, 0xff, 0x7f];
         let mut stereo = [0i16; 6];
-        mono_bytes_to_stereo(&mono, &mut stereo);
+        resample_mono_to_stereo(&mono, 3, &mut stereo);
         assert_eq!(
             stereo,
             [0x1234, 0x1234, i16::MIN, i16::MIN, i16::MAX, i16::MAX]
@@ -652,21 +877,64 @@ mod tests {
     }
 
     #[test]
-    fn native_microphone_discards_old_frames_before_capture_resumes() {
-        let ring = ByteRing::new(4096);
-        for value in [0x11, 0x22, 0x33] {
-            assert!(ring.push(&[value; MAX_MIC_BACKLOG_BYTES]));
+    fn normal_bluetooth_bursts_are_not_discarded() {
+        let ring = ByteRing::new(16 * 1024);
+        for value in [0x11, 0x22, 0x33, 0x44] {
+            assert!(ring.push(&[value; FRAME_SAMPLES * 2]));
         }
-        let mut stale = [0u8; MAX_MIC_BACKLOG_BYTES];
+        let before = ring.len();
+        let mut stale = [0u8; FRAME_SAMPLES * 2];
+
+        assert_eq!(trim_excessive_microphone_backlog(&ring, &mut stale), 0);
+        assert_eq!(ring.len(), before);
+    }
+
+    #[test]
+    fn stopped_usb_capture_discards_back_to_the_jitter_target() {
+        let ring = ByteRing::new(64 * 1024);
+        for value in 0..24u8 {
+            assert!(ring.push(&[value; FRAME_SAMPLES * 2]));
+        }
+        let mut stale = [0u8; FRAME_SAMPLES * 2];
 
         assert_eq!(
-            trim_microphone_backlog(&ring, &mut stale),
-            MAX_MIC_BACKLOG_BYTES * 2
+            trim_excessive_microphone_backlog(&ring, &mut stale),
+            (FRAME_SAMPLES * 24 - MIC_TARGET_FRAMES) * 2
         );
-        assert_eq!(ring.len(), MAX_MIC_BACKLOG_BYTES);
+        assert_eq!(ring.len(), MIC_TARGET_FRAMES * 2);
+    }
 
-        let mut newest = [0u8; MIC_PERIOD_BYTES];
-        assert_eq!(ring.pop_up_to(&mut newest), MIC_PERIOD_BYTES);
-        assert_eq!(newest, [0x33; MIC_PERIOD_BYTES]);
+    #[test]
+    fn rate_matcher_changes_only_sparse_source_samples() {
+        let mut high = MicRateMatcher::new(MIC_TARGET_FRAMES * 2);
+        let mut low = MicRateMatcher::new(MIC_TARGET_FRAMES / 2);
+        let high_total: usize = (0..1_000)
+            .map(|_| high.input_frames(MIC_TARGET_FRAMES * 2))
+            .sum();
+        let low_total: usize = (0..1_000)
+            .map(|_| low.input_frames(MIC_TARGET_FRAMES / 2))
+            .sum();
+
+        assert!(high_total > PLAYBACK_FRAMES * 1_000);
+        assert!(low_total < PLAYBACK_FRAMES * 1_000);
+        assert!(high_total <= (PLAYBACK_FRAMES + 1) * 1_000);
+        assert!(low_total >= (PLAYBACK_FRAMES - 1) * 1_000);
+    }
+
+    #[test]
+    fn one_sample_clock_adjustment_preserves_period_endpoints() {
+        let mut mono = [0u8; (PLAYBACK_FRAMES + 1) * 2];
+        for frame in 0..=PLAYBACK_FRAMES {
+            let sample = (frame as i16 * 100).to_le_bytes();
+            mono[frame * 2..frame * 2 + 2].copy_from_slice(&sample);
+        }
+        let mut stereo = [0i16; PLAYBACK_FRAMES * MIC_CHANNELS];
+        resample_mono_to_stereo(&mono, PLAYBACK_FRAMES + 1, &mut stereo);
+
+        assert_eq!(&stereo[..2], &[0, 0]);
+        assert_eq!(
+            &stereo[stereo.len() - 2..],
+            &[PLAYBACK_FRAMES as i16 * 100; 2]
+        );
     }
 }

@@ -106,6 +106,19 @@ self-test tone bypasses host playback and checks codec/radio output; the rumble
 self-test checks the state-output path. These are diagnostics, not alternate
 application endpoints.
 
+The user microphone switch is permission, not a permanent radio stream. The
+effective state is `allowed && USB capture alt 1`; a kernel UAC event wakes the
+daemon and the measured event-to-successful-`0x32` path is tens of microseconds.
+The controller's first 10 ms Opus frame is separate from that control latency.
+
+Speaker and haptic packets are already demand-driven: no PCM means no `0x39`.
+The first standard report needs two 512-frame USB epochs, about 21.33 ms of
+source audio. A `0x36` can carry one epoch, but costs the same three Bluetooth
+baseband slots while carrying half as much; using it continuously nearly
+doubles radio airtime, while using it once leaves the following pair cadence
+misaligned. The bridge therefore keeps the bandwidth-efficient `0x39` path and
+does not add a software prebuffer before its first complete report.
+
 ## Tests
 
 Unit tests cover codec sizes, epoch/haptics geometry, ring framing, backlog

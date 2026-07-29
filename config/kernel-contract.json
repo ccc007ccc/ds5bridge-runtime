@@ -12,7 +12,7 @@
       {
         "name": "ds5bridge_vhci",
         "role": "virtual-controller",
-        "accepted_abis": [1],
+        "accepted_abis": [2],
         "artifact_file": "ds5bridge_vhci.ko.zst",
         "uncompressed_artifact_file": "ds5bridge_vhci.ko",
         "required_kernel_dependencies": ["udc-core"]
@@ -20,7 +20,7 @@
       {
         "name": "ds5bridge_gadget",
         "role": "native-uac1-function",
-        "accepted_abis": [1],
+        "accepted_abis": [2],
         "artifact_file": "ds5bridge_gadget.ko.zst",
         "uncompressed_artifact_file": "ds5bridge_gadget.ko",
         "required_kernel_dependencies": ["libcomposite", "u_audio", "udc-core"]

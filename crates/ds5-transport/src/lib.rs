@@ -34,14 +34,15 @@ use ds5_protocol::output::{
 };
 use ds5_telemetry::Metrics;
 
-/// A `0x31` may leave at most this often.
+/// Backoff after a controller write fails.
 ///
-/// `hid-playstation` re-sends its output report on every change, which during
-/// a rumble effect is continuous, and each one would otherwise become a packet
-/// on a link already carrying audio. The firmware's
-/// `USB_OUTPUT_MIN_INTERVAL_MS` is 20; matching it is not superstition, it is
-/// the only cadence known to work alongside a full audio stream.
-const STATE_INTERVAL: Duration = Duration::from_millis(20);
+/// This is deliberately not a successful-write rate limit. A real USB
+/// DualSense receives every changed `0x02` report immediately, and games may
+/// send a short-lived adaptive-trigger state followed less than 20 ms later by
+/// another state. Coalescing those reports loses the first operation entirely.
+/// Byte-identical host repeats are already suppressed by `merge_wired_output`;
+/// changed state must retain USB ordering and latency.
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 /// Consecutive controller writes tolerated before the transmitter exits.
 ///
@@ -266,6 +267,7 @@ pub struct Transmitter<S: ReportSink> {
     audio_due: Option<Instant>,
     audio_started: bool,
     prebuffer_due: Option<Instant>,
+    audio_last_sent: Option<Instant>,
 
     state_dirty: bool,
     state_due: Option<Instant>,
@@ -353,6 +355,7 @@ impl<S: ReportSink> Transmitter<S> {
             audio_due: None,
             audio_started: false,
             prebuffer_due: None,
+            audio_last_sent: None,
             state_dirty: false,
             state_due: None,
             mic_active: false,
@@ -489,13 +492,15 @@ impl<S: ReportSink> Transmitter<S> {
                 self.queue.push_back(pair);
                 if !self.audio_started {
                     let now = Instant::now();
-                    self.prebuffer_due
-                        .get_or_insert(now + self.audio_interval * START_QUEUE as u32);
-                    if self.queue.len() >= START_QUEUE {
-                        self.audio_started = true;
-                        self.audio_due = Some(now);
-                        self.prebuffer_due = None;
-                    }
+                    // The first complete 0x39 already contains 21.333 ms of
+                    // samples. Holding another four reports before sending it
+                    // added about 64 ms of artificial startup latency. Start
+                    // immediately; the controller-side buffer and bounded
+                    // queue absorb later producer jitter without delaying the
+                    // first audible sample.
+                    self.audio_started = true;
+                    self.audio_due = Some(now);
+                    self.prebuffer_due = None;
                 }
             }
             Message::Output(report) => {
@@ -503,8 +508,11 @@ impl<S: ReportSink> Transmitter<S> {
                 if report.first() == Some(&0x02)
                     && output::merge_wired_output(&mut self.state, &report[1..])
                 {
-                    // A level, not an event: the newest merge is the only
-                    // correct one, so this coalesces with anything pending.
+                    // Dispatch follows every accepted message. Do not add a
+                    // success-path deadline here: DAVE sends an adaptive
+                    // trigger state and a following state about 12 ms apart,
+                    // and the old 20 ms gate replaced the first with the
+                    // second before either reached Bluetooth.
                     self.state_dirty = true;
                 }
             }
@@ -525,8 +533,6 @@ impl<S: ReportSink> Transmitter<S> {
             }
             Message::RumbleTest { millis, strength } => {
                 // Straight into the state block, because rumble *is* state.
-                // The gate below still applies, so a test cannot flood the
-                // link any more than a game can.
                 self.state[output::FLAGS0] |=
                     output::ENABLE_RUMBLE_EMULATION | output::USE_RUMBLE_NOT_HAPTICS;
                 self.state[output::RUMBLE_LEFT] = strength;
@@ -536,9 +542,22 @@ impl<S: ReportSink> Transmitter<S> {
                     Some(Instant::now() + Duration::from_millis(millis.min(5_000) as u64));
             }
             Message::SetMic(active) => {
+                ds5_diagnostic::record(
+                    "transport",
+                    format_args!(
+                        "mic_set requested={} previous={} known={}",
+                        active, self.mic_active, self.mic_known
+                    ),
+                );
                 if !self.mic_known || self.mic_active != active {
                     self.mic_active = active;
                     self.mic_last_frame = None;
+                    // Take the baseline at the request, not after dispatch.
+                    // Otherwise frames left over from the previous active
+                    // stream look like an answer to the new handshake and can
+                    // cancel it before it is sent, delaying restart until the
+                    // one-second silence recovery path.
+                    self.mic_frames_seen = self.metrics.snapshot(0).mic_frames;
                     self.mic_recovery_sent = false;
                     self.handshake_due = Some(Instant::now());
                 }
@@ -582,10 +601,12 @@ impl<S: ReportSink> Transmitter<S> {
             && !self.queue.is_empty()
             && self.audio_due.is_none_or(|due| now >= due);
 
-        // An answered handshake needs no repeating: audio arriving *is* the
-        // answer. Checking here rather than on a timer of its own means the
-        // retry stops within one interval of the stream starting.
-        self.observe_microphone(now);
+        // Never let a stale microphone counter cancel a handshake that is due
+        // now. Send the request first; only later dispatches may interpret new
+        // microphone audio as its answer.
+        if !self.handshake_due.is_some_and(|due| now >= due) {
+            self.observe_microphone(now);
+        }
         self.expire_rumble_test(now);
 
         let handshake_ready = self.handshake_due.is_some_and(|due| now >= due);
@@ -598,10 +619,9 @@ impl<S: ReportSink> Transmitter<S> {
         }
 
         // Trigger and classic-rumble state is interactive control, so it
-        // pre-empts an audio packet whenever both are ready.  STATE_INTERVAL
-        // still bounds it to the controller firmware's proven 20 ms cadence;
-        // after this one short write the already-due audio packet is selected
-        // on the next dispatch without waiting another audio interval.
+        // pre-empts an audio packet whenever both are ready. Every genuinely
+        // changed USB report leaves immediately; after this one short write
+        // the already-due audio packet is selected on the next dispatch.
         if state_ready {
             self.send_state(now);
             self.note(Sent::State);
@@ -708,6 +728,19 @@ impl<S: ReportSink> Transmitter<S> {
             debug.depth.push(self.queue.len());
         }
         if sent.is_ok() {
+            if self
+                .audio_last_sent
+                .is_none_or(|last| now.duration_since(last) > self.audio_interval * 4)
+            {
+                ds5_diagnostic::record(
+                    "transport",
+                    format_args!(
+                        "audio_stream_started queued_after_send={} buffer_len={} packet_counter={} sequence={}",
+                        self.queue.len(), self.audio_buffer_len, self.packet_counter, self.sequence
+                    ),
+                );
+            }
+            self.audio_last_sent = Some(now);
             self.note_write_success();
             // Counters advance only for a report that actually left, so a
             // failed write does not burn a sequence number the controller
@@ -755,13 +788,13 @@ impl<S: ReportSink> Transmitter<S> {
             self.note_write_success();
             self.sequence = self.sequence.wrapping_add(1);
             self.state_dirty = false;
-            self.state_due = Some(now + STATE_INTERVAL);
+            self.state_due = None;
         } else {
             self.note_write_failure();
             self.metrics.record_write_error();
             // Keep the newest state owed, but do not turn a dead hidraw link
             // into an unbounded zero-timeout retry loop.
-            self.state_due = Some(now + STATE_INTERVAL);
+            self.state_due = Some(now + WRITE_RETRY_DELAY);
         }
     }
 
@@ -780,11 +813,25 @@ impl<S: ReportSink> Transmitter<S> {
             self.mic_known = true;
             let now = Instant::now();
             self.handshake_due = (self.mic_active && self.keepalive).then(|| now + HANDSHAKE_RETRY);
+            ds5_diagnostic::record(
+                "transport",
+                format_args!(
+                    "mic_handshake_ok active={} packet_counter={} sequence={}",
+                    self.mic_active, self.packet_counter, self.sequence
+                ),
+            );
         } else {
             self.note_write_failure();
             self.metrics.record_audio_error();
             // Retry on the next pass rather than losing the handshake.
-            self.handshake_due = Some(Instant::now() + STATE_INTERVAL);
+            self.handshake_due = Some(Instant::now() + WRITE_RETRY_DELAY);
+            ds5_diagnostic::record(
+                "transport",
+                format_args!(
+                    "mic_handshake_error active={} consecutive_failures={}",
+                    self.mic_active, self.consecutive_write_failures
+                ),
+            );
         }
     }
 
@@ -796,6 +843,13 @@ impl<S: ReportSink> Transmitter<S> {
         self.consecutive_write_failures = self.consecutive_write_failures.saturating_add(1);
         if self.consecutive_write_failures >= MAX_CONSECUTIVE_WRITE_FAILURES {
             self.transport_failed = true;
+            ds5_diagnostic::record(
+                "transport",
+                format_args!(
+                    "transport_failed consecutive_write_failures={}",
+                    self.consecutive_write_failures
+                ),
+            );
         }
     }
 }
@@ -840,6 +894,15 @@ mod tests {
         wired
     }
 
+    fn adaptive_triggers(mode: u8) -> Vec<u8> {
+        let mut wired = vec![0u8; 48];
+        wired[0] = 0x02;
+        wired[1] = 0x0C; // allow right + left trigger FFB
+        wired[11] = mode; // state offset 10, right trigger effect mode
+        wired[22] = mode; // state offset 21, left trigger effect mode
+        wired
+    }
+
     fn transmitter() -> (
         Transmitter<Capture>,
         mpsc::Sender<Message>,
@@ -855,42 +918,40 @@ mod tests {
     }
 
     #[test]
-    fn a_storm_of_state_updates_becomes_one_report_per_slot() {
-        // The driver re-sends its output report on every change, which during
-        // a rumble effect is continuous. One report per change floods a link
-        // already carrying audio and makes both stutter.
+    fn changed_state_updates_are_forwarded_one_for_one() {
+        // The merge filters identical reports. Every report that really
+        // changes controller state must retain USB ordering and latency.
         let (mut t, _tx, reports) = transmitter();
-        let started = Instant::now();
-        let mut sent = 0;
-        let mut value = 0u8;
-        while started.elapsed() < Duration::from_millis(65) {
-            value = value.wrapping_add(1);
+        for value in 1..=64 {
             t.accept(Message::Output(rumble(value)));
-            t.dispatch();
-            while reports.try_recv().is_ok() {
-                sent += 1;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(t.dispatch(), Some(Sent::State));
+            let report = reports.try_recv().expect("one 0x31 per change");
+            assert_eq!(report[3 + 2], value);
+            assert!(crc::verify(&report));
         }
-        // 65 ms at one per 20 ms is three or four, from ~65 updates.
-        assert!(
-            (2..=5).contains(&sent),
-            "expected the 20 ms gate to hold, got {sent} reports"
-        );
+        assert!(reports.try_recv().is_err());
     }
 
     #[test]
-    fn the_newest_state_wins_when_updates_coalesce() {
+    fn a_short_lived_adaptive_trigger_state_is_not_coalesced() {
+        // DAVE emits this transition about 12 ms apart. The former 20 ms
+        // success gate sent only the cleared state, so the effect never
+        // reached the physical controller.
         let (mut t, _tx, reports) = transmitter();
-        t.accept(Message::Output(rumble(0x11)));
-        t.accept(Message::Output(rumble(0x22)));
-        t.accept(Message::Output(rumble(0x33)));
-        t.dispatch();
-        let report = reports.try_recv().expect("one 0x31");
-        // 0x31 body starts at 3; rumble_right is offset 2 in the state block,
-        // and `rumble()` writes it at wired[3] = payload[2].
-        assert_eq!(report[3 + 2], 0x33, "the last value, not the first");
-        assert!(crc::verify(&report));
+        t.accept(Message::Output(adaptive_triggers(0x05)));
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let enabled = reports.try_recv().expect("trigger enable 0x31");
+
+        t.accept(Message::Output(adaptive_triggers(0x00)));
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let cleared = reports.try_recv().expect("trigger clear 0x31");
+
+        assert_eq!(enabled[3 + 10], 0x05);
+        assert_eq!(enabled[3 + 21], 0x05);
+        assert_eq!(cleared[3 + 10], 0x00);
+        assert_eq!(cleared[3 + 21], 0x00);
+        assert!(crc::verify(&enabled));
+        assert!(crc::verify(&cleared));
     }
 
     #[test]
@@ -939,17 +1000,11 @@ mod tests {
     }
 
     #[test]
-    fn audio_starts_at_the_target_depth() {
+    fn audio_starts_with_the_first_complete_report() {
         let (mut t, _tx, reports) = transmitter();
-        for _ in 0..TARGET_QUEUE {
-            t.accept(Message::Audio(pair()));
-            assert_eq!(t.dispatch(), None, "still filling the startup buffer");
-        }
-        assert!(reports.try_recv().is_err());
-
         t.accept(Message::Audio(pair()));
         assert_eq!(t.dispatch(), Some(Sent::Audio));
-        assert_eq!(t.queue.len(), TARGET_QUEUE);
+        assert!(t.queue.is_empty());
         assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
     }
 
@@ -1067,6 +1122,34 @@ mod tests {
             t.handshake_due.is_none(),
             "an inactive microphone needs no keepalive"
         );
+    }
+
+    #[test]
+    fn restarting_the_microphone_cannot_be_cancelled_by_old_frames() {
+        let (tx, rx) = mpsc::channel();
+        let metrics = Arc::new(Metrics::new());
+        let (reports_tx, reports) = mpsc::channel();
+        let mut t = Transmitter::new(Capture(reports_tx), rx, Arc::clone(&metrics));
+        drop(tx);
+
+        t.accept(Message::SetMic(true));
+        t.dispatch();
+        let _ = reports.try_recv();
+        metrics.record_mic_frame();
+        t.dispatch();
+
+        t.accept(Message::SetMic(false));
+        t.dispatch();
+        let _ = reports.try_recv();
+
+        // This is a frame already in flight from the old stream. It must not
+        // make the new enable request appear answered before it leaves.
+        metrics.record_mic_frame();
+        t.accept(Message::SetMic(true));
+        assert_eq!(t.dispatch(), Some(Sent::Handshake));
+        let on = reports.try_recv().expect("fresh 0x32 on");
+        assert_eq!(on[0], 0x32);
+        assert_eq!(on[4], 0xFF);
     }
 
     #[test]

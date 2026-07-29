@@ -75,12 +75,10 @@ pub const NATIVE_HID_REPORT_SHA256: &str =
     "4f48767516627510521512af13c20a064877465122b7bcc7cac1f3b608d37994";
 /// Device plus active configuration exposed by ds5bridge.
 ///
-/// The only intentional difference from the physical capture is the two HID
-/// endpoint intervals: the virtual high-speed bus services them every 1 ms
-/// so it can carry every Bluetooth input report instead of throttling the
-/// controller to the wired device's 4 ms cadence.
-pub const BRIDGE_DESCRIPTOR_SHA256: &str =
-    "a153f7ba395ad87f1cafb9741d8a075e5908343203dd9f6896622c23e3d9816a";
+/// Compatibility takes precedence over advertising a faster synthetic USB
+/// cadence: the complete host-visible descriptor is byte-for-byte identical
+/// to the measured physical DualSense descriptor.
+pub const BRIDGE_DESCRIPTOR_SHA256: &str = NATIVE_DESCRIPTOR_SHA256;
 
 pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: u32 = 3;
 pub const FUNCTIONFS_STRINGS_MAGIC: u32 = 2;
@@ -214,15 +212,13 @@ pub const NATIVE_CONFIGURATION_DESCRIPTOR: [u8; USB_CONFIGURATION_DESCRIPTOR_LEN
 /// the UAC1 function first, so FunctionFS remaps this interface to native
 /// interface three while preserving the requested endpoint addresses.
 /// FunctionFS HID descriptors used by the bridge at both full and high speed.
-///
-/// `bInterval=4` means 4 ms at full speed and 1 ms at high speed.  The
-/// project UDC is high-speed, giving 1,000 service opportunities/s for the
-/// roughly 500-650 reports/s produced by a Bluetooth DualSense.  This is a
-/// transport-performance property; the HID report and feature contracts stay
-/// byte-for-byte native.
+/// The project UDC is high-speed, where the native `bInterval=6` requests one
+/// interrupt service opportunity every 4 ms. Bluetooth input is still read at
+/// its actual arrival rate; the newest complete state is waiting whenever the
+/// native USB endpoint is polled.
 pub const FUNCTIONFS_HID_DESCRIPTORS: [u8; HID_FUNCTION_DESCRIPTOR_LENGTH] = [
     0x09, 0x04, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22,
-    0x21, 0x01, 0x07, 0x05, 0x84, 0x03, 0x40, 0x00, 0x04, 0x07, 0x05, 0x03, 0x03, 0x40, 0x00, 0x04,
+    0x21, 0x01, 0x07, 0x05, 0x84, 0x03, 0x40, 0x00, 0x06, 0x07, 0x05, 0x03, 0x03, 0x40, 0x00, 0x06,
 ];
 
 pub const NATIVE_HID_DESCRIPTOR: [u8; 9] = [9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0x21, 0x01];
@@ -384,20 +380,27 @@ impl HidControlState {
                 let Some(report_type) = HidReportType::from_u8((control.value >> 8) as u8) else {
                     return HidControlAction::Stall;
                 };
-                // The native descriptor has one 48-byte output report. Feature
-                // writes have not been captured or given a Bluetooth resealing
-                // contract, so accepting them would acknowledge data that never
-                // reaches the controller.
-                if report_type != HidReportType::Output
-                    || control.value as u8 != 0x02
-                    || limit != 48
-                {
-                    return HidControlAction::Stall;
-                }
-                HidControlAction::Receive {
-                    report_type,
-                    report_id: control.value as u8,
-                    length: limit,
+                let report_id = control.value as u8;
+                match (report_type, report_id, limit) {
+                    // Native interrupt output may also arrive through EP0.
+                    (HidReportType::Output, 0x02, 48) => HidControlAction::Receive {
+                        report_type,
+                        report_id,
+                        length: limit,
+                    },
+                    // Sony's Windows library sends feature 0x08 with command
+                    // byte 0x02 while opening a wired DualSense and requires
+                    // the control transfer to succeed before it reads
+                    // calibration report 0x05. The same payload is a controller
+                    // power-off command on the Bluetooth HID control channel,
+                    // so the native USB front end must consume it locally
+                    // instead of resealing and forwarding it.
+                    (HidReportType::Feature, 0x08, 48) => HidControlAction::Receive {
+                        report_type,
+                        report_id,
+                        length: limit,
+                    },
+                    _ => HidControlAction::Stall,
                 }
             }
             (0xa1, GET_IDLE) if limit == 1 => {
@@ -459,16 +462,8 @@ pub fn device_and_configuration(identity: UsbIdentity) -> Vec<u8> {
 }
 
 /// Host-visible ds5bridge configuration.
-///
-/// Keep the captured native bytes as the immutable protocol baseline and
-/// derive the performance variant explicitly, so no test or document can
-/// mistake the faster virtual polling contract for a physical-device capture.
 pub fn bridge_configuration_descriptor() -> [u8; USB_CONFIGURATION_DESCRIPTOR_LENGTH] {
-    let mut configuration = NATIVE_CONFIGURATION_DESCRIPTOR;
-    let hid = USB_CONFIGURATION_DESCRIPTOR_LENGTH - HID_FUNCTION_DESCRIPTOR_LENGTH;
-    configuration[hid + 24] = FUNCTIONFS_HID_DESCRIPTORS[24];
-    configuration[hid + 31] = FUNCTIONFS_HID_DESCRIPTORS[31];
-    configuration
+    NATIVE_CONFIGURATION_DESCRIPTOR
 }
 
 pub fn bridge_device_and_configuration(identity: UsbIdentity) -> Vec<u8> {
@@ -644,21 +639,11 @@ mod tests {
     }
 
     #[test]
-    fn bridge_bytes_pin_the_low_latency_transport_contract() {
+    fn bridge_bytes_match_the_physical_capture() {
         let bytes = bridge_device_and_configuration(NATIVE_IDENTITY);
         assert_eq!(bytes.len(), USB_DEVICE_AND_CONFIGURATION_LENGTH);
         assert_eq!(sha256_hex(&bytes), BRIDGE_DESCRIPTOR_SHA256);
-
-        let native = device_and_configuration(NATIVE_IDENTITY);
-        let changed: Vec<_> = native
-            .iter()
-            .zip(&bytes)
-            .enumerate()
-            .filter_map(|(offset, (native, bridge))| (native != bridge).then_some(offset))
-            .collect();
-        assert_eq!(changed, [18 + 219, 18 + 226]);
-        assert_eq!(bytes[18 + 219], 4);
-        assert_eq!(bytes[18 + 226], 4);
+        assert_eq!(bytes, device_and_configuration(NATIVE_IDENTITY));
     }
 
     #[test]
@@ -705,16 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn functionfs_hid_preserves_the_native_contract_except_poll_interval() {
+    fn functionfs_hid_preserves_the_native_contract() {
         let mut remapped = FUNCTIONFS_HID_DESCRIPTORS;
         remapped[2] = 3;
-        assert_eq!(remapped[24], 4, "high-speed interrupt IN is 1 ms");
-        assert_eq!(remapped[31], 4, "high-speed interrupt OUT is 1 ms");
-
-        // Restore the two captured interval bytes; every other byte remains
-        // identical to the physical DualSense descriptor tail.
-        remapped[24] = 6;
-        remapped[31] = 6;
+        assert_eq!(remapped[24], 6, "native high-speed interrupt IN is 4 ms");
+        assert_eq!(remapped[31], 6, "native high-speed interrupt OUT is 4 ms");
         assert_eq!(
             remapped,
             NATIVE_CONFIGURATION_DESCRIPTOR
@@ -852,18 +832,35 @@ mod tests {
     }
 
     #[test]
-    fn uncaptured_feature_writes_fail_closed() {
+    fn native_power_control_feature_is_consumed_locally() {
         let mut state = HidControlState::default();
         assert_eq!(
             state.handle(ControlRequest {
                 request_type: 0x21,
                 request: 9,
-                value: 0x0309,
+                value: 0x0308,
                 index: 0,
-                length: 20,
+                length: 48,
             }),
-            HidControlAction::Stall
+            HidControlAction::Receive {
+                report_type: HidReportType::Feature,
+                report_id: 0x08,
+                length: 48,
+            }
         );
+
+        for (value, length) in [(0x0308, 47), (0x0309, 20), (0x0208, 48)] {
+            assert_eq!(
+                state.handle(ControlRequest {
+                    request_type: 0x21,
+                    request: 9,
+                    value,
+                    index: 0,
+                    length,
+                }),
+                HidControlAction::Stall
+            );
+        }
     }
 
     #[test]

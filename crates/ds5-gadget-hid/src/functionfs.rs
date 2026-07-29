@@ -594,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    fn service_receives_native_power_control_feature_report() {
+        let (mut functionfs, mut host) = test_pair();
+        let mut state = HidControlState::default();
+        let mut report = [0u8; 48];
+        report[0] = 0x08;
+        report[1] = 0x02;
+        host.write_all(&setup_event(ControlRequest {
+            request_type: 0x21,
+            request: 9,
+            value: 0x0308,
+            index: 0,
+            length: 48,
+        }))
+        .unwrap();
+        host.write_all(&report).unwrap();
+
+        let result = functionfs.service_next(&mut state).unwrap();
+        assert_eq!(
+            result.received_report,
+            Some(ReceivedControlReport {
+                report_type: HidReportType::Feature,
+                report_id: 0x08,
+                data: report.to_vec(),
+            })
+        );
+    }
+
+    #[test]
     fn oversized_interrupt_input_fails_before_io() {
         let file = File::open("/dev/null").unwrap();
         let mut input = FunctionFsInput {

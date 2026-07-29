@@ -152,6 +152,9 @@ impl Default for Shared {
 pub enum Command {
     /// Turn the speaker path on or off.
     Speaker(bool),
+    /// Follow the USB playback alternate setting without changing the user's
+    /// speaker preference. Going idle discards partial old epochs.
+    HostPlayback(bool),
     /// Replace the optional DS5Bridge calibration. All-zero is exact unity.
     Trim(AudioTrim),
     /// Synthesise this many 10 ms frames of test tone and send them as if an
@@ -182,6 +185,7 @@ pub struct Engine {
     decoder: Option<MicDecoder>,
 
     speaker_enabled: bool,
+    host_playback_active: bool,
     gains: ChannelGains,
     /// Frames of self-test tone still to synthesise, and the phase to
     /// continue from.
@@ -369,6 +373,10 @@ impl Engine {
         speaker_pcm: Arc<ByteRing>,
         mic_pcm: Arc<ByteRing>,
     ) -> Result<Self, codec::Error> {
+        ds5_diagnostic::record(
+            "audio",
+            format_args!("microphone_channel aux={}", codec::MIC_AUX_CHANNEL),
+        );
         Ok(Engine {
             outbox,
             speaker_switch,
@@ -379,6 +387,10 @@ impl Engine {
             encoder: Some(SpeakerEncoder::new()?),
             decoder: Some(MicDecoder::new()?),
             speaker_enabled: true,
+            // The engine is also used without the native gadget in unit and
+            // diagnostic fixtures. A live session immediately replaces this
+            // with the kernel's initial UAC snapshot before USB connects.
+            host_playback_active: true,
             gains: ChannelGains::default(),
             tone_frames: 0,
             tone_phase: 0.0,
@@ -405,6 +417,12 @@ impl Engine {
             while let Ok(command) = self.speaker_switch.try_recv() {
                 match command {
                     Command::Speaker(enabled) => self.set_speaker(enabled),
+                    Command::HostPlayback(active) => {
+                        self.host_playback_active = active;
+                        if !active {
+                            self.drain_stale_pcm();
+                        }
+                    }
                     Command::Trim(trim) => self.gains = trim.into(),
                     Command::Tone { frames } => {
                         self.tone_frames = frames;
@@ -445,6 +463,10 @@ impl Engine {
             return false;
         }
         if !self.speaker_enabled {
+            self.drain_stale_pcm();
+            return false;
+        }
+        if !self.host_playback_active && self.tone_frames == 0 {
             self.drain_stale_pcm();
             return false;
         }
@@ -703,7 +725,7 @@ impl Engine {
     /// than replaying half a second of stale audio.
     fn drain_stale_pcm(&mut self) {
         let mut scratch = [0u8; SINK_FRAME_BYTES];
-        while self.speaker_pcm.pop(&mut scratch) {}
+        while self.speaker_pcm.pop_up_to(&mut scratch) != 0 {}
         self.pending = None;
     }
 }
@@ -1061,5 +1083,33 @@ mod tests {
         engine.pump_speaker();
         assert_eq!(speaker.len(), 0, "stale audio must not resume later");
         assert!(outbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_playback_idle_discards_pcm_and_partial_pairs() {
+        let (mut engine, outbox, _, speaker, _) = engine();
+        engine.host_playback_active = true;
+        assert!(speaker.push(&tone_frame()));
+        engine.pump_speaker();
+        assert!(engine.pending.is_some());
+
+        assert!(speaker.push(&tone_frame()));
+        engine.host_playback_active = false;
+        engine.pump_speaker();
+
+        assert!(engine.pending.is_none());
+        assert_eq!(speaker.len(), 0);
+        assert!(outbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_playback_idle_discards_a_partial_alsa_period() {
+        let (mut engine, _, _, speaker, _) = engine();
+        assert!(speaker.push(&[0x55; 1408]));
+
+        engine.host_playback_active = false;
+        engine.pump_speaker();
+
+        assert_eq!(speaker.len(), 0);
     }
 }

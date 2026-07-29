@@ -33,12 +33,13 @@ slots, which the kernel now owns).
 | Producer | Payload | Discipline |
 |---|---|---|
 | audio | `0x39`, a pair of 10 ms frames | worthless late; bounded queue, drop oldest |
-| state | `0x31`, the merged set-state block | level, not event; latest wins, coalesced |
+| state | `0x31`, the merged set-state block | unchanged repeats dropped; changed USB reports sent immediately |
 | handshake | `0x32`, microphone active flag | edge, plus a keepalive |
 
 **Audio is worthless late.** A pair that missed its moment should be dropped,
-not played behind. The queue targets three pairs — about 64 ms — and the
-pacing below holds it there.
+not played behind. The first complete pair is sent immediately; there is no
+startup prebuffer. Once a burst exists, pacing bends toward a target of three
+pairs — about 64 ms — so producer and controller clocks cannot drift apart.
 
 The hard bound is twelve pairs, 256 ms, and it is a burst allowance rather
 than a latency target. A delayed producer can catch up with several 512-frame
@@ -54,16 +55,23 @@ can be larger than the firmware's whole queue.
 | target | 3 | about 64 ms | scheduling and radio slack at ordinary quantum |
 | bound | 12 | about 256 ms | finite catch-up burst, plus margin |
 
-**State is a level.** `hid-playstation` re-sends its output report on every
-change, which during a rumble effect is continuous. Only the newest merged
-block is ever correct, so changes coalesce into the next slot. An
-implementation that sent one report per change flooded a link already carrying
-audio and made both the rumble and the speaker stutter — measured on hardware,
-then fixed.
+**State is persistent, but changed reports are ordered operations.** The merge
+retains fields that a partial USB report does not mark valid, and it rejects a
+byte-identical repeat after the first application. That removes redundant
+`hid-playstation` writes without changing timing visible to a game.
 
-The firmware's gate: a `0x31` may leave at most every **20 ms**, and the timer
-re-arms only on a *successful* send (`CONFIG_M61_DS5_USB_OUTPUT_MIN_INTERVAL_MS`).
-Re-arming on failure would silently halve the rate whenever the link hiccuped.
+The former implementation copied the firmware's 20 ms
+`CONFIG_M61_DS5_USB_OUTPUT_MIN_INTERVAL_MS` gate. That is not valid for this
+bridge. DAVE was measured writing an adaptive-trigger state and a following
+state about 12 ms apart; the gate replaced the first state with the second
+before either reached Bluetooth. Four valid USB `0x02` reports became two
+Bluetooth `0x31` reports, both with zeroed trigger effects. A cabled controller
+receives both and works.
+
+There is therefore no success-path state timer. Every report that actually
+changes the merged block is dispatched before the transmitter accepts the next
+message. The 20 ms duration remains only as failure backoff, preventing a dead
+hidraw link from becoming a busy retry loop.
 
 **The handshake is an edge with a retry, not a keepalive.** A `0x32` is sent
 when the microphone state is unknown or has changed, and then re-sent every
@@ -95,10 +103,11 @@ That is the wrong trade-off for a host bridge whose first requirement is low
 latency for USB output commands: when trigger or classic-rumble state and audio
 are both ready, state goes first.
 
-The 20 ms state gate still coalesces repeated driver updates and prevents a
-rumble effect from flooding Bluetooth. Sending state does not move the audio
+Byte-identical driver updates are suppressed by the state merge, while every
+changed update is sent immediately. Sending state does not move the audio
 deadline, so the already-ready audio pair leaves on the immediately following
-dispatch. Tests assert both halves of this rule directly.
+dispatch. Tests assert that priority and the short-lived adaptive-trigger
+transition directly.
 
 ## What the kernel does that the firmware had to
 
@@ -120,7 +129,7 @@ than as a missed slot.
 The transmitter blocks on the earliest of three things:
 
 * an encoded pair arriving on the audio queue;
-* the state slot opening, when a state change is pending;
+* a failed state write becoming eligible for retry;
 * the handshake timer.
 
 It computes a deadline from its own state and sleeps until then, and the

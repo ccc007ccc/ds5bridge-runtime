@@ -125,6 +125,7 @@ name = "ds5-audio"
 version = "0.1.0"
 dependencies = [
  "alsa",
+ "ds5-diagnostic",
  "ds5-protocol",
  "ds5-telemetry",
  "ds5-transport",
@@ -139,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "ds5-access",
  "ds5-audio",
+ "ds5-diagnostic",
  "ds5-gadget-hid",
  "ds5-hidraw",
  "ds5-protocol",
@@ -155,12 +157,20 @@ name = "ds5-control"
 version = "0.1.0"
 dependencies = [
  "ds5-bridge",
+ "ds5-diagnostic",
  "ds5-telemetry",
  "rustix",
  "serde",
  "serde_json",
  "signal-hook",
  "thiserror",
+]
+
+[[package]]
+name = "ds5-diagnostic"
+version = "0.1.0"
+dependencies = [
+ "signal-hook",
 ]
 
 [[package]]
@@ -210,6 +220,7 @@ version = "0.1.0"
 name = "ds5-transport"
 version = "0.1.0"
 dependencies = [
+ "ds5-diagnostic",
  "ds5-hidraw",
  "ds5-protocol",
  "ds5-telemetry",

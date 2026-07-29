@@ -12,10 +12,19 @@ Bluetooth DualSense
   -> one Sony 054c:0ce6 USB parent
        -> hid-playstation
        -> snd-usb-audio + Sony UCM
+       -> WirePlumber keeps Linux convenience routes out of the USB Container
 ```
 
 The hooked UHID device is an internal Bluetooth entry point. Games and desktop
 audio clients must see only the native USB composite device.
+
+Sony UCM splits the physical four-channel PCM into Linux-only speaker/headphone
+convenience nodes plus the four-channel haptic node. A project-scoped
+WirePlumber rule preserves all of those Linux routes while withholding USB
+Container ancestry from the non-haptic convenience node. Windows compatibility
+APIs therefore see the same single four-channel render surface they see for a
+native USB DualSense instead of choosing between two endpoints in arbitrary
+registry order.
 
 ## Repository boundary
 
@@ -27,6 +36,7 @@ The main repository owns:
 - ConfigFS composite construction;
 - Opus, haptics, speaker and microphone transport;
 - the daemon, control protocol, Decky plugin and normal Linux package;
+- the project-scoped WirePlumber compatibility rule;
 - module selection, verification, download and local-build orchestration.
 
 The separate `ds5bridge-kernel` repository owns the small exact-kernel module
