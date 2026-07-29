@@ -654,7 +654,7 @@ impl<S: ReportSink> Transmitter<S> {
         // Never let a stale microphone counter cancel a handshake that is due
         // now. Send the request first; only later dispatches may interpret new
         // microphone audio as its answer.
-        if !self.handshake_due.is_some_and(|due| now >= due) {
+        if self.handshake_due.is_none_or(|due| now < due) {
             self.observe_microphone(now);
         }
         self.expire_rumble_test(now);
