@@ -363,7 +363,7 @@ They describe tested code in the repositories, not intent.
 | D03 | Exact target/ABI/manifest/index validation | done | `ds5-kernel-manager` unit tests |
 | D04 | Atomic pending/LKG/quarantine/index state | done | schema-3 locked state tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
-| D06 | Generic platform and provider probe | not started | typed probe plus SteamOS fixture tests |
+| D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available manager service and protocol | not started | root broker/socket tests without modules present |
 | D08 | Bounded signed metadata/artifact fetch | not started | hostile HTTP and interruption tests |
 | D09 | Safe decompression and independent module inspection | not started | size/symlink/modinfo fixture tests |
@@ -377,7 +377,7 @@ They describe tested code in the repositories, not intent.
 | D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |
 | D18 | Main userspace/package releases | not started | tagged Decky and Linux artifacts without `.ko` |
 | D19 | Secure Boot/lockdown behavior | not started | detection and fail-closed UI acceptance |
-| D20 | Cross-distribution provider contract | in progress | architecture fixed here; code and second provider pending |
+| D20 | Cross-distribution provider contract | partial | shared probe and provider classification exist; build adapters and second qualified provider pending |
 
 Implementation proceeds by these IDs. A commit that changes a status must add
 or update the corresponding automated evidence; otherwise the status stays

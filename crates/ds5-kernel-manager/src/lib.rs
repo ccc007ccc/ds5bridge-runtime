@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod platform;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -164,7 +166,8 @@ pub struct ManifestBuilder {
     pub context_sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     pub architecture: String,
     pub kernel_release: String,
