@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
+    "test": "node scripts/verify-manifest.mjs",
     "build": "rollup -c",
     "package": "rollup -c && node scripts/package.mjs"
   },

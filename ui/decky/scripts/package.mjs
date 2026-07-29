@@ -6,9 +6,11 @@
  * thing that makes people stop improving a UI.
  */
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import "./verify-manifest.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
@@ -29,6 +31,19 @@ cpSync(join(root, "dist"), join(staging, "dist"), { recursive: true });
 for (const file of ["main.py", "plugin.json", "package.json"]) {
   cpSync(join(root, file), join(staging, file));
 }
+
+function rejectKernelModules(directory) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const entryPath = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      rejectKernelModules(entryPath);
+    } else if (/\.ko(?:\.|$)/.test(entry.name)) {
+      throw new Error(`Decky packages must never contain kernel modules: ${entryPath}`);
+    }
+  }
+}
+
+rejectKernelModules(staging);
 
 execFileSync("zip", ["-qr", `../${name}.zip`, name], { cwd: join(root, "build") });
 console.log(`built ${name}.zip`);

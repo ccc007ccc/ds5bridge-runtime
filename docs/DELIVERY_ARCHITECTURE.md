@@ -59,10 +59,15 @@ release workflow cannot silently expand compatibility.
 ## Process and trust boundaries
 
 ```text
-Decky panel / desktop UI (unprivileged product client)
-                 |
-                 | newline JSON, fixed methods and typed values
-                 v
+Decky panel (unprivileged JS)       desktop UI (session user)
+        |                                      |
+        v                                      |
+Decky root plugin backend                      |
+  byte relay; fixed bootstrap only             |
+        |                                      |
+        +------------------+-------------------+
+                           | newline JSON, fixed methods and typed values
+                           v
   /run/ds5bridge/control.sock
   ds5bridged (always-available privileged service)
        |             |                    |
@@ -93,9 +98,13 @@ with a deliberately smaller API than a general package manager:
 - progress and the final result are durable and observable after UI reconnect;
 - logs redact credentials and never include controller microphone data.
 
-Decky's Python backend and Tauri's Rust shell remain byte transports to the one
-socket. They do not parse product protocol or perform privileged operations.
-This keeps Decky and desktop behavior identical.
+After installation, Decky's Python backend and Tauri's Rust shell remain byte
+transports to the one socket. The Decky backend is a root child process because
+its manifest carries Decky's `root` flag; the desktop shell remains the session
+user. Neither transport parses product protocol. Before the service exists, the
+Decky backend may expose only the fixed bundled bootstrap verbs described
+below. Product settings and lifecycle actions still come from the one daemon
+protocol, which keeps Decky and desktop behavior identical.
 
 ## Distribution provider model
 
@@ -300,6 +309,30 @@ writable DS5Bridge-owned directory and install the post-boot daemon service. The
 bootstrap accepts no URL/path arguments and verifies its packaged file manifest.
 It is the only operation available before the daemon exists.
 
+The Decky privilege model is pinned to audited Loader behavior, not inferred
+from desktop Linux. As of Decky Loader commit
+`3e4302e2e58f39d6289d95a64edbb931f3831668`, `plugin_loader.service` runs as
+root at `multi-user.target`; a plugin child explicitly drops to the host user
+unless `plugin.json` contains the `root` flag. DS5Bridge declares that flag and
+Decky API version 1, and packaging tests reject losing either requirement.
+Decky owns root-plugin files as root, but the plugin backend is still a Loader
+child: Loader restart, update, disable or uninstall can terminate it. It is
+therefore never the daemon or module-autoload owner.
+
+The SteamOS bootstrap installs root-owned, versioned binaries below
+`/var/lib/ds5bridge/versions/` and a small stable service entry under
+`/etc/systemd/system/`; it never makes systemd execute a deck-writable plugin or
+`homebrew/services` path. The always-available service is enabled at
+`multi-user.target`, is not required for boot success and applies the selected
+module policy internally: startup by default, controller event or manual.
+Opening the Decky panel does not start or load anything by itself.
+
+Decky uses the same backend uninstall callback while replacing a plugin during
+an update and while actually removing it. That callback therefore closes only
+the socket relay and never removes the independent system service. System
+removal and purge are explicit daemon/bootstrap actions with confirmation, so
+a routine Decky update cannot tear down an active game session.
+
 An AppImage cannot silently install a root service. Its Install button invokes
 the packaged bootstrap through the platform authorization adapter and shows the
 exact changes before authorization. Distribution packages remain preferred.
@@ -375,8 +408,10 @@ A fresh-install release is complete only when all of these pass:
 6. Start, controller-event and manual policies behave as documented across
    reboot and controller reconnect.
 7. Decky and desktop expose the same actions and Chinese/English content.
-8. Uninstall removes only project-owned services/rules/runtime objects; purge
-   additionally removes cache/state. No foreign USB/audio/module object moves.
+8. The explicit DS5Bridge system Remove action removes only project-owned
+   services/rules/runtime objects; purge additionally removes cache/state. A
+   Decky panel update/removal never impersonates that action, and no foreign
+   USB/audio/module object moves.
 9. At least one non-SteamOS provider passes the same manager contract before
    generic Linux support is advertised as stable.
 
@@ -400,7 +435,7 @@ They describe tested code in the repositories, not intent.
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |
-| D14 | SteamOS Decky bootstrap/install/uninstall | not started | fresh SteamOS acceptance |
+| D14 | SteamOS Decky bootstrap/install/uninstall | partial | audited root/API manifest and package guards exist; fixed bootstrap, service install/remove and fresh SteamOS acceptance pending |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |
