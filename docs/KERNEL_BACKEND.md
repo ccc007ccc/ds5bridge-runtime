@@ -72,19 +72,21 @@ Unknown schemas, keys and ABIs fail closed. Matching a version prefix or using
 
 The manager state will live below `/var/lib/ds5bridge/kernel/state/`, outside the
 immutable SteamOS image. `ds5-kernel-manager` already provides an atomic,
-mode-`0600` schema-3 state write, an exclusive read-modify-write lock and these
+mode-`0600` schema-4 state write, an exclusive read-modify-write lock and these
 transitions:
 
 ```text
 candidate selected
   -> persist pending {boot_id, kernel_release, manifest_sha256}
   -> privileged load + native-backend health check
-       success: move pending to last_known_good
-       failure: move manifest hash to quarantine
+       success: move pending to last_known_good and loaded_attempt
+       failure after complete cleanup: move manifest hash to quarantine
+       cleanup failure: retain pending and require recovery
 
 next boot
   -> pending from another boot means the prior attempt did not complete
   -> quarantine that exact hash and do not retry it automatically
+  -> clear stale loaded_attempt ownership but retain last_known_good
 ```
 
 A pending attempt from the current boot is not silently replaced. The process
@@ -97,15 +99,18 @@ Every mutation uses `update_state`, which holds `.state.json.lock` from the
 initial read through the durable atomic rename. Locking only the final write is
 insufficient: two package frontends could otherwise validate the same old state
 and silently discard one another's pending attempt, quarantine or index
-checkpoint. State schema 3 adds the accepted signed-index checkpoint; earlier
-state schemas are rejected rather than guessed or partially migrated.
+checkpoint. State schema 4 also separates current-boot module ownership from
+historical last-known-good status; earlier state schemas are rejected rather
+than guessed or partially migrated.
 
 ## Current closed gates
 
 The schema-2 bundle verifier, exact-target selector, bounded dual-hash zstd
 preparation, independent ELF `.modinfo` checks, immutable content-addressed
-cache, bounded fixed-origin HTTPS acquisition and schema-3 state machine are
-implemented and unit tested. Schema-1 single-module metadata cannot be
+cache, bounded fixed-origin HTTPS acquisition and schema-4 state machine are
+implemented and unit tested. The schema-4 state machine prevents overlapping
+load attempts and retains exact ownership across a daemon restart.
+Schema-1 single-module metadata cannot be
 reinterpreted as a bundle. Production public keys, lifecycle job orchestration,
 `finit_module`, health checks and package/service integration are intentionally
 absent. With no trusted key in the embedded contract, remote module loading is

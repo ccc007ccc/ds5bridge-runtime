@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 pub const EMBEDDED_CONTRACT_JSON: &str = include_str!("../../../config/kernel-contract.json");
 pub const CONTRACT_SCHEMA: u32 = 2;
-pub const STATE_SCHEMA: u32 = 3;
+pub const STATE_SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -278,6 +278,7 @@ pub struct ManagerState {
     pub accepted_index: Option<IndexCheckpoint>,
     pub last_known_good: Option<Attempt>,
     pub pending_attempt: Option<Attempt>,
+    pub loaded_attempt: Option<Attempt>,
     pub quarantine: BTreeMap<String, QuarantineEntry>,
 }
 
@@ -288,6 +289,7 @@ impl Default for ManagerState {
             accepted_index: None,
             last_known_good: None,
             pending_attempt: None,
+            loaded_attempt: None,
             quarantine: BTreeMap::new(),
         }
     }
@@ -421,10 +423,14 @@ pub enum Error {
     InvalidStateInvariant,
     #[error("an earlier bundle attempt is still pending")]
     PendingAttempt,
+    #[error("a module bundle is already recorded as loaded")]
+    LoadedAttempt,
     #[error("bundle manifest is quarantined: {0}")]
     Quarantined(String),
     #[error("health result does not match the pending bundle attempt")]
     AttemptMismatch,
+    #[error("loaded bundle ownership does not match the requested operation")]
+    LoadedAttemptMismatch,
     #[error("state I/O at {path}: {source}")]
     StateIo {
         path: PathBuf,
@@ -1129,6 +1135,7 @@ impl ManagerState {
             .last_known_good
             .iter()
             .chain(self.pending_attempt.iter())
+            .chain(self.loaded_attempt.iter())
         {
             if attempt.boot_id.is_empty() {
                 return Err(Error::EmptyStateField("attempt.boot_id"));
@@ -1151,7 +1158,13 @@ impl ManagerState {
             .last_known_good
             .iter()
             .chain(self.pending_attempt.iter())
+            .chain(self.loaded_attempt.iter())
             .any(|attempt| self.quarantine.contains_key(&attempt.manifest_sha256))
+        {
+            return Err(Error::InvalidStateInvariant);
+        }
+        if self.loaded_attempt.is_some()
+            && (self.loaded_attempt != self.last_known_good || self.pending_attempt.is_some())
         {
             return Err(Error::InvalidStateInvariant);
         }
@@ -1196,6 +1209,9 @@ impl ManagerState {
         if self.pending_attempt.is_some() {
             return Err(Error::PendingAttempt);
         }
+        if self.loaded_attempt.is_some() {
+            return Err(Error::LoadedAttempt);
+        }
         if self.quarantine.contains_key(&attempt.manifest_sha256) {
             return Err(Error::Quarantined(attempt.manifest_sha256));
         }
@@ -1209,7 +1225,42 @@ impl ManagerState {
             return Err(Error::AttemptMismatch);
         }
         self.last_known_good = Some(attempt.clone());
+        self.loaded_attempt = Some(attempt.clone());
         self.pending_attempt = None;
+        Ok(())
+    }
+
+    /// Clear current-boot ownership after a verified, non-forced unload.
+    /// Historical health remains available for a later startup-policy load.
+    pub fn clear_loaded(&mut self, attempt: &Attempt) -> Result<()> {
+        self.validate()?;
+        if self.loaded_attempt.as_ref() != Some(attempt) {
+            return Err(Error::LoadedAttemptMismatch);
+        }
+        self.loaded_attempt = None;
+        Ok(())
+    }
+
+    /// Quarantine a previously healthy bundle only after its owned runtime and
+    /// modules have been removed successfully.
+    pub fn fail_loaded(&mut self, attempt: &Attempt, reason: impl Into<String>) -> Result<()> {
+        self.validate()?;
+        let reason = reason.into();
+        if reason.is_empty() {
+            return Err(Error::EmptyStateField("quarantine.reason"));
+        }
+        if self.loaded_attempt.as_ref() != Some(attempt) {
+            return Err(Error::LoadedAttemptMismatch);
+        }
+        self.loaded_attempt = None;
+        self.last_known_good = None;
+        self.quarantine.insert(
+            attempt.manifest_sha256.clone(),
+            QuarantineEntry {
+                kernel_release: attempt.kernel_release.clone(),
+                reason,
+            },
+        );
         Ok(())
     }
 
@@ -1244,15 +1295,24 @@ impl ManagerState {
         if current_boot_id.is_empty() {
             return Err(Error::EmptyStateField("current_boot_id"));
         }
-        let from_previous_boot = self
+        let pending_from_previous_boot = self
             .pending_attempt
             .as_ref()
             .is_some_and(|attempt| attempt.boot_id != current_boot_id);
-        if from_previous_boot {
-            self.fail_pending("uncleared bundle attempt from a previous boot")
-        } else {
-            Ok(false)
+        let loaded_from_previous_boot = self
+            .loaded_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.boot_id != current_boot_id);
+
+        let mut changed = false;
+        if pending_from_previous_boot {
+            changed = self.fail_pending("uncleared bundle attempt from a previous boot")?;
         }
+        if loaded_from_previous_boot {
+            self.loaded_attempt = None;
+            changed = true;
+        }
+        Ok(changed)
     }
 }
 
@@ -2268,8 +2328,69 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         let attempt = attempt("boot-a");
         state.begin_attempt(attempt.clone()).unwrap();
         state.complete_attempt(&attempt).unwrap();
-        assert_eq!(state.last_known_good, Some(attempt));
+        assert_eq!(state.last_known_good, Some(attempt.clone()));
+        assert_eq!(state.loaded_attempt, Some(attempt));
         assert!(state.pending_attempt.is_none());
+    }
+
+    #[test]
+    fn explicit_unload_clears_only_current_boot_ownership() {
+        let mut state = ManagerState::default();
+        let attempt = attempt("boot-a");
+        state.begin_attempt(attempt.clone()).unwrap();
+        state.complete_attempt(&attempt).unwrap();
+
+        state.clear_loaded(&attempt).unwrap();
+        assert!(state.loaded_attempt.is_none());
+        assert_eq!(state.last_known_good, Some(attempt.clone()));
+        assert!(matches!(
+            state.clear_loaded(&attempt),
+            Err(Error::LoadedAttemptMismatch)
+        ));
+    }
+
+    #[test]
+    fn loaded_bundle_blocks_a_second_attempt_until_unloaded() {
+        let mut state = ManagerState::default();
+        let active = attempt("boot-a");
+        state.begin_attempt(active.clone()).unwrap();
+        state.complete_attempt(&active).unwrap();
+
+        assert!(matches!(
+            state.begin_attempt(attempt("boot-a")),
+            Err(Error::LoadedAttempt)
+        ));
+        state.clear_loaded(&active).unwrap();
+        state.begin_attempt(attempt("boot-a")).unwrap();
+    }
+
+    #[test]
+    fn failed_loaded_bundle_is_quarantined_after_cleanup() {
+        let mut state = ManagerState::default();
+        let active = attempt("boot-a");
+        state.begin_attempt(active.clone()).unwrap();
+        state.complete_attempt(&active).unwrap();
+
+        state
+            .fail_loaded(&active, "runtime health check failed")
+            .unwrap();
+        assert!(state.loaded_attempt.is_none());
+        assert!(state.last_known_good.is_none());
+        assert!(state.quarantine.contains_key(HASH_A));
+    }
+
+    #[test]
+    fn stale_loaded_ownership_is_cleared_without_losing_known_good() {
+        let mut state = ManagerState::default();
+        let active = attempt("boot-a");
+        state.begin_attempt(active.clone()).unwrap();
+        state.complete_attempt(&active).unwrap();
+
+        assert!(!state.recover_previous_boot("boot-a").unwrap());
+        assert!(state.recover_previous_boot("boot-b").unwrap());
+        assert!(state.loaded_attempt.is_none());
+        assert_eq!(state.last_known_good, Some(active));
+        assert!(!state.recover_previous_boot("boot-b").unwrap());
     }
 
     #[test]
@@ -2278,6 +2399,7 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         let first = attempt("boot-a");
         state.begin_attempt(first.clone()).unwrap();
         state.complete_attempt(&first).unwrap();
+        state.recover_previous_boot("boot-b").unwrap();
 
         let second = attempt("boot-b");
         state.begin_attempt(second).unwrap();
@@ -2307,6 +2429,26 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
+    fn loaded_ownership_must_equal_known_good_and_exclude_pending() {
+        let active = attempt("boot-a");
+        let mut missing_known_good = ManagerState {
+            loaded_attempt: Some(active.clone()),
+            ..ManagerState::default()
+        };
+        assert!(matches!(
+            missing_known_good.validate(),
+            Err(Error::InvalidStateInvariant)
+        ));
+
+        missing_known_good.last_known_good = Some(active.clone());
+        missing_known_good.pending_attempt = Some(active);
+        assert!(matches!(
+            missing_known_good.validate(),
+            Err(Error::InvalidStateInvariant)
+        ));
+    }
+
+    #[test]
     fn state_json_rejects_unknown_fields() {
         let mut encoded = serde_json::to_value(ManagerState::default()).unwrap();
         encoded
@@ -2317,14 +2459,15 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
-    fn state_schema_three_records_the_signed_index_checkpoint() {
+    fn state_schema_four_records_module_ownership_and_index_checkpoint() {
         let state = ManagerState::default();
-        assert_eq!(state.schema, 3);
+        assert_eq!(state.schema, 4);
+        assert!(state.loaded_attempt.is_none());
 
         let mut previous = serde_json::to_value(&state).unwrap();
-        previous["schema"] = serde_json::json!(2);
+        previous["schema"] = serde_json::json!(3);
         let previous: ManagerState = serde_json::from_value(previous).unwrap();
-        assert!(matches!(previous.validate(), Err(Error::StateSchema(2))));
+        assert!(matches!(previous.validate(), Err(Error::StateSchema(3))));
     }
 
     #[test]

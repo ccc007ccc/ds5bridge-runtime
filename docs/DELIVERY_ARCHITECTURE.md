@@ -248,13 +248,20 @@ verified candidate
   -> load in contract order
   -> check module ABI parameters and project device nodes
   -> start ds5bridged and qualify the native backend without a partial USB leak
-     -> success: mark last-known-good
-     -> failure: stop owned runtime, unload owned modules, quarantine hash
+     -> success: atomically mark last-known-good and current-boot ownership
+     -> failure: stop owned runtime and unload owned modules
+        -> cleanup success: quarantine hash
+        -> cleanup failure: retain pending ownership and report restart required
 ```
 
 If a pending attempt is found under a different boot ID, that exact candidate
 is quarantined as a possible crash source. The known-good bundle is not blindly
 loaded if it targets another running kernel or has since been revoked.
+Current-boot loaded ownership is persisted separately from historical
+last-known-good state. A daemon restart in the same boot may recover only that
+exact owned bundle. On a later boot the stale loaded marker is cleared because
+the kernel can no longer contain those module instances, while last-known-good
+remains eligible for the normal target and revocation checks.
 
 Unloading is allowed only after the bridge has quiesced all HID and isochronous
 audio activity, removed its native USB device and passed ownership checks. A
@@ -383,13 +390,13 @@ They describe tested code in the repositories, not intent.
 | D01 | Separate main/kernel repository boundary | done | CI rejects kernel objects in main; pinned kernel builder exists |
 | D02 | Authoritative delivery and threat-model document | done | this document |
 | D03 | Exact target/ABI/manifest/index validation | done | `ds5-kernel-manager` unit tests |
-| D04 | Atomic pending/LKG/quarantine/index state | done | schema-3 locked state tests |
+| D04 | Atomic pending/LKG/quarantine/index/ownership state | done | schema-4 locked state and boot-recovery tests |
 | D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available lifecycle service and protocol | done | protocol-7 socket/status/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS, checked redirects/deadlines/limits and hostile HTTP/interruption cleanup tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
-| D10 | Privileged load, health, unload and rollback | not started | exact-kernel VM plus injected failures |
+| D10 | Privileged load, health, unload and rollback | partial | current-boot ownership state exists; syscall transaction, health contract and exact-kernel failure injection pending |
 | D11 | Startup/controller/manual policy | partial | private fail-closed persistence and attach gating exist; actual module load timing and reboot/reconnect tests pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | shared controls, translations and action-state tests exist; job/install flows and final viewport acceptance pending |
