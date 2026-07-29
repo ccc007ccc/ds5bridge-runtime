@@ -218,6 +218,33 @@
     "unreachable": "The bridge daemon is not running. Start ds5bridged, then this panel will connect on its own.",
     "incompatible": "The daemon speaks protocol {theirs}; this interface speaks {ours}. Update whichever is older."
   },
+  "bootstrap": {
+    "title": "Install DS5Bridge system service",
+    "checking": "Checking the bundled userspace payload and system installation…",
+    "error": "The fixed bootstrap could not verify or inspect this installation.",
+    "retry": "Check again",
+    "missing": "The system service is not installed.",
+    "installed": "System files are installed from release {release}.",
+    "package": "Bundled userspace version: {version}",
+    "activation": "Installation is complete. Restart Steam Deck to activate the Bluetooth hook and service together; installation itself did not restart Bluetooth or load a module.",
+    "confirm": "Confirm these fixed root-owned changes:",
+    "working": "Installing…",
+    "change": {
+      "versioned": "Copy the verified daemon and Bluetooth hook below /var/lib/ds5bridge/versions/ and atomically update /var/lib/ds5bridge/current.",
+      "service": "Write /etc/systemd/system/ds5bridge.service and /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf, then create /etc/systemd/system/multi-user.target.wants/ds5bridge.service for the next boot.",
+      "audio": "Write /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf.",
+      "noStart": "Do not start or restart services and do not load a kernel module during installation."
+    },
+    "action": {
+      "install": "Review installation",
+      "update": "Review update",
+      "cancel": "Cancel",
+      "confirm": {
+        "install": "Confirm installation",
+        "update": "Confirm update"
+      }
+    }
+  },
   "value": {
     "over": "over",
     "atMost": "≤ {value}",

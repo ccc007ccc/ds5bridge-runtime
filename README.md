@@ -70,6 +70,14 @@ pnpm verify
 pnpm package
 ```
 
+`pnpm package` consumes the release `ds5bridged` and
+`libds5_uhid_hook.so` built by the Rust command above, adds only fixed system
+assets, generates the exact bootstrap manifest and rejects links or kernel
+modules. The staged payload uses Decky Loader's real root-plugin `0755` mode;
+the manifest separately binds the stricter final modes restored under
+`/var/lib/ds5bridge`. CI transfers those two userspace outputs from the Rust
+job into the Decky packaging job.
+
 Kernel compilation must use the pinned, network-isolated builder in the kernel
 repository. Do not install host headers or DKMS into SteamOS for this project.
 

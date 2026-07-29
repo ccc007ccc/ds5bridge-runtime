@@ -218,6 +218,33 @@
     "unreachable": "桥接守护进程未运行。启动 ds5bridged 后，本面板会自动连上。",
     "incompatible": "守护进程使用协议 {theirs}，本界面使用 {ours}。请更新其中较旧的一方。"
   },
+  "bootstrap": {
+    "title": "安装 DS5Bridge 系统服务",
+    "checking": "正在校验插件内置的用户态文件并检查系统安装状态…",
+    "error": "固定 bootstrap 无法验证插件包或当前安装状态。",
+    "retry": "重新检查",
+    "missing": "系统服务尚未安装。",
+    "installed": "系统文件已从版本 {release} 安装。",
+    "package": "插件内置用户态版本：{version}",
+    "activation": "安装已经完成。请重启 Steam Deck，让蓝牙 hook 与系统服务一同生效；安装过程本身没有重启蓝牙，也没有加载内核模块。",
+    "confirm": "请确认以下固定的 root 系统改动：",
+    "working": "正在安装…",
+    "change": {
+      "versioned": "把已验证的守护进程和蓝牙 hook 复制到 /var/lib/ds5bridge/versions/，并原子更新 /var/lib/ds5bridge/current。",
+      "service": "写入 /etc/systemd/system/ds5bridge.service 与 /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf，并为下次开机创建 /etc/systemd/system/multi-user.target.wants/ds5bridge.service。",
+      "audio": "写入 /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf。",
+      "noStart": "安装时不启动或重启服务，也不加载内核模块。"
+    },
+    "action": {
+      "install": "查看安装内容",
+      "update": "查看更新内容",
+      "cancel": "取消",
+      "confirm": {
+        "install": "确认安装",
+        "update": "确认更新"
+      }
+    }
+  },
   "value": {
     "over": "超出",
     "atMost": "≤ {value}",

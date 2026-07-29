@@ -10,12 +10,13 @@ elsewhere.
 The product is **not yet installable end to end**. Exact-target metadata,
 crash-loop state, host/runtime inspection, lifecycle jobs, privileged module
 transactions, verified artifact acquisition/preparation/cache, exact prebuilt
-install orchestration and the shared UI exist. Production signing, local-build
-orchestration, package integration and fresh-host acceptance do not. The
-prebuilt path is therefore present but production-disabled by the empty embedded
-key list. The progress table at the end of this document is part of the
-architecture: an item is not treated as implemented until its acceptance test
-passes.
+install orchestration, the shared UI and the manifest-verified SteamOS Decky
+bootstrap exist. Production signing, local-build orchestration, ordinary Linux
+packages, explicit system removal and fresh-host acceptance do not. The
+prebuilt path is therefore present but production-disabled by the empty
+embedded key list. The progress table at the end of this document is part of
+the architecture: an item is not treated as implemented until its acceptance
+test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -363,6 +364,23 @@ writable DS5Bridge-owned directory and install the post-boot daemon service. The
 bootstrap accepts no URL/path arguments and verifies its packaged file manifest.
 It is the only operation available before the daemon exists.
 
+The schema-1 payload is an exact allowlist: `ds5bridged`, the BlueZ preload
+hook, the daemon unit, the Bluetooth drop-in and the project WirePlumber rule.
+The bootstrap binds their paths, sizes, SHA-256 values, modes, architecture and
+release ID; rejects links, hard-linked packaged files, extra content, unsafe
+owners/modes and a direct `LD_PRELOAD` assignment in another safe Bluetooth
+drop-in; and copies through a private staging directory before publishing one
+immutable release. Existing system targets must either be absent or carry the
+exact DS5Bridge ownership marker.
+
+Decky Loader normalizes an installed plugin tree recursively to mode `0755`.
+The bootstrap therefore requires that exact Loader-side mode for every
+packaged payload file, while the manifest's per-file mode is the destination
+contract. Copying into the immutable version directory uses `O_EXCL`, then
+explicitly restores and verifies `0755` for the daemon and `0644` for the hook,
+manifest and fixed system assets. Package-tree normalization can therefore not
+silently make the installed system files executable.
+
 The Decky privilege model is pinned to audited Loader behavior, not inferred
 from desktop Linux. As of Decky Loader commit
 `3e4302e2e58f39d6289d95a64edbb931f3831668`, `plugin_loader.service` runs as
@@ -374,18 +392,40 @@ child: Loader restart, update, disable or uninstall can terminate it. It is
 therefore never the daemon or module-autoload owner.
 
 The SteamOS bootstrap installs root-owned, versioned binaries below
-`/var/lib/ds5bridge/versions/` and a small stable service entry under
-`/etc/systemd/system/`; it never makes systemd execute a deck-writable plugin or
-`homebrew/services` path. The always-available service is enabled at
-`multi-user.target`, is not required for boot success and applies the selected
-module policy internally: startup by default, controller event or manual.
-Opening the Decky panel does not start or load anything by itself.
+`/var/lib/ds5bridge/versions/`, atomically points
+`/var/lib/ds5bridge/current` at the selected release, installs stable unit and
+Bluetooth drop-in files under `/etc/systemd/system/`, and installs the audio
+rule under `/etc/xdg/wireplumber/wireplumber.conf.d/`. It never makes systemd
+execute a deck-writable plugin or `homebrew/services` path. A fixed
+`multi-user.target.wants` link enables the service, but bootstrap runs only
+`systemctl daemon-reload`: it does not start/restart the daemon or Bluetooth and
+does not load a kernel module. The two-step UI therefore reports that reboot or
+a future explicit activation action is required. A different userspace release
+is not selected while the daemon socket is live, avoiding a new daemon/old
+Bluetooth-hook mixture if one process restarts before activation.
+
+The service keeps a private `UMask=0077`, while systemd creates and preserves
+`/run/ds5bridge` explicitly as root-owned mode `0755`. The active desktop uid
+can therefore traverse to its mode-`0600` control socket, but cannot create or
+replace runtime objects; preserving the directory also avoids systemd hiding a
+failed ownership-aware teardown by recursively deleting its evidence.
+
+Publishing the stable files, `current` link or systemd reload is one rollback
+boundary. A failure restores the former current release, files and enablement,
+then reloads the restored unit state. A fully verified but inactive new version
+may remain below `versions/`; it cannot execute without the restored `current`
+link. The always-available service is not required for boot success and applies
+the selected module policy internally after activation: startup by default,
+controller event or manual. Opening the Decky panel does not start or load
+anything by itself.
 
 Decky uses the same backend uninstall callback while replacing a plugin during
 an update and while actually removing it. That callback therefore closes only
-the socket relay and never removes the independent system service. System
-removal and purge are explicit daemon/bootstrap actions with confirmation, so
-a routine Decky update cannot tear down an active game session.
+the socket relay and never removes the independent system service; on a
+graceful Loader update it first lets an in-flight fixed bootstrap publication
+finish. System removal and purge are explicit daemon/bootstrap actions with
+confirmation, so a routine Decky update cannot tear down an active game
+session.
 
 An AppImage cannot silently install a root service. Its Install button invokes
 the packaged bootstrap through the platform authorization adapter and shows the
@@ -488,8 +528,8 @@ They describe tested code in the repositories, not intent.
 | D10 | Privileged load, health, unload and rollback | partial | serialized daemon jobs now call the locked same-fd Linux transactions, exact native-readiness probe and non-forced rollback/unload; exact-kernel hardware acceptance and cross-restart job history pending |
 | D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, every attach requires current-boot ownership, and accepted revocations block matching new loads; reboot/reconnect acceptance pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
-| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-10 component tree; exact prebuilt install is capability-gated, while local build and final viewport acceptance remain pending |
-| D14 | SteamOS Decky bootstrap/install/uninstall | partial | audited root/API manifest and package guards exist; fixed bootstrap, service install/remove and fresh SteamOS acceptance pending |
+| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-10 component tree; shared Chinese/English two-step first-run UI exists, while local build and final viewport acceptance remain pending |
+| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable unit/drop-in/rule publication, rollback tests, backend fixed verbs and constrained ZIP pass; explicit activation/remove/purge and fresh SteamOS acceptance remain |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |

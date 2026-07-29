@@ -23,9 +23,16 @@ nothing in it that can disagree with the desktop side.
 desktop-session uid. If no unambiguous desktop session can be found, it remains
 root-owned instead of widening access.
 
+The system service creates the root-owned parent as mode `0755` even though the
+daemon runs with `UMask=0077`. This keeps the socket pathname traversable by the
+selected desktop uid without widening the socket itself; the directory is
+preserved on service stop so systemd cannot erase evidence from a failed
+ownership-aware teardown.
+
 `/run` because the daemon already writes its udev rule there and neither should
-survive a reboot. A socket in `/run` also disappears if the daemon dies, so a
-client can tell the difference between "not running" and "running but wedged".
+survive a reboot. Orderly shutdown removes the socket; a kill may leave a stale
+name, which the next bind validates and removes. Clients still prove liveness by
+connecting rather than treating pathname existence as a running daemon.
 
 ## Message shape
 

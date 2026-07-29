@@ -13,11 +13,12 @@ import { FaGamepad } from "react-icons/fa";
 import {
   BridgePanel,
   defaultTokens,
+  useBootstrap,
   useBridge,
   type Tokens,
 } from "@ds5bridge/components";
 
-import { connect } from "./transport.js";
+import { bootstrapAdapter, connect } from "./transport.js";
 
 /**
  * Steam supplies its own theme, so the surfaces are transparent and the panel
@@ -39,8 +40,19 @@ function Panel() {
   // Slower than the desktop window: the Quick Access panel is drawn over a
   // running game, and the daemon caps this anyway.
   const bridge = useBridge(connect, { hz: 8 });
+  const bootstrap = useBootstrap(
+    bootstrapAdapter,
+    bridge.connection.kind === "unreachable",
+  );
 
-  return <BridgePanel bridge={bridge} layout="compact" tokens={tokens} />;
+  return (
+    <BridgePanel
+      bridge={bridge}
+      bootstrap={bootstrap}
+      layout="compact"
+      tokens={tokens}
+    />
+  );
 }
 
 export default definePlugin(() => ({

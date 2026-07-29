@@ -20,6 +20,7 @@ import {
   StatusHeader,
   SystemSection,
 } from "./panel.js";
+import { BootstrapNotice, type BootstrapController } from "./bootstrap.js";
 import { defaultTokens, type Tokens } from "./tokens.js";
 import type { Bridge } from "./useBridge.js";
 
@@ -35,10 +36,12 @@ const pages = [
 
 export function BridgePanel({
   bridge,
+  bootstrap,
   layout = "compact",
   tokens = defaultTokens,
 }: {
   bridge: Bridge;
+  bootstrap?: BootstrapController | undefined;
   layout?: "compact" | "wide";
   tokens?: Tokens;
 }) {
@@ -118,7 +121,11 @@ export function BridgePanel({
         </span>
       </header>
 
-      <ConnectionNotice connection={bridge.connection} tokens={tokens} />
+      {bridge.connection.kind === "unreachable" && bootstrap ? (
+        <BootstrapNotice bootstrap={bootstrap} tokens={tokens} />
+      ) : (
+        <ConnectionNotice connection={bridge.connection} tokens={tokens} />
+      )}
 
       <nav
         role="tablist"

@@ -1,9 +1,11 @@
-"""Decky's backend: a pipe to the control socket, and nothing else.
+"""Decky's backend: a pipe to the control socket plus fixed first-run bootstrap.
 
-This file parses no messages and knows no method names. That is the whole
-point. The desktop shell's native half does the same job in Rust for the same
-reason: if either side understood the protocol there would be two
-implementations of it, and they would drift.
+After installation this file parses no product messages and knows no daemon
+method names. The desktop shell's native half does the same job in Rust for the
+same reason: if either side understood the protocol there would be two
+implementations of it, and they would drift. Before the daemon exists, Decky
+also exposes two argument-free verbs for the bundled, manifest-verified
+bootstrap: status and install.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
 itself is not started from here -- see `docs/modules/ui.md` for why.
@@ -13,6 +15,8 @@ import asyncio
 import os
 
 import decky
+
+from bootstrap import BootstrapError, default_bootstrap
 
 # The daemon has taken a --socket argument since it was written; this is the
 # other half of it, so a developer can point a shell at a daemon from their
@@ -28,6 +32,33 @@ class Plugin:
         self._connection_id: str | None = None
         self._generation = 0
         self._connection_lock = asyncio.Lock()
+        self._bootstrap_lock = asyncio.Lock()
+
+    async def bootstrap_status(self) -> dict:
+        """Inspect only the fixed packaged payload and fixed system targets."""
+        async with self._bootstrap_lock:
+            try:
+                status = await asyncio.to_thread(default_bootstrap().status)
+            except (BootstrapError, OSError, ValueError) as error:
+                return {
+                    "ok": False,
+                    "error_code": "bootstrap_status_failed",
+                    "error": str(error),
+                }
+        return {"ok": True, "status": status}
+
+    async def bootstrap_install(self) -> dict:
+        """Install the bundled payload; accepts no caller-selected input."""
+        async with self._bootstrap_lock:
+            try:
+                status = await asyncio.to_thread(default_bootstrap().install)
+            except (BootstrapError, OSError, ValueError) as error:
+                return {
+                    "ok": False,
+                    "error_code": "bootstrap_install_failed",
+                    "error": str(error),
+                }
+        return {"ok": True, "status": status}
 
     async def connect(self, connection_id: str) -> dict:
         """Open the socket and start forwarding lines to the panel.
@@ -136,7 +167,11 @@ class Plugin:
 
     async def _unload(self) -> None:
         # The daemon is left running: the panel closing is not a reason to hand
-        # the user's controller back mid-game.
+        # the user's controller back mid-game. A graceful Loader update also
+        # waits for an in-flight fixed bootstrap transaction rather than
+        # terminating it between two atomic publications.
+        async with self._bootstrap_lock:
+            pass
         async with self._connection_lock:
             self._generation += 1
             await self._close_current()

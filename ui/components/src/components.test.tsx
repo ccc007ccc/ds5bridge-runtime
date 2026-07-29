@@ -25,6 +25,7 @@ import {
   SystemSection,
 } from "./panel.js";
 import { BridgePanel } from "./bridgePanel.js";
+import { BootstrapNotice, type BootstrapController } from "./bootstrap.js";
 import { useBridge } from "./useBridge.js";
 import type { Bridge } from "./useBridge.js";
 import { defaultTokens } from "./tokens.js";
@@ -583,6 +584,72 @@ describe("the connection notice", () => {
     const text = screen.getByRole("status").textContent ?? "";
     expect(text).toMatch(/protocol 4/);
     expect(text).toMatch(/Update/);
+  });
+});
+
+describe("the fixed Decky bootstrap", () => {
+  function controller(overrides: Partial<BootstrapController> = {}): BootstrapController {
+    return {
+      phase: "ready",
+      status: {
+        schema: 1,
+        package_version: "0.1.0",
+        package_release: "a".repeat(64),
+        architecture: "x86_64",
+        installed: false,
+        current_release: null,
+        update_available: false,
+        service_enabled: false,
+        daemon_running: false,
+        activation_required: false,
+      },
+      error: null,
+      refresh: vi.fn(),
+      install: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  it("requires a second explicit confirmation and lists the fixed changes", () => {
+    const bootstrap = controller();
+    render(<BootstrapNotice bootstrap={bootstrap} />);
+
+    fireEvent.click(screen.getByTestId("bootstrap-install"));
+    expect(bootstrap.install).not.toHaveBeenCalled();
+    expect(screen.getByText(/\/var\/lib\/ds5bridge\/current/i)).toBeTruthy();
+    expect(screen.getByText(/50-ds5bridge-hook\.conf/i)).toBeTruthy();
+    expect(screen.getByText(/multi-user\.target\.wants/i)).toBeTruthy();
+    expect(screen.getByText(/90-ds5bridge-usb-audio\.conf/i)).toBeTruthy();
+    expect(screen.getByText(/do not start or restart services/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("bootstrap-confirm"));
+    expect(bootstrap.install).toHaveBeenCalledOnce();
+  });
+
+  it("reports a completed install as reboot-gated instead of starting services", () => {
+    render(
+      <BootstrapNotice
+        bootstrap={controller({
+          status: {
+            ...controller().status!,
+            installed: true,
+            current_release: "b".repeat(64),
+            service_enabled: true,
+            activation_required: true,
+          },
+        })}
+      />,
+    );
+    expect(screen.getByText(/Restart Steam Deck/)).toBeTruthy();
+    expect(screen.queryByTestId("bootstrap-install")).toBeNull();
+  });
+
+  it("replaces the generic daemon hint only on Decky's unreachable path", () => {
+    const bridge = bridgeFixture();
+    bridge.connection = { kind: "unreachable", message: "ENOENT" };
+    render(<BridgePanel bridge={bridge} bootstrap={controller()} />);
+    expect(screen.getByTestId("bootstrap-notice")).toBeTruthy();
+    expect(screen.queryByText(/Start ds5bridged/)).toBeNull();
   });
 });
 

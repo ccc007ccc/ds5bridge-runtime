@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/verify-manifest.mjs",
+    "test": "node scripts/verify-manifest.mjs && python3 -m unittest discover -s tests -p 'test_*.py'",
     "build": "rollup -c",
     "package": "rollup -c && node scripts/package.mjs"
   },

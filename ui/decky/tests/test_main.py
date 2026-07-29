@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import asyncio
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+DECKY_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DECKY_ROOT))
+
+
+class Logger:
+    def info(self, _message: str) -> None:
+        pass
+
+
+async def emit(*_arguments: object) -> None:
+    pass
+
+
+sys.modules.setdefault("decky", types.SimpleNamespace(logger=Logger(), emit=emit))
+
+import main  # noqa: E402
+
+
+class FakeBootstrap:
+    def __init__(self) -> None:
+        self.status_calls = 0
+        self.install_calls = 0
+
+    def status(self) -> dict[str, object]:
+        self.status_calls += 1
+        return {"installed": False}
+
+    def install(self) -> dict[str, object]:
+        self.install_calls += 1
+        return {"installed": True, "activation_required": True}
+
+
+class BackendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bootstrap_verbs_accept_no_caller_selected_values(self) -> None:
+        fixed = FakeBootstrap()
+        plugin = main.Plugin()
+        async def inline(function):
+            return function()
+
+        with (
+            patch.object(main, "default_bootstrap", return_value=fixed),
+            patch.object(main.asyncio, "to_thread", new=inline),
+        ):
+            status = await plugin.bootstrap_status()
+            install = await plugin.bootstrap_install()
+
+        self.assertEqual(status, {"ok": True, "status": {"installed": False}})
+        self.assertEqual(
+            install,
+            {
+                "ok": True,
+                "status": {"installed": True, "activation_required": True},
+            },
+        )
+        self.assertEqual(fixed.status_calls, 1)
+        self.assertEqual(fixed.install_calls, 1)
+
+    async def test_plugin_unload_only_closes_the_socket_relay(self) -> None:
+        plugin = main.Plugin()
+        await plugin._unload()
+        self.assertFalse(hasattr(plugin, "bootstrap_remove"))
+
+    async def test_graceful_loader_update_waits_for_bootstrap_publication(self) -> None:
+        plugin = main.Plugin()
+        await plugin._bootstrap_lock.acquire()
+        unloading = asyncio.create_task(plugin._unload())
+        await asyncio.sleep(0)
+        self.assertFalse(unloading.done())
+        plugin._bootstrap_lock.release()
+        await unloading
+
+
+if __name__ == "__main__":
+    unittest.main()

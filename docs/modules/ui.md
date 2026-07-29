@@ -178,13 +178,19 @@ typechecks" on this machine; it needs an ordinary desktop Linux to go further.
 **Silently starting or installing the daemon from the GUI: no.** Both runtime
 shells attach to the installed system service and say plainly when it is absent.
 The Decky manifest declares API version 1 and the `root` flag because current
-Decky Loader otherwise drops the plugin child to the host user; the control
-socket and first-run bootstrap are intentionally root-only. Packaging tests pin
-both manifest requirements. A packaged bootstrap exposes an explicit,
-confirmed Install action and accepts no caller-selected command, URL or
-filesystem path. Decky's normal byte-forwarding backend still does not start
-services on panel load, and its unload callback never stops the independent
-daemon because Decky also invokes that callback during plugin updates.
+Decky Loader otherwise drops the plugin child to the host user. The fixed
+first-run bootstrap is intentionally root-only, and the root relay can still
+reach a control socket that remained root-owned because no desktop session was
+available at daemon startup. Packaging tests pin both manifest requirements. A
+packaged bootstrap exposes an explicit, confirmed Install action and accepts no
+caller-selected command, URL or filesystem path. The shared two-step panel
+lists the fixed version directory, systemd/Bluetooth files and WirePlumber rule
+before confirmation. Installation only enables the service for a later boot
+and reloads systemd metadata; it does not start/restart Bluetooth or the daemon
+and cannot load a kernel module.
+Decky's normal byte-forwarding backend still does not start services on panel
+load, and its unload callback never stops the independent daemon because Decky
+also invokes that callback during plugin updates.
 
 **Drawing the distribution from raw buckets: yes.** Thirteen integers at 10 Hz
 is nothing, and the buckets turned out to be the only way to show that the link
