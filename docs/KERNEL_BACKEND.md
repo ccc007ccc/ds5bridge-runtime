@@ -127,6 +127,11 @@ Policy-isolated resolvers now reopen only the selected or last-known-good
 content address requested by their caller; they bind the complete target,
 manifest hash and, for an explicit selection, its signed-release or local-build
 origin. Neither resolver enumerates the cache or falls back to the other record.
+The recorded-load transaction hashes that entry before taking the long state
+lock, then reauthorizes the same source, target, hash and origin under the lock
+before writing pending state or touching the kernel. A prior-boot pending record
+is durably quarantined during this locked step; a stale frontend request cannot
+load bytes replaced by a newer selection.
 Schema-1 single-module metadata cannot be
 reinterpreted as a bundle. A transaction-wide state lock now covers pending,
 contract-order insertion, injected health qualification, reverse non-forced

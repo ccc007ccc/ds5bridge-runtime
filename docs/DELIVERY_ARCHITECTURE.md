@@ -280,6 +280,12 @@ the exact explicitly selected address. Both paths bind the complete target and
 manifest hash; selection additionally binds whether the cache came from a
 signed release or an explicit local build. A resolver never lists the cache,
 chooses by modification time or silently substitutes the other record.
+Because hashing can take time, a recorded-load job checks the state twice: it
+opens and verifies the content address first, then reauthorizes the exact source
+under the transaction-wide state lock immediately before pending state and any
+kernel operation. Selection changes therefore invalidate stale UI requests
+rather than racing them. The same locked boundary persists prior-boot recovery
+before deciding whether a candidate is still eligible.
 
 The durable attempt sequence is:
 

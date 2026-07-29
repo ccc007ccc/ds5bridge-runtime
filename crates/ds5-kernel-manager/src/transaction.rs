@@ -103,6 +103,31 @@ pub enum CandidateError {
 
 pub type CandidateResult<T> = std::result::Result<T, CandidateError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateSource {
+    Selected,
+    LastKnownGood,
+}
+
+impl fmt::Display for CandidateSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Selected => "selected",
+            Self::LastKnownGood => "last-known-good",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecordedLoad<'a> {
+    pub state_path: &'a Path,
+    pub cache_root: &'a Path,
+    pub contract: &'a Contract,
+    pub target: &'a Target,
+    pub boot_id: &'a str,
+    pub source: CandidateSource,
+}
+
 /// Operations permitted to change kernel module state.
 ///
 /// Implementations must never force vermagic/modversion checks or force an
@@ -160,6 +185,10 @@ pub enum Error {
     State(#[from] crate::Error),
     #[error("validated bundle has inconsistent prepared-module topology")]
     BundleTopology,
+    #[error("no compatible {0} kernel candidate is recorded")]
+    NoRecordedCandidate(CandidateSource),
+    #[error(transparent)]
+    RecordedCandidate(#[from] CandidateError),
     #[error("cannot inspect project module {module} before load: {reason}")]
     Preflight { module: String, reason: String },
     #[error("foreign or unowned project module is already loaded: {0}")]
@@ -374,10 +403,76 @@ pub fn load_cached_transaction(
     load_validated_transaction(state_path, &cached, boot_id, kernel, health)
 }
 
+/// Load only a candidate authorized by one exact manager-state record.
+///
+/// Cache hashing happens before the long state lock. The record is checked
+/// again under that lock immediately before pending state is written, closing
+/// the race between two frontends selecting and loading different bundles.
+pub fn load_recorded_transaction(
+    request: RecordedLoad<'_>,
+    kernel: &mut impl KernelModules,
+    health: &mut impl BundleHealth,
+) -> Result<Attempt> {
+    let cached = match request.source {
+        CandidateSource::Selected => load_selected_cached_bundle(
+            request.state_path,
+            request.cache_root,
+            request.contract,
+            request.target,
+        )?,
+        CandidateSource::LastKnownGood => load_last_known_good_cached_bundle(
+            request.state_path,
+            request.cache_root,
+            request.contract,
+            request.target,
+        )?,
+    }
+    .ok_or(Error::NoRecordedCandidate(request.source))?;
+    load_validated_recorded_transaction(
+        request.state_path,
+        &cached,
+        request.target,
+        request.boot_id,
+        request.source,
+        kernel,
+        health,
+    )
+}
+
 fn load_validated_transaction(
     state_path: &Path,
     cached: &CachedBundle,
     boot_id: &str,
+    kernel: &mut impl KernelModules,
+    health: &mut impl BundleHealth,
+) -> Result<Attempt> {
+    load_validated_transaction_inner(state_path, cached, boot_id, None, kernel, health)
+}
+
+fn load_validated_recorded_transaction(
+    state_path: &Path,
+    cached: &CachedBundle,
+    target: &Target,
+    boot_id: &str,
+    source: CandidateSource,
+    kernel: &mut impl KernelModules,
+    health: &mut impl BundleHealth,
+) -> Result<Attempt> {
+    load_validated_transaction_inner(
+        state_path,
+        cached,
+        boot_id,
+        Some((source, target)),
+        kernel,
+        health,
+    )
+}
+
+fn load_validated_transaction_inner(
+    state_path: &Path,
+    cached: &CachedBundle,
+    boot_id: &str,
+    authorization: Option<(CandidateSource, &Target)>,
     kernel: &mut impl KernelModules,
     health: &mut impl BundleHealth,
 ) -> Result<Attempt> {
@@ -390,6 +485,12 @@ fn load_validated_transaction(
 
     let _lock = StateLock::acquire(state_path)?;
     let mut state = load_state(state_path)?;
+    if state.recover_previous_boot(boot_id)? {
+        save_state_atomic(state_path, &state)?;
+    }
+    if let Some((source, target)) = authorization {
+        authorize_cached_candidate(&state, cached, target, source)?;
+    }
     state.begin_attempt(attempt.clone())?;
     save_state_atomic(state_path, &state)?;
 
@@ -460,6 +561,29 @@ fn load_validated_transaction(
     state.complete_attempt(&attempt)?;
     save_state_atomic(state_path, &state).map_err(|source| Error::CompletionState { source })?;
     Ok(attempt)
+}
+
+fn authorize_cached_candidate(
+    state: &ManagerState,
+    cached: &CachedBundle,
+    target: &Target,
+    source: CandidateSource,
+) -> Result<()> {
+    match source {
+        CandidateSource::Selected => {
+            let selected = selected_candidate_for_target(state, target)?
+                .ok_or(Error::NoRecordedCandidate(source))?;
+            validate_selected_cache(&selected, cached)?;
+        }
+        CandidateSource::LastKnownGood => {
+            let known_good = last_known_good_for_target(state, target)?
+                .ok_or(Error::NoRecordedCandidate(source))?;
+            if cached.bundle.manifest_sha256 != known_good.manifest_sha256 {
+                return Err(CandidateError::ManifestMismatch.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Unload exactly the current-boot bundle recorded as manager-owned.
@@ -1005,6 +1129,168 @@ mod tests {
         assert_eq!(state.last_known_good, Some(attempt.clone()));
         assert_eq!(state.loaded_attempt, Some(attempt));
         assert!(state.pending_attempt.is_none());
+    }
+
+    #[test]
+    fn selected_load_is_reauthorized_under_the_transaction_lock() {
+        let fixture = Fixture::new();
+        let state = ManagerState {
+            selected_candidate: Some(selected_candidate(HASH, ArtifactOrigin::SignedRelease)),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&fixture.state, &state).unwrap();
+        let mut kernel = FakeKernel::default();
+
+        let loaded = load_validated_recorded_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            &target(),
+            "boot-a",
+            CandidateSource::Selected,
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap();
+
+        let state = load_state(&fixture.state).unwrap();
+        assert_eq!(state.loaded_attempt, Some(loaded));
+        assert_eq!(
+            state
+                .selected_candidate
+                .as_ref()
+                .map(|selected| selected.manifest_sha256.as_str()),
+            Some(HASH)
+        );
+    }
+
+    #[test]
+    fn stale_selected_load_is_rejected_before_any_kernel_operation() {
+        let fixture = Fixture::new();
+        let state = ManagerState {
+            selected_candidate: Some(selected_candidate(HASH_B, ArtifactOrigin::SignedRelease)),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&fixture.state, &state).unwrap();
+        let mut kernel = FakeKernel::default();
+
+        let error = load_validated_recorded_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            &target(),
+            "boot-a",
+            CandidateSource::Selected,
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::RecordedCandidate(CandidateError::ManifestMismatch)
+        ));
+        assert!(kernel.events.is_empty());
+        assert!(load_state(&fixture.state)
+            .unwrap()
+            .pending_attempt
+            .is_none());
+    }
+
+    #[test]
+    fn startup_load_uses_known_good_without_overwriting_new_selection() {
+        let fixture = Fixture::new();
+        let state = ManagerState {
+            selected_candidate: Some(selected_candidate(
+                HASH_B,
+                ArtifactOrigin::ExplicitLocalBuild,
+            )),
+            last_known_good: Some(attempt("old-boot", RELEASE)),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&fixture.state, &state).unwrap();
+
+        load_validated_recorded_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            &target(),
+            "new-boot",
+            CandidateSource::LastKnownGood,
+            &mut FakeKernel::default(),
+            &mut FakeHealth::default(),
+        )
+        .unwrap();
+
+        let state = load_state(&fixture.state).unwrap();
+        assert_eq!(state.loaded_attempt.as_ref().unwrap().boot_id, "new-boot");
+        assert_eq!(
+            state
+                .selected_candidate
+                .as_ref()
+                .map(|selected| selected.manifest_sha256.as_str()),
+            Some(HASH_B)
+        );
+    }
+
+    #[test]
+    fn prior_boot_pending_is_durably_quarantined_before_authorization() {
+        let fixture = Fixture::new();
+        let state = ManagerState {
+            selected_candidate: Some(selected_candidate(HASH, ArtifactOrigin::SignedRelease)),
+            pending_attempt: Some(attempt("old-boot", RELEASE)),
+            ..ManagerState::default()
+        };
+        save_state_atomic(&fixture.state, &state).unwrap();
+        let mut kernel = FakeKernel::default();
+
+        let error = load_validated_recorded_transaction(
+            &fixture.state,
+            &cached_bundle(),
+            &target(),
+            "new-boot",
+            CandidateSource::Selected,
+            &mut kernel,
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::NoRecordedCandidate(CandidateSource::Selected)
+        ));
+        assert!(kernel.events.is_empty());
+        let recovered = load_state(&fixture.state).unwrap();
+        assert!(recovered.pending_attempt.is_none());
+        assert!(recovered.selected_candidate.is_none());
+        assert!(recovered.quarantine.contains_key(HASH));
+    }
+
+    #[test]
+    fn recorded_load_requires_its_named_state_record() {
+        let fixture = Fixture::new();
+        let cache_root = fixture
+            .state
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("cache");
+        let error = load_recorded_transaction(
+            RecordedLoad {
+                state_path: &fixture.state,
+                cache_root: &cache_root,
+                contract: &Contract::embedded().unwrap(),
+                target: &target(),
+                boot_id: "boot-a",
+                source: CandidateSource::Selected,
+            },
+            &mut FakeKernel::default(),
+            &mut FakeHealth::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::NoRecordedCandidate(CandidateSource::Selected)
+        ));
     }
 
     #[test]
