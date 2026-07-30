@@ -27,7 +27,7 @@ Installed userspace first tries a verified exact-match artifact. If none exists,
 it offers a local build using the same container recipe. A mismatch is reported;
 modules are never forced into a different kernel.
 
-## Verified on 2026-07-28
+## Verified through 2026-07-30
 
 - The production path has one backend: `NativeSession`. The old UHID output
   device, synthetic audio graph, `/dev/hidgN` backend and fallback binary are
@@ -44,6 +44,12 @@ modules are never forced into a different kernel.
   packaging pass. AppImage publication remains part of the packaging gate.
 - The kernel bundle validates and two network-isolated builds are byte-identical
   for both modules, both compressed artifacts, the manifest and checksums.
+- The offline `release-2026-07` signing key is isolated from publication,
+  protected signing and metadata-only publishing require separate approvals,
+  and GitHub immutable releases are enforced. The signed schema-2
+  `kernel-stable-index-0001` bootstrap index is live and deliberately contains
+  no `.ko` or installable artifact; the main repository embeds only its public
+  key and a harmless signed test vector.
 - On SteamOS, Sony `054c:0ce6` enumeration, native Feature reports, HID input,
   microphone PCM and four-channel speaker/haptics have passed. The current
   desktop graph contains one real USB controller card and one bridged card;

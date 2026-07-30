@@ -163,11 +163,12 @@ the cross-restart recovery authority.
 The native health adapter shares the daemon's runtime probe and requires exact
 candidate ABI/version values, the project UDC and UAC class, and a character
 device whose major/minor matches sysfs. Prebuilt remote-install orchestration is
-implemented, but the production public key and protected signed release are
-still absent, as are local-build orchestration, package/service integration and
-fresh-host exact-kernel acceptance. With no trusted key in the embedded
-contract, refresh performs no release-network request and installation fails
-with a stable disabled reason rather than trusting unsigned bytes.
+implemented. The embedded `release-2026-07` public key is tied to a checked-in
+signed test vector, and the protected kernel workflow has published the
+immutable schema-2 `kernel-stable-index-0001` release. Its artifact list is
+empty, so refresh can authenticate production metadata but cannot select or
+install the current Stage 7 development bundle. Local-build orchestration,
+ordinary package integration and fresh-host exact-kernel acceptance remain.
 
 The remaining gates open only after the Stage 8 composite has a stable health
 contract. Loading is post-boot and non-critical; failure leaves the bridge

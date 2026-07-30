@@ -1697,6 +1697,12 @@ mod tests {
     const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const HASH_D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const RELEASE: &str = "6.16.12-drmexec7-valve24.5-1-neptune-616-drm-exec-gf253f5da553e";
+    const PRODUCTION_KEY_ID: &str = "release-2026-07";
+    const PRODUCTION_PUBLIC_KEY_FILE: &str = include_str!("../../../keys/release-2026-07.pub");
+    const PRODUCTION_TEST_MESSAGE: &[u8] =
+        include_bytes!("../../../keys/release-2026-07.test-message");
+    const PRODUCTION_TEST_SIGNATURE: &str =
+        include_str!("../../../keys/release-2026-07.test-message.minisig");
     const TEST_KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
     const TEST_SIGNATURE: &str = "untrusted comment: signature from minisign secret key\n\
 RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
@@ -1836,14 +1842,62 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
-    fn embedded_contract_is_valid_but_trusts_no_unpublished_key() {
+    fn embedded_contract_is_valid_and_trusts_the_published_release_key() {
         let contract = contract();
         assert_eq!(contract.schema, 2);
         assert_eq!(contract.bundle.name, "ds5bridge-native-usb");
         assert_eq!(contract.bundle.minimum_implementation_stage, 8);
         assert_eq!(contract.bundle.load_order.len(), 2);
         assert_eq!(contract.bundle.modules[0].accepted_abis, [4]);
-        assert!(contract.trusted_public_keys.is_empty());
+        assert_eq!(contract.trusted_public_keys.len(), 1);
+        assert_eq!(contract.trusted_public_keys[0].id, PRODUCTION_KEY_ID);
+    }
+
+    #[test]
+    fn production_key_file_contract_and_signed_vector_stay_consistent() {
+        let contract = contract();
+        let mut public_key_lines = PRODUCTION_PUBLIC_KEY_FILE.lines();
+        assert_eq!(
+            public_key_lines.next(),
+            Some("untrusted comment: minisign public key 7F97BE8E6F882830")
+        );
+        let public_key = public_key_lines.next().unwrap();
+        assert_eq!(public_key_lines.next(), None);
+
+        let trusted_key = contract
+            .trusted_public_keys
+            .iter()
+            .find(|key| key.id == PRODUCTION_KEY_ID)
+            .unwrap();
+        assert_eq!(trusted_key.minisign_base64, public_key);
+        verify_signed_bytes(
+            &contract,
+            PRODUCTION_KEY_ID,
+            PRODUCTION_TEST_MESSAGE,
+            PRODUCTION_TEST_SIGNATURE,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_with_trusted_key(
+                &contract,
+                PRODUCTION_TEST_MESSAGE,
+                PRODUCTION_TEST_SIGNATURE,
+            )
+            .unwrap(),
+            PRODUCTION_KEY_ID
+        );
+
+        let mut corrupted = PRODUCTION_TEST_MESSAGE.to_vec();
+        corrupted[0] ^= 1;
+        assert!(matches!(
+            verify_signed_bytes(
+                &contract,
+                PRODUCTION_KEY_ID,
+                &corrupted,
+                PRODUCTION_TEST_SIGNATURE,
+            ),
+            Err(Error::InvalidSignature(_))
+        ));
     }
 
     #[test]
@@ -2365,9 +2419,11 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     }
 
     #[test]
-    fn embedded_contract_cannot_verify_remote_bytes_without_a_release_key() {
+    fn empty_trust_configuration_cannot_verify_remote_bytes() {
+        let mut contract = contract();
+        contract.trusted_public_keys.clear();
         assert!(matches!(
-            verify_with_trusted_key(&contract(), b"test", TEST_SIGNATURE),
+            verify_with_trusted_key(&contract, b"test", TEST_SIGNATURE),
             Err(Error::NoTrustedSigningKeys)
         ));
     }

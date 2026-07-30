@@ -10,13 +10,15 @@ elsewhere.
 The product is **not yet installable end to end**. Exact-target metadata,
 crash-loop state, host/runtime inspection, lifecycle jobs, privileged module
 transactions, verified artifact acquisition/preparation/cache, exact prebuilt
-install orchestration, the shared UI and the manifest-verified SteamOS Decky
-bootstrap exist. Production signing, local-build orchestration, ordinary Linux
-packages, explicit system removal and fresh-host acceptance do not. The
-prebuilt path is therefore present but production-disabled by the empty
-embedded key list. The progress table at the end of this document is part of
-the architecture: an item is not treated as implemented until its acceptance
-test passes.
+install orchestration, the shared UI, the manifest-verified SteamOS Decky
+bootstrap and protected production signing now exist. The embedded production
+key verifies the immutable schema-2 stable index published as
+`kernel-stable-index-0001`. That bootstrap index intentionally has no artifacts:
+the current Stage 7 kernel bundle remains below the Stage 8 product contract and
+is not installable. Local-build orchestration, ordinary Linux packages,
+schema-aware purge and fresh-host acceptance still remain. The progress table
+at the end of this document is part of the architecture: an item is not treated
+as implemented until its acceptance test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -173,8 +175,10 @@ or because the bridge is intentionally stopped; those are different states.
 
 On an explicit lifecycle refresh, the component reprobes the host and may fetch
 the signed stable index with strict timeouts, response-size limits and a bounded
-redirect policy. It does not attempt release networking when the embedded
-production key list is empty. Fetching verified metadata may later be scheduled
+redirect policy. A build with an empty embedded key list still performs no
+release networking. The production build now embeds `release-2026-07`, so it
+can verify the published empty stable index and report that no exact installable
+artifact exists. Fetching verified metadata may later be scheduled
 automatically; installing or locally building is always an explicit action.
 
 The acquisition library constructs URLs only from the embedded `owner/repo`
@@ -550,7 +554,7 @@ They describe tested code in the repositories, not intent.
 | D02 | Authoritative delivery and threat-model document | done | this document |
 | D03 | Exact target/ABI/manifest/index validation | done | `ds5-kernel-manager` unit tests |
 | D04 | Atomic selection/pending/LKG/quarantine/index/ownership state | done | schema-5 locked state, exact-candidate and boot-recovery tests |
-| D05 | Non-empty production signing key | not started | generate offline release key, embed public key, exercise rotation |
+| D05 | Non-empty production signing key | done | offline `release-2026-07` key, embedded public key, signed production vector and protected rotation/compromise procedure |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
 | D07 | Always-available lifecycle service and protocol | done | protocol-10 socket/status/release/candidate/job/ownership/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS plus end-to-end checkpoint/manifest/private-staging/cache/final-selection orchestration; rollback, interruption, tampering and hostile HTTP tests pass |
@@ -562,7 +566,7 @@ They describe tested code in the repositories, not intent.
 | D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation and transactional Remove with retained state/cache, backend fixed verbs and constrained ZIP pass; schema-aware purge and fresh SteamOS acceptance remain |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
-| D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |
+| D17 | Protected signed kernel release/index | done | separate protected sign/publish environments, qualification-gated candidate path and immutable signed `kernel-stable-index-0001` bootstrap release |
 | D18 | Main userspace/package releases | not started | tagged Decky and Linux artifacts without `.ko` |
 | D19 | Secure Boot/lockdown behavior | partial | typed detection and blocked status exist; signed-load and fail-closed acceptance pending |
 | D20 | Cross-distribution provider contract | partial | shared probe and provider classification exist; build adapters and second qualified provider pending |

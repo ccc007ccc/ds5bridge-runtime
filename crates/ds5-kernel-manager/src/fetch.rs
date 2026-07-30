@@ -920,7 +920,8 @@ mod tests {
 
     #[test]
     fn public_metadata_api_never_returns_unverified_remote_bytes() {
-        let contract = contract();
+        let mut contract = contract();
+        contract.trusted_public_keys.clear();
         let index_path = release_path(&format!(
             "latest/download/{}",
             contract.release.stable_index_asset

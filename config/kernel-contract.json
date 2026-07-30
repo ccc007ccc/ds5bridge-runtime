@@ -34,5 +34,10 @@
     "stable_index_asset": "ds5bridge-kernel-stable-index.json",
     "stable_index_signature_asset": "ds5bridge-kernel-stable-index.json.minisig"
   },
-  "trusted_public_keys": []
+  "trusted_public_keys": [
+    {
+      "id": "release-2026-07",
+      "minisign_base64": "RWQwKIJvji+Xv3QcCruwpOiTRzFNr1bIMOtMy+sru67JcJPe6jFh8v4k"
+    }
+  ]
 }

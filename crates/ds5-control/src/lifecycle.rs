@@ -791,6 +791,16 @@ impl Lifecycle {
         manager_paths: ManagerPaths,
     ) -> Result<Self, String> {
         let contract = Contract::embedded().map_err(|error| error.to_string())?;
+        Self::open_with_contract_and_paths(settings_path, runtime_paths, manager_paths, contract)
+    }
+
+    fn open_with_contract_and_paths(
+        settings_path: PathBuf,
+        runtime_paths: RuntimePaths,
+        manager_paths: ManagerPaths,
+        contract: Contract,
+    ) -> Result<Self, String> {
+        contract.validate().map_err(|error| error.to_string())?;
         let (settings, settings_error) = match load_settings(&settings_path) {
             Ok(Some(settings)) if settings.schema == SETTINGS_SCHEMA => (settings, None),
             Ok(Some(settings)) => (
@@ -818,6 +828,18 @@ impl Lifecycle {
             next_job_id: AtomicU64::new(1),
             job: RwLock::new(LifecycleJobStatus::default()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_unconfigured_for_test(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let mut contract = Contract::embedded().map_err(|error| error.to_string())?;
+        contract.trusted_public_keys.clear();
+        Self::open_with_contract_and_paths(
+            path.into(),
+            RuntimePaths::default(),
+            ManagerPaths::default(),
+            contract,
+        )
     }
 
     pub fn refresh_platform(&self) {
@@ -1879,10 +1901,13 @@ mod tests {
     }
 
     fn open_lifecycle(root: &Path) -> Lifecycle {
-        Lifecycle::open_with_paths(
+        let mut contract = Contract::embedded().unwrap();
+        contract.trusted_public_keys.clear();
+        Lifecycle::open_with_contract_and_paths(
             root.join("state/lifecycle.json"),
             runtime_paths(root),
             manager_paths(root),
+            contract,
         )
         .unwrap()
     }

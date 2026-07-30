@@ -1250,7 +1250,7 @@ mod tests {
     fn lifecycle_status_and_policy_share_the_versioned_control_protocol() {
         let directory = tempfile::tempdir().unwrap();
         let settings_path = directory.path().join("state/lifecycle.json");
-        let lifecycle = Lifecycle::open(&settings_path).unwrap();
+        let lifecycle = Lifecycle::open_unconfigured_for_test(&settings_path).unwrap();
         let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
         let subscription = AtomicU32::new(0);
 
@@ -1290,7 +1290,9 @@ mod tests {
             request(r#"{"id":3,"method":"system.load_policy","params":{"policy":"controller"}}"#);
         assert_eq!(changed["result"]["system"]["load_policy"], "controller");
         assert_eq!(
-            Lifecycle::open(settings_path).unwrap().load_policy(),
+            Lifecycle::open_unconfigured_for_test(settings_path)
+                .unwrap()
+                .load_policy(),
             LoadPolicy::Controller
         );
     }
