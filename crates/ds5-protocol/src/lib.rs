@@ -479,7 +479,7 @@ pub mod output {
                 let mut next_packed = 0u32;
                 for zone in 0..10 {
                     if active & (1 << zone) == 0 {
-                        if packed >> (zone * 3) & 0x07 != 0 {
+                        if (packed >> (zone * 3)) & 0x07 != 0 {
                             return;
                         }
                         continue;
