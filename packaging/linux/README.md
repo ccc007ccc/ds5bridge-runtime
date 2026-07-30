@@ -6,9 +6,10 @@ that Debian, Fedora or Arch has passed end-to-end hardware qualification. CI
 checks their structure and lifecycle logic without installing them on another
 distribution.
 
-CI uploads checksummed development artifacts, not signed distribution
-repositories. Package/repository signing and tagged main-repository publication
-remain a separate release gate.
+Tagged Preview releases publish the three packages, `packages.json`, one
+release-wide `SHA256SUMS` and GitHub build provenance. They are direct package
+downloads, not signed Debian/RPM/Arch repositories; repository metadata and
+package-manager trust integration remain a separate distribution gate.
 
 ## Contract
 

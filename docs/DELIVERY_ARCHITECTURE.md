@@ -535,10 +535,12 @@ The kernel repository has four separate workflows:
 The main repository CI tests Rust and both shared front ends on every change. It
 also builds the Tauri executable, constructs deb/RPM/Arch artifacts, verifies
 their common contract and uploads them with `packages.json` and `SHA256SUMS`.
-Future release jobs build Decky, portable userspace archives and distribution
-packages from a clean tag, generate checksums/SBOM/provenance and publish them
-only after tests. Kernel objects are rejected from every main-repository
-package.
+Its tag-only release workflow independently repeats those gates from clean
+source, checks every shipped version against the canonical tag, rebuilds the
+Decky and distribution packages, compares two ordinary-package builds, emits a
+release-wide checksum file and GitHub build provenance, then publishes a
+Preview Release. Kernel objects are rejected from every main-repository source,
+package and release asset.
 
 Actions are pinned by commit SHA and have minimum permissions. Signing secrets
 exist only in a protected release environment; fork/PR workflows cannot read
@@ -614,7 +616,7 @@ They describe tested code in the repositories, not intent.
 | D15 | Ordinary Linux packages and authorization | partial | reproducible x86_64 deb/rpm/Arch packages with byte-identical payloads, first-install/upgrade/remove and schema-aware purge scripts, dependency fixtures, checksums/index and `.ko` rejection pass package-level tests; clean distribution installs/removes and authorization UX remain unqualified |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | done | separate protected sign/publish environments, qualification-gated candidate path and immutable signed `kernel-stable-index-0001` bootstrap release |
-| D18 | Main userspace/package releases | not started | tagged Decky and Linux artifacts without `.ko` |
+| D18 | Main userspace/package releases | done | clean semver tags rebuild/test Decky and deb/RPM/Arch assets, reject `.ko`, attest every asset and publish release-wide checksums as a GitHub Preview Release |
 | D19 | Secure Boot/lockdown behavior | partial | typed detection and blocked status exist; signed-load and fail-closed acceptance pending |
 | D20 | Cross-distribution provider contract | partial | shared probe/provider classification plus explicit Debian/Fedora/Arch package and dependency fixtures pass logic tests; build adapters and a second runtime-qualified provider remain pending |
 

@@ -1,0 +1,342 @@
+name: Main repository release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag, versions and repository boundary
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF_TYPE}" = tag
+          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "refs/tags/${GITHUB_REF_NAME}")"
+          version="$(python3 scripts/verify-release-tag.py "${GITHUB_REF_NAME}")"
+          test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**' \
+            'scripts/kernel/**' 'tools/kernel-builder/**')"
+          test -z "$(find . -path ./.git -prune -o -type f \
+            \( -name '*.ko' -o -name '*.ko.zst' \) -print)"
+          jq --exit-status . config/kernel-contract.json >/dev/null
+          jq --exit-status . config/kernel-contract.schema.json >/dev/null
+          printf 'version=%s\n' "${version}" >>"${GITHUB_OUTPUT}"
+
+  rust:
+    needs: validate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install userspace build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev \
+            libclang-dev \
+            libopus-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.85.0
+          components: rustfmt, clippy
+
+      - name: Test, lint and build release userspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo build --workspace --locked --release
+
+      - name: Upload release userspace
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-userspace-x86_64
+          path: |
+            target/release/ds5bridged
+            target/release/libds5_uhid_hook.so
+          if-no-files-found: error
+          retention-days: 1
+
+  ui:
+    needs: validate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 11.17.0
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install locked UI dependencies
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build, type-check and test UI
+        working-directory: ui
+        run: pnpm verify
+
+      - name: Upload desktop frontend
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-desktop-frontend
+          path: ui/desktop/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  decky:
+    needs: [validate, rust, ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 11.17.0
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install locked UI dependencies
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Download release userspace
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-userspace-x86_64
+          path: target/release
+
+      - name: Build Decky ZIP
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir ui package
+          mkdir -p dist/release
+          cp ui/decky/ds5bridge.zip "dist/release/ds5bridge-decky-${VERSION}.zip"
+          test -z "$(unzip -Z1 "dist/release/ds5bridge-decky-${VERSION}.zip" \
+            | grep -E '(^|/)kernel/|\.ko(\.|$)' || true)"
+
+      - name: Upload Decky ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-decky-x86_64
+          path: dist/release/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  ordinary-packages:
+    needs: [validate, rust, ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install desktop and package build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            libarchive-tools \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            pkg-config \
+            rpm \
+            rpm2cpio \
+            zstd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.88.0
+
+      - name: Download release userspace
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-userspace-x86_64
+          path: target/release
+
+      - name: Download desktop frontend
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-desktop-frontend
+          path: ui/desktop/dist
+
+      - name: Build desktop executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build \
+            --manifest-path ui/desktop/src-tauri/Cargo.toml \
+            --locked \
+            --release
+
+      - name: Build reproducible ordinary Linux packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover \
+            -s packaging/linux/tests \
+            -p 'test_*.py'
+          package_epoch="$(git show -s --format=%ct HEAD)"
+          python3 packaging/linux/build-packages.py \
+            --source-date-epoch "${package_epoch}"
+          python3 packaging/linux/build-packages.py \
+            --output-dir dist/packages-repro \
+            --source-date-epoch "${package_epoch}"
+          diff --no-dereference --recursive \
+            dist/packages \
+            dist/packages-repro
+          python3 packaging/linux/verify-packages.py dist/packages
+
+      - name: Upload ordinary Linux packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/packages/*.deb
+            dist/packages/*.rpm
+            dist/packages/*.pkg.tar.zst
+            dist/packages/packages.json
+            dist/packages/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [validate, decky, ordinary-packages]
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    steps:
+      - name: Download Decky ZIP
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-decky-x86_64
+          path: dist/release
+
+      - name: Download ordinary Linux packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-linux-x86_64
+          path: dist/release
+
+      - name: Assemble and audit release assets
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/release
+          expected=(
+            "ds5bridge-${VERSION}-1-x86_64.pkg.tar.zst"
+            "ds5bridge-${VERSION}-1.x86_64.rpm"
+            "ds5bridge_${VERSION}-1_amd64.deb"
+            "ds5bridge-decky-${VERSION}.zip"
+            packages.json
+            SHA256SUMS
+          )
+          diff \
+            <(printf '%s\n' "${expected[@]}" | sort) \
+            <(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          test -z "$(find . -type f \( -name '*.ko' -o -name '*.ko.zst' \) -print)"
+          sha256sum --check SHA256SUMS
+          rm SHA256SUMS
+          sha256sum \
+            "ds5bridge-decky-${VERSION}.zip" \
+            "ds5bridge_${VERSION}-1_amd64.deb" \
+            "ds5bridge-${VERSION}-1.x86_64.rpm" \
+            "ds5bridge-${VERSION}-1-x86_64.pkg.tar.zst" \
+            packages.json >SHA256SUMS
+
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: dist/release/*
+
+      - name: Write bilingual preview notes
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >dist/RELEASE_NOTES.md <<EOF
+          ## Preview release / 预览版
+
+          SteamOS + Decky users should download **ds5bridge-decky-${VERSION}.zip**. Do not download GitHub's automatic “Source code” archives as the plugin.
+
+          SteamOS + Decky 用户请下载 **ds5bridge-decky-${VERSION}.zip**。不要把 GitHub 自动生成的 “Source code” 压缩包当作插件。
+
+          The deb, RPM and Arch files contain ordinary Linux userspace only. Every published asset is covered by SHA256SUMS and GitHub build provenance. No main-repository asset contains a kernel module.
+
+          deb、RPM 和 Arch 文件只包含普通 Linux 用户态组件。所有发布附件都有 SHA256SUMS 和 GitHub 构建来源证明；主仓库附件不包含内核模块。
+
+          **Current limitation / 当前限制:** the signed stable kernel index has no prebuilt module entry, and the currently published local-build source is Stage 7 while this userspace requires Stage 8. This release can validate download, plugin bootstrap and package installation on a clean machine, but the bridge remains blocked until an accepted Stage 8 kernel source or artifact is published. Installation itself does not restart Bluetooth, start the daemon or load a module.
+
+          **当前限制：**签名稳定内核索引没有预编译模块条目，而当前发布的本地构建源码是 Stage 7，本用户态要求 Stage 8。这个版本可以在干净系统验证下载、插件引导和安装包流程，但在发布可接受的 Stage 8 内核源码或产物前，桥接功能会保持阻止状态。安装本身不会重启蓝牙、启动服务或加载模块。
+
+          Documentation / 文档: https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/docs/RELEASES.md
+          EOF
+
+      - name: Publish immutable GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --prerelease \
+            --title "DS5Bridge ${GITHUB_REF_NAME} Preview" \
+            --notes-file dist/RELEASE_NOTES.md \
+            dist/release/*

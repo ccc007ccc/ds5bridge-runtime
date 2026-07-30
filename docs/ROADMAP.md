@@ -42,7 +42,9 @@ modules are never forced into a different kernel.
 - Main-repository formatting, all Rust tests, clippy with warnings denied,
   release builds, the Tauri release executable, all UI tests and Decky
   packaging pass. CI also builds and structurally verifies byte-identical deb,
-  RPM and Arch userspace payloads with no kernel modules. AppImage publication
+  RPM and Arch userspace payloads with no kernel modules. Clean semver tags now
+  repeat those gates, publish a versioned Decky ZIP and all three packages with
+  release-wide checksums and GitHub build provenance. AppImage publication
   remains part of the packaging gate.
 - The kernel bundle validates and two network-isolated builds are byte-identical
   for both modules, both compressed artifacts, the manifest and checksums.
