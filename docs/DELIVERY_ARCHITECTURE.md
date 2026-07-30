@@ -229,9 +229,10 @@ separate acceptance work.
 ## Explicit local build
 
 When no exact signed artifact exists, the UI may show **Build for this kernel**
-only if a provider returns a complete validated build plan. Pressing it shows
-the source revision, kernel release, headers origin, expected download size and
-container engine before confirmation.
+only when the running provider, signature policy, desktop build user and
+rootless container engine satisfy the canonical path. The confirmation binds
+the action to the exact running kernel; the manager then downloads and verifies
+the signed source/target plan before any builder image is acquired.
 
 The lifecycle component then:
 
@@ -556,13 +557,13 @@ They describe tested code in the repositories, not intent.
 | D04 | Atomic selection/pending/LKG/quarantine/index/ownership state | done | schema-5 locked state, exact-candidate and boot-recovery tests |
 | D05 | Non-empty production signing key | done | offline `release-2026-07` key, embedded public key, signed production vector and protected rotation/compromise procedure |
 | D06 | Generic platform and provider probe | done | typed read-only probe plus SteamOS/Debian/Fedora/generic fixture tests |
-| D07 | Always-available lifecycle service and protocol | done | protocol-10 socket/status/release/candidate/job/ownership/policy tests run without project modules or a controller |
+| D07 | Always-available lifecycle service and protocol | done | protocol-11 socket/status/release/candidate/job/ownership/policy tests run without project modules or a controller |
 | D08 | Bounded signed metadata/artifact fetch | done | fixed-origin HTTPS plus end-to-end checkpoint/manifest/private-staging/cache/final-selection orchestration; rollback, interruption, tampering and hostile HTTP tests pass |
 | D09 | Safe decompression and independent module inspection | done | bounded zstd, dual-hash, ELF `.modinfo`, immutable atomic cache and restart revalidation tests pass |
 | D10 | Privileged load, health, unload and rollback | partial | serialized daemon jobs now call the locked same-fd Linux transactions, exact native-readiness probe and non-forced rollback/unload; exact-kernel hardware acceptance and cross-restart job history pending |
 | D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, every attach requires current-boot ownership, and accepted revocations block matching new loads; reboot/reconnect acceptance pending |
-| D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
-| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-10 component tree; shared Chinese/English two-step first-run UI exists, while local build and final viewport acceptance remain pending |
+| D12 | Explicit canonical local-build job | done | protected signed source/plan release, exact SteamOS target selection, bounded safe extraction, rootless Podman acquisition plus offline dual build, reproducibility comparison and normal Stage/ABI/vermagic/cache validation tests; the currently published Stage 7 source is deliberately rejected by the Stage 8 consumer |
+| D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-11 component tree; local build and shared Chinese/English two-step first-run actions are wired, while final viewport acceptance remains pending |
 | D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation and transactional Remove with retained state/cache, backend fixed verbs and constrained ZIP pass; schema-aware purge and fresh SteamOS acceptance remain |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |

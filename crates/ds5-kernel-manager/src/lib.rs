@@ -11,6 +11,7 @@
 pub mod acquisition;
 pub mod artifact;
 pub mod fetch;
+pub mod local_build;
 pub mod platform;
 pub mod transaction;
 
@@ -38,6 +39,7 @@ pub struct Contract {
     pub accepted_manifest_schemas: Vec<u32>,
     pub accepted_index_schemas: Vec<u32>,
     pub release: ReleaseContract,
+    pub local_build: LocalBuildReleaseContract,
     pub trusted_public_keys: Vec<TrustedPublicKey>,
 }
 
@@ -68,6 +70,15 @@ pub struct ReleaseContract {
     pub repository: String,
     pub stable_index_asset: String,
     pub stable_index_signature_asset: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalBuildReleaseContract {
+    pub release_tag: String,
+    pub plan_asset: String,
+    pub plan_signature_asset: String,
+    pub source_asset: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -609,6 +620,33 @@ impl Contract {
             "release.stable_index_signature_asset",
             &self.release.stable_index_signature_asset,
         )?;
+        for (field, value) in [
+            (
+                "local_build.release_tag",
+                self.local_build.release_tag.as_str(),
+            ),
+            (
+                "local_build.plan_asset",
+                self.local_build.plan_asset.as_str(),
+            ),
+            (
+                "local_build.plan_signature_asset",
+                self.local_build.plan_signature_asset.as_str(),
+            ),
+            (
+                "local_build.source_asset",
+                self.local_build.source_asset.as_str(),
+            ),
+        ] {
+            require_safe_name(field, value)?;
+        }
+        if !self
+            .local_build
+            .release_tag
+            .starts_with("kernel-local-build-source-")
+        {
+            return Err(Error::InvalidContractValues("local_build.release_tag"));
+        }
 
         let mut ids = BTreeSet::new();
         for key in &self.trusted_public_keys {

@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
-    artifact, Contract, Error, IndexArtifact, Target, ValidatedBundle, ValidatedModule,
-    VerifiedIndex,
+    artifact, local_build, Contract, Error, IndexArtifact, Target, ValidatedBundle,
+    ValidatedModule, VerifiedIndex,
 };
 
 pub const MAX_INDEX_SIZE: u64 = 4 * 1024 * 1024;
@@ -34,9 +34,9 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FetchedSignedDocument {
-    payload: Vec<u8>,
-    signature: String,
+pub(crate) struct FetchedSignedDocument {
+    pub(crate) payload: Vec<u8>,
+    pub(crate) signature: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub enum FetchError {
     Validation(#[from] Error),
     #[error(transparent)]
     Preparation(#[from] artifact::PreparationError),
+    #[error(transparent)]
+    LocalBuild(#[from] local_build::LocalBuildError),
     #[error("release URL is invalid: {0}")]
     InvalidUrl(#[from] url::ParseError),
     #[error("release URL exceeds the {MAX_URL_SIZE}-byte limit")]
@@ -135,6 +137,55 @@ impl ReleaseFetcher {
             &document.payload,
             &document.signature,
         )?)
+    }
+
+    pub fn fetch_verified_local_build_plan(
+        &self,
+    ) -> FetchResult<local_build::VerifiedLocalBuildPlan> {
+        let payload_url = self.asset_url(
+            Some(&self.contract.local_build.release_tag),
+            &self.contract.local_build.plan_asset,
+        )?;
+        let signature_url = self.asset_url(
+            Some(&self.contract.local_build.release_tag),
+            &self.contract.local_build.plan_signature_asset,
+        )?;
+        let document = self.fetch_signed_document(
+            &payload_url,
+            local_build::MAX_LOCAL_BUILD_PLAN_SIZE,
+            &signature_url,
+            METADATA_TIMEOUT,
+        )?;
+        Ok(local_build::parse_verified_plan(
+            &self.contract,
+            &document.payload,
+            &document.signature,
+        )?)
+    }
+
+    pub fn fetch_local_build_source(
+        &self,
+        verified: &local_build::VerifiedLocalBuildPlan,
+        output_directory: &Path,
+    ) -> FetchResult<DownloadedArtifact> {
+        local_build::validate_plan(&self.contract, &verified.plan)?;
+        require_private_empty_directory(output_directory)?;
+        let archive = &verified.plan.source.archive;
+        let url = self.asset_url(
+            Some(&self.contract.local_build.release_tag),
+            &self.contract.local_build.source_asset,
+        )?;
+        let downloaded = self.client.download_exact_asset(
+            &url,
+            &archive.file,
+            archive.size,
+            &archive.sha256,
+            output_directory,
+            local_build::MAX_SOURCE_ARCHIVE_SIZE,
+            ARTIFACT_TIMEOUT,
+        )?;
+        sync_directory(output_directory)?;
+        Ok(downloaded)
     }
 
     pub fn fetch_validated_manifest(
@@ -410,14 +461,41 @@ impl HttpClient {
         output_directory: &Path,
         timeout: Duration,
     ) -> FetchResult<DownloadedArtifact> {
-        crate::require_safe_name("module.file", &module.file)?;
-        crate::require_hash("module.compressed_sha256", &module.compressed_sha256)?;
         if module.size == 0 || module.size > artifact::MAX_COMPRESSED_MODULE_SIZE {
             return Err(FetchError::ResponseTooLarge {
                 limit: artifact::MAX_COMPRESSED_MODULE_SIZE,
             });
         }
-        let path = output_directory.join(&module.file);
+        let mut downloaded = self.download_exact_asset(
+            url,
+            &module.file,
+            module.size,
+            &module.compressed_sha256,
+            output_directory,
+            artifact::MAX_COMPRESSED_MODULE_SIZE,
+            timeout,
+        )?;
+        downloaded.name = module.name.clone();
+        Ok(downloaded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_exact_asset(
+        &self,
+        url: &Url,
+        name: &str,
+        size: u64,
+        sha256: &str,
+        output_directory: &Path,
+        limit: u64,
+        timeout: Duration,
+    ) -> FetchResult<DownloadedArtifact> {
+        crate::require_safe_name("release.asset", name)?;
+        crate::require_hash("download.expected_sha256", sha256)?;
+        if size == 0 || size > limit {
+            return Err(FetchError::ResponseTooLarge { limit });
+        }
+        let path = output_directory.join(name);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -426,14 +504,7 @@ impl HttpClient {
             .map_err(|source| io_error(&path, source))?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|source| io_error(&path, source))?;
-        let result = self.transfer(
-            url,
-            module.size,
-            Some(module.size),
-            Some(&module.compressed_sha256),
-            timeout,
-            &mut file,
-        );
+        let result = self.transfer(url, size, Some(size), Some(sha256), timeout, &mut file);
         if let Err(error) = result {
             drop(file);
             fs::remove_file(&path).map_err(|source| io_error(&path, source))?;
@@ -441,10 +512,10 @@ impl HttpClient {
         }
         file.sync_all().map_err(|source| io_error(&path, source))?;
         Ok(DownloadedArtifact {
-            name: module.name.clone(),
+            name: name.to_owned(),
             path,
-            size: module.size,
-            sha256: module.compressed_sha256.clone(),
+            size,
+            sha256: sha256.to_owned(),
         })
     }
 

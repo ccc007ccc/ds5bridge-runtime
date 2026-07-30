@@ -248,7 +248,7 @@ fn main() -> ExitCode {
     let lifecycle_path = std::env::var_os("DS5BRIDGE_LIFECYCLE_PATH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| ds5_control::lifecycle::SETTINGS_PATH.into());
-    let lifecycle = match ds5_control::lifecycle::Lifecycle::open(&lifecycle_path) {
+    let lifecycle = match ds5_control::lifecycle::Lifecycle::open_for_user(&lifecycle_path, owner) {
         Ok(lifecycle) => Arc::new(lifecycle),
         Err(error) => {
             eprintln!("cannot initialize kernel lifecycle state: {error}");

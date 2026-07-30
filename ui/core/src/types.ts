@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 11;
 
 export type BridgeState =
   | "no_controller"
@@ -102,6 +102,7 @@ export type LifecycleJobState = "idle" | "running" | "succeeded" | "failed";
 export type LifecycleJobKind =
   | "refresh_releases"
   | "install_prebuilt"
+  | "build_local"
   | "load_selected"
   | "load_last_known_good"
   | "unload";

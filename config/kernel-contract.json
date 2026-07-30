@@ -34,6 +34,12 @@
     "stable_index_asset": "ds5bridge-kernel-stable-index.json",
     "stable_index_signature_asset": "ds5bridge-kernel-stable-index.json.minisig"
   },
+  "local_build": {
+    "release_tag": "kernel-local-build-source-0001",
+    "plan_asset": "ds5bridge-local-build-plan.json",
+    "plan_signature_asset": "ds5bridge-local-build-plan.json.minisig",
+    "source_asset": "ds5bridge-kernel-source.tar.zst"
+  },
   "trusted_public_keys": [
     {
       "id": "release-2026-07",

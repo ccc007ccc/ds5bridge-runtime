@@ -5,14 +5,15 @@ application. The whole point is that a feature is written once.
 
 Status: the shared runtime and tuning surface is implemented as `ui/core`,
 `ui/components`, `ui/decky` and `ui/desktop`. Both bundles build and typecheck,
-and protocol-10 client/component tests pass. The lifecycle page exposes verified
+and protocol-11 client/component tests pass. The lifecycle page exposes verified
 host/module facts, current-boot manager ownership, exact selected/LKG candidate
 provenance, signed-release status, retained job results and loading-policy
 persistence. Prebuilt install and load/unload are enabled only from daemon
-capabilities. The install flow is wired but remains production-disabled while
-the embedded release-key list is empty; local build remains disabled until its
-provider/worker gate exists. See "Where each shell can actually run" below for
-the remaining viewport acceptance constraint.
+capabilities. Signed prebuilt installation and the explicitly confirmed
+SteamOS rootless local-build path are both wired and remain fail-closed when
+their trust, target, provider or signature-policy gates are unavailable. See
+"Where each shell can actually run" below for the remaining viewport acceptance
+constraint.
 
 ## Why the shapes are what they are
 
@@ -135,7 +136,7 @@ rate that flickers between 498 and 502 reads as instability that is not there.
 A shared-panel test renders compact and wide layouts, navigates every page and
 asserts that both expose the same polling, controller, route, gain, audio,
 calibration, self-test, lifecycle and diagnostic controls. Callback tests verify
-each enabled control issues the matching protocol-10 method. Component snapshots
+each enabled control issues the matching protocol-11 method. Component snapshots
 still cover both token sets, and English/Chinese lifecycle facts and action
 states are tested from the same component.
 

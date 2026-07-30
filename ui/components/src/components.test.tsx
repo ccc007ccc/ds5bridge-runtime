@@ -383,7 +383,7 @@ describe("kernel lifecycle controls", () => {
       refresh_platform: { available: true },
       refresh_releases: { available: false, reason: "release_key_not_configured" },
       install_prebuilt: { available: false, reason: "release_key_not_configured" },
-      build_local: { available: false, reason: "local_build_not_implemented" },
+      build_local: { available: false, reason: "release_key_not_configured" },
       load: { available: false, reason: "module_lifecycle_not_implemented" },
       unload: { available: false, reason: "module_lifecycle_not_implemented" },
       remove: { available: false, reason: "module_lifecycle_not_implemented" },
@@ -476,6 +476,40 @@ describe("kernel lifecycle controls", () => {
     expect(button).toHaveProperty("disabled", false);
     fireEvent.click(button);
     expect(install).toHaveBeenCalledOnce();
+  });
+
+  it("requires confirmation before starting an available exact local build", () => {
+    const build = vi.fn();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const available = {
+      ...system,
+      release_trust_configured: true,
+      actions: {
+        ...system.actions,
+        build_local: { available: true },
+      },
+    };
+    render(
+      <SystemSection
+        system={available}
+        onRefresh={() => {}}
+        onLoadPolicy={() => {}}
+        onInstall={() => {}}
+        onBuild={build}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+
+    const button = screen.getByTestId("system-build");
+    expect(button).toHaveProperty("disabled", false);
+    fireEvent.click(button);
+    expect(confirm).toHaveBeenCalledWith(
+      "Build a kernel module bundle for this exact running kernel?",
+    );
+    expect(build).toHaveBeenCalledOnce();
+    confirm.mockRestore();
   });
 
   it("shows exact candidate provenance and disables actions during a kernel job", () => {

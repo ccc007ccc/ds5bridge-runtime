@@ -159,6 +159,35 @@ pub fn install_prebuilt(
     install_prebuilt_with(fetcher, fetcher.contract(), target, paths, snapshot)
 }
 
+/// Publish a locally built bundle only after the canonical build orchestrator
+/// has validated its manifest and reproducible artifact pair. Local builds do
+/// not mutate the signed stable-index checkpoint, but selection still uses the
+/// same locked manager state and exact content-addressed cache.
+pub fn publish_local_build(
+    bundle: &ValidatedBundle,
+    source_directory: &Path,
+    contract: &Contract,
+    target: &Target,
+    paths: &AcquisitionPaths,
+) -> AcquisitionResult<CachedBundle> {
+    if bundle.origin != ArtifactOrigin::ExplicitLocalBuild {
+        return Err(AcquisitionError::UnexpectedOrigin(bundle.origin));
+    }
+    artifact::validate_receipt_bundle(bundle, contract, target)?;
+    ensure_private_directory(&paths.cache_root)?;
+    let cached = artifact::publish_bundle(
+        bundle,
+        source_directory,
+        &paths.cache_root,
+        contract,
+        target,
+    )?;
+    update_state(&paths.state_path, |state| {
+        state.select_candidate(&cached.bundle)
+    })?;
+    Ok(cached)
+}
+
 trait ReleaseSource {
     fn fetch_verified_index(&self) -> Result<VerifiedIndex, FetchError>;
 

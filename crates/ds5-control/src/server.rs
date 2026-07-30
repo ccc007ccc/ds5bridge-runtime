@@ -960,6 +960,14 @@ fn handle(
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
+        "system.build_local" => match lifecycle.build_local() {
+            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
         "system.unload" => match lifecycle.unload_kernel(supervisor) {
             Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
@@ -1280,6 +1288,8 @@ mod tests {
         );
         let install = request(r#"{"id":5,"method":"system.install"}"#);
         assert_eq!(install["error"]["code"], "release_key_not_configured");
+        let build = request(r#"{"id":6,"method":"system.build_local"}"#);
+        assert_eq!(build["error"]["code"], "release_key_not_configured");
 
         let invalid =
             request(r#"{"id":2,"method":"system.load_policy","params":{"policy":"sometimes"}}"#);

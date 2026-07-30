@@ -10,6 +10,7 @@
     "accepted_manifest_schemas",
     "accepted_index_schemas",
     "release",
+    "local_build",
     "trusted_public_keys"
   ],
   "properties": {
@@ -52,6 +53,25 @@
         "repository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
         "stable_index_asset": { "type": "string", "minLength": 1 },
         "stable_index_signature_asset": { "type": "string", "minLength": 1 }
+      }
+    },
+    "local_build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release_tag",
+        "plan_asset",
+        "plan_signature_asset",
+        "source_asset"
+      ],
+      "properties": {
+        "release_tag": {
+          "type": "string",
+          "pattern": "^kernel-local-build-source-[A-Za-z0-9._-]+$"
+        },
+        "plan_asset": { "const": "ds5bridge-local-build-plan.json" },
+        "plan_signature_asset": { "const": "ds5bridge-local-build-plan.json.minisig" },
+        "source_asset": { "const": "ds5bridge-kernel-source.tar.zst" }
       }
     },
     "trusted_public_keys": {

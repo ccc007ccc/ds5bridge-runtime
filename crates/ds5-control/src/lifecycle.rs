@@ -20,7 +20,10 @@ use ds5_kernel_manager::acquisition::{
 };
 use ds5_kernel_manager::artifact::CachedBundle;
 use ds5_kernel_manager::fetch::ReleaseFetcher;
-use ds5_kernel_manager::platform::{self, HostPlatform, UnsignedModulePolicy};
+use ds5_kernel_manager::local_build::{self, BuildUser, LocalBuildPaths};
+use ds5_kernel_manager::platform::{
+    self, ContainerEngine, HostPlatform, Provider, UnsignedModulePolicy,
+};
 use ds5_kernel_manager::transaction::linux::LinuxKernelModules;
 use ds5_kernel_manager::transaction::{
     load_last_known_good_cached_bundle, load_owned_cached_bundle, load_recorded_transaction,
@@ -35,6 +38,7 @@ pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
 pub const KERNEL_STATE_PATH: &str = "/var/lib/ds5bridge/kernel/state/state.json";
 pub const KERNEL_CACHE_ROOT: &str = "/var/lib/ds5bridge/kernel/cache";
 pub const KERNEL_DOWNLOAD_ROOT: &str = "/var/lib/ds5bridge/kernel/downloads";
+pub const KERNEL_BUILD_ROOT: &str = "/var/lib/ds5bridge/kernel/builds";
 const SETTINGS_SCHEMA: u32 = 1;
 const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
 const MAX_SYSFS_VALUE: u64 = 4 * 1024;
@@ -335,6 +339,7 @@ pub enum LifecycleJobState {
 pub enum LifecycleJobKind {
     RefreshReleases,
     InstallPrebuilt,
+    BuildLocal,
     LoadSelected,
     LoadLastKnownGood,
     Unload,
@@ -571,6 +576,7 @@ struct ManagerPaths {
     state: PathBuf,
     cache_root: PathBuf,
     download_root: PathBuf,
+    build_root: PathBuf,
 }
 
 impl Default for ManagerPaths {
@@ -579,6 +585,7 @@ impl Default for ManagerPaths {
             state: KERNEL_STATE_PATH.into(),
             cache_root: KERNEL_CACHE_ROOT.into(),
             download_root: KERNEL_DOWNLOAD_ROOT.into(),
+            build_root: KERNEL_BUILD_ROOT.into(),
         }
     }
 }
@@ -666,6 +673,8 @@ pub enum LifecycleOperationError {
     ReleaseUnavailable(&'static str),
     #[error("kernel release acquisition failed: {0}")]
     Acquisition(#[source] AcquisitionError),
+    #[error("local kernel build failed: {0}")]
+    LocalBuild(#[source] local_build::LocalBuildError),
     #[error("the {candidate_source} kernel candidate is not ready: {reason}")]
     CandidateUnavailable {
         candidate_source: CandidateSource,
@@ -697,6 +706,7 @@ impl LifecycleOperationError {
             Self::ReleaseTrustUnavailable => "release_key_not_configured",
             Self::ReleaseUnavailable(reason) => reason,
             Self::Acquisition(error) => error.code(),
+            Self::LocalBuild(error) => error.code(),
             Self::CandidateUnavailable { .. } => "candidate_unavailable",
             Self::NotOwned => "module_not_owned",
             Self::KernelBackend(_) => "kernel_backend_unavailable",
@@ -774,6 +784,7 @@ pub struct Lifecycle {
     operation: Mutex<()>,
     next_job_id: AtomicU64,
     job: RwLock<LifecycleJobStatus>,
+    build_user: Option<BuildUser>,
 }
 
 impl Lifecycle {
@@ -782,6 +793,16 @@ impl Lifecycle {
             path.into(),
             RuntimePaths::default(),
             ManagerPaths::default(),
+            None,
+        )
+    }
+
+    pub fn open_for_user(path: impl Into<PathBuf>, uid: Option<u32>) -> Result<Self, String> {
+        Self::open_with_paths(
+            path.into(),
+            RuntimePaths::default(),
+            ManagerPaths::default(),
+            uid,
         )
     }
 
@@ -789,9 +810,16 @@ impl Lifecycle {
         settings_path: PathBuf,
         runtime_paths: RuntimePaths,
         manager_paths: ManagerPaths,
+        build_uid: Option<u32>,
     ) -> Result<Self, String> {
         let contract = Contract::embedded().map_err(|error| error.to_string())?;
-        Self::open_with_contract_and_paths(settings_path, runtime_paths, manager_paths, contract)
+        Self::open_with_contract_and_paths(
+            settings_path,
+            runtime_paths,
+            manager_paths,
+            contract,
+            build_uid,
+        )
     }
 
     fn open_with_contract_and_paths(
@@ -799,6 +827,7 @@ impl Lifecycle {
         runtime_paths: RuntimePaths,
         manager_paths: ManagerPaths,
         contract: Contract,
+        build_uid: Option<u32>,
     ) -> Result<Self, String> {
         contract.validate().map_err(|error| error.to_string())?;
         let (settings, settings_error) = match load_settings(&settings_path) {
@@ -815,6 +844,7 @@ impl Lifecycle {
         };
         let platform = PlatformSnapshot::probe(&contract, &manager_paths);
         let release = ReleaseRecord::new(!contract.trusted_public_keys.is_empty());
+        let build_user = build_uid.and_then(|uid| BuildUser::from_uid(uid).ok());
         Ok(Self {
             contract,
             settings_path,
@@ -827,6 +857,7 @@ impl Lifecycle {
             operation: Mutex::new(()),
             next_job_id: AtomicU64::new(1),
             job: RwLock::new(LifecycleJobStatus::default()),
+            build_user,
         })
     }
 
@@ -839,6 +870,7 @@ impl Lifecycle {
             RuntimePaths::default(),
             ManagerPaths::default(),
             contract,
+            None,
         )
     }
 
@@ -957,6 +989,53 @@ impl Lifecycle {
                     };
                 }
                 result
+            },
+            |cached| Some(cached.bundle.manifest_sha256.clone()),
+        )
+    }
+
+    pub fn build_local(&self) -> Result<CachedBundle, LifecycleOperationError> {
+        if self.contract.trusted_public_keys.is_empty() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        self.run_lifecycle_job(
+            LifecycleJobKind::BuildLocal,
+            None,
+            || {
+                let platform = self.platform_for_operation(true)?;
+                let user = self.build_user.as_ref().ok_or_else(|| {
+                    LifecycleOperationError::LocalBuild(
+                        local_build::LocalBuildError::BuildUserUnavailable,
+                    )
+                })?;
+                if platform.provider != Provider::SteamOs {
+                    return Err(LifecycleOperationError::LocalBuild(
+                        local_build::LocalBuildError::UnsupportedProvider,
+                    ));
+                }
+                let engine = platform.build.container_engine.ok_or_else(|| {
+                    LifecycleOperationError::LocalBuild(
+                        local_build::LocalBuildError::UnsupportedContainerEngine,
+                    )
+                })?;
+                if engine != ContainerEngine::Podman {
+                    return Err(LifecycleOperationError::LocalBuild(
+                        local_build::LocalBuildError::UnsupportedContainerEngine,
+                    ));
+                }
+                let fetcher = ReleaseFetcher::new(&self.contract)
+                    .map_err(local_build::LocalBuildError::from)
+                    .map_err(LifecycleOperationError::LocalBuild)?;
+                let paths = LocalBuildPaths::new(
+                    AcquisitionPaths::new(
+                        &self.manager_paths.state,
+                        &self.manager_paths.cache_root,
+                        &self.manager_paths.download_root,
+                    ),
+                    &self.manager_paths.build_root,
+                );
+                local_build::install_local_build(&fetcher, &platform.target, engine, user, &paths)
+                    .map_err(LifecycleOperationError::LocalBuild)
             },
             |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
@@ -1346,6 +1425,26 @@ impl Lifecycle {
                 ),
             }
         };
+        let build_local = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if snapshot.platform.is_none() {
+            ActionCapability::unavailable("platform_unavailable")
+        } else if !release_trust_configured {
+            ActionCapability::unavailable("release_key_not_configured")
+        } else if security_blocked {
+            ActionCapability::unavailable("module_signature_required")
+        } else if self.build_user.is_none() {
+            ActionCapability::unavailable("local_build_user_unavailable")
+        } else {
+            let platform = snapshot.platform.as_ref().unwrap();
+            if platform.provider != Provider::SteamOs {
+                ActionCapability::unavailable("local_build_provider_unsupported")
+            } else if platform.build.container_engine != Some(ContainerEngine::Podman) {
+                ActionCapability::unavailable("local_build_requires_podman")
+            } else {
+                ActionCapability::available()
+            }
+        };
         let load = if operation_busy {
             ActionCapability::unavailable("lifecycle_busy")
         } else if snapshot.platform.is_none() {
@@ -1400,7 +1499,7 @@ impl Lifecycle {
                 refresh_platform,
                 refresh_releases,
                 install_prebuilt,
-                build_local: ActionCapability::unavailable("local_build_not_implemented"),
+                build_local,
                 load,
                 unload,
                 remove: lifecycle_unavailable,
@@ -1897,6 +1996,7 @@ mod tests {
             state: root.join("kernel/state/state.json"),
             cache_root: root.join("kernel/cache"),
             download_root: root.join("kernel/downloads"),
+            build_root: root.join("kernel/builds"),
         }
     }
 
@@ -1908,8 +2008,74 @@ mod tests {
             runtime_paths(root),
             manager_paths(root),
             contract,
+            None,
         )
         .unwrap()
+    }
+
+    fn open_trusted_lifecycle(root: &Path, build_user: bool) -> Lifecycle {
+        let contract = Contract::embedded().unwrap();
+        let mut lifecycle = Lifecycle::open_with_contract_and_paths(
+            root.join("state/lifecycle.json"),
+            runtime_paths(root),
+            manager_paths(root),
+            contract,
+            None,
+        )
+        .unwrap();
+        if build_user {
+            lifecycle.build_user = Some(BuildUser {
+                uid: 1000,
+                gid: 1000,
+                name: "build-user".into(),
+            });
+        }
+        lifecycle
+    }
+
+    fn set_local_build_platform(
+        lifecycle: &Lifecycle,
+        provider: Provider,
+        container_engine: Option<ContainerEngine>,
+        unsigned_module_policy: UnsignedModulePolicy,
+    ) {
+        let mut snapshot = lifecycle
+            .platform
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshot.platform = Some(HostPlatform {
+            target: ds5_kernel_manager::Target {
+                architecture: "x86_64".into(),
+                kernel_release: "6.16.12-test-exact".into(),
+            },
+            boot_id: "02be5b6c-3267-47d9-af65-3b3706066704".into(),
+            distribution: platform::Distribution {
+                id: if provider == Provider::SteamOs {
+                    "steamos".into()
+                } else {
+                    "test-linux".into()
+                },
+                name: "Test Linux".into(),
+                version_id: Some("1".into()),
+                build_id: None,
+                variant_id: None,
+                id_like: Vec::new(),
+            },
+            provider,
+            init_system: platform::InitSystem::Systemd,
+            security: platform::KernelSecurity {
+                secure_boot: platform::SecureBoot::Disabled,
+                lockdown: platform::Lockdown::None,
+                module_signature_enforced: platform::Detection::No,
+                unsigned_module_policy,
+            },
+            build: platform::BuildEnvironment {
+                container_engine,
+                headers: platform::HeadersSource::ProviderArchive,
+                readiness: platform::BuildReadiness::ProviderTargetRequired,
+            },
+        });
+        snapshot.error = None;
     }
 
     fn write(root: &Path, relative: &str, value: &str) {
@@ -2042,6 +2208,91 @@ mod tests {
             lifecycle.install_prebuilt(),
             Err(LifecycleOperationError::ReleaseTrustUnavailable)
         ));
+    }
+
+    #[test]
+    fn local_build_capability_reports_each_fail_closed_prerequisite() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let no_user = open_trusted_lifecycle(directory.path(), false);
+        set_local_build_platform(
+            &no_user,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        assert_eq!(
+            no_user.status(false).actions.build_local.reason,
+            Some("local_build_user_unavailable")
+        );
+
+        let blocked = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &blocked,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Blocked,
+        );
+        assert_eq!(
+            blocked.status(false).actions.build_local.reason,
+            Some("module_signature_required")
+        );
+
+        let unsupported = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &unsupported,
+            Provider::Debian,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        assert_eq!(
+            unsupported.status(false).actions.build_local.reason,
+            Some("local_build_provider_unsupported")
+        );
+
+        let docker_only = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &docker_only,
+            Provider::SteamOs,
+            Some(ContainerEngine::Docker),
+            UnsignedModulePolicy::Allowed,
+        );
+        assert_eq!(
+            docker_only.status(false).actions.build_local.reason,
+            Some("local_build_requires_podman")
+        );
+
+        let available = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &available,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        assert!(available.status(false).actions.build_local.available);
+    }
+
+    #[test]
+    fn direct_local_build_rejects_an_unsupported_provider_before_fetching() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &lifecycle,
+            Provider::Fedora,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+
+        assert!(matches!(
+            lifecycle.build_local(),
+            Err(LifecycleOperationError::LocalBuild(
+                local_build::LocalBuildError::UnsupportedProvider
+            ))
+        ));
+        let job = lifecycle.job_status();
+        assert_eq!(job.kind, Some(LifecycleJobKind::BuildLocal));
+        assert_eq!(job.state, LifecycleJobState::Failed);
+        assert_eq!(job.reason, Some("local_build_provider_unsupported"));
     }
 
     #[test]
@@ -2196,6 +2447,10 @@ mod tests {
 
         assert!(lifecycle.operation_running());
         assert_eq!(lifecycle.job_status().state, LifecycleJobState::Running);
+        assert_eq!(
+            lifecycle.status(false).actions.build_local.reason,
+            Some("lifecycle_busy")
+        );
         assert!(matches!(
             lifecycle.run_lifecycle_job(
                 LifecycleJobKind::Unload,
