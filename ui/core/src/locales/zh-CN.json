@@ -242,6 +242,7 @@
     "working": "正在安装…",
     "workingActivate": "正在激活…",
     "workingRemove": "正在移除系统集成…",
+    "workingPurge": "正在清除保留数据…",
     "activationChange": {
       "bluetooth": "重启 bluetooth.service，让 BlueZ 加载已验证的 DS5Bridge hook；所有已连接的蓝牙设备（包括手柄）都会断开。",
       "service": "在蓝牙之后重启 ds5bridge.service；当前 DS5Bridge 会话会先停止，随后重新启动控制守护进程。",
@@ -258,17 +259,33 @@
       "installed": "Decky 管理的系统集成已从版本 {release} 安装。",
       "notInstalled": "没有已验证的 Decky 系统集成。",
       "removed": "系统集成已移除；/var/lib/ds5bridge 下的版本化用户态文件、设置、管理器状态与已验证内核缓存均已保留。",
+      "purged": "已永久清除通过验证的 DS5Bridge 保留数据。",
       "refresh": "重新检查移除条件",
       "confirm": "移除系统集成会停止守护进程并中断蓝牙。请确认以下固定动作：",
+      "purgeConfirm": "Purge 会永久删除通过验证的 DS5Bridge 数据。请单独确认这项固定操作：",
+      "retainedData": "已验证的保留数据：{data}",
       "blocked": {
         "runtime_not_empty": "请先停止桥接并卸载由管理器拥有的项目内核模块包，再移除系统集成。",
         "not_installed": "没有可移除的已验证系统集成。"
+      },
+      "purgeBlocked": {
+        "retained_state_unsafe": "/var/lib/ds5bridge 下存在未知 schema、额外文件、链接、异常所有者或权限，Purge 已被阻止。",
+        "no_retained_state": "没有可清除的 DS5Bridge 保留数据。",
+        "system_integration_present": "请先完整移除已验证的 DS5Bridge 系统集成，再清除保留数据。",
+        "daemon_running": "请先停止 DS5Bridge 守护进程，再清除保留数据。",
+        "runtime_not_empty": "请先卸载由管理器拥有的内核模块包并清空项目运行时对象，再清除保留数据。"
       },
       "change": {
         "daemon": "停止 ds5bridge.service；只有桥接已停止且项目内核/运行时对象均已清空时才能移除。",
         "files": "只移除已验证的 ds5bridge.service 单元、蓝牙 hook drop-in、multi-user.target.wants 链接与 WirePlumber 规则。",
         "bluetooth": "重新加载 systemd 后重启 bluetooth.service，让 BlueZ 卸载 hook；所有已连接的蓝牙设备都会断开。",
         "retain": "保留 /var/lib/ds5bridge，包括版本化用户态文件、设置、管理器状态与已验证内核缓存；Purge 是独立操作，本次不会执行。"
+      },
+      "purgeChange": {
+        "versions": "删除已验证的 /var/lib/ds5bridge/current 链接及所有 schema 1 版本化用户态发布。",
+        "settings": "删除受支持的 settings.json 与 lifecycle.json 数据。",
+        "kernel": "删除受支持的内核管理器状态、已验证缓存、有界下载目录与有收据的本地构建工作区。",
+        "safety": "遇到未知 schema 或额外路径就拒绝；不重启服务、不触碰蓝牙，也不加载或卸载模块。rootless Podman 存储只会以收据记录的用户身份删除。"
       }
     },
     "action": {
@@ -276,12 +293,14 @@
       "update": "查看更新内容",
       "activate": "查看激活影响",
       "remove": "查看系统移除影响",
+      "purge": "查看永久清除影响",
       "cancel": "取消",
       "confirm": {
         "install": "确认安装",
         "update": "确认更新",
         "activate": "重启蓝牙并激活",
-        "remove": "停止服务并移除系统集成"
+        "remove": "停止服务并移除系统集成",
+        "purge": "永久清除已验证数据"
       }
     }
   },

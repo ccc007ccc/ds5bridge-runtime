@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+DECKY_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DECKY_ROOT))
+
+import purge  # noqa: E402
+
+
+def write_file(path: Path, contents: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(contents)
+    path.chmod(mode)
+
+
+def write_json(path: Path, value: object, mode: int = 0o600) -> None:
+    write_file(path, (json.dumps(value, sort_keys=True) + "\n").encode(), mode)
+
+
+def private_directory(path: Path, mode: int = 0o700) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(mode)
+
+
+def manager_state() -> dict[str, object]:
+    return {
+        "schema": 5,
+        "accepted_index": None,
+        "selected_candidate": None,
+        "last_known_good": None,
+        "pending_attempt": None,
+        "loaded_attempt": None,
+        "quarantine": {},
+    }
+
+
+def cache_receipt(digest: str, gadget: bytes, vhci: bytes) -> dict[str, object]:
+    def module(name: str, role: str, contents: bytes) -> dict[str, object]:
+        return {
+            "name": name,
+            "role": role,
+            "version": "0.1.0",
+            "abi": 1,
+            "implementation_stage": 8,
+            "vermagic": "test-kernel SMP",
+            "upstream_commit": None,
+            "kernel_dependencies": [],
+            "file": f"{name}.ko.zst",
+            "size": 1,
+            "compressed_sha256": "1" * 64,
+            "uncompressed_file": f"{name}.ko",
+            "uncompressed_size": len(contents),
+            "uncompressed_sha256": hashlib.sha256(contents).hexdigest(),
+        }
+
+    return {
+        "schema": 1,
+        "bundle": {
+            "origin": "signed_release",
+            "target_id": "fixture",
+            "architecture": "x86_64",
+            "kernel_release": "test-kernel",
+            "bundle_name": "ds5bridge-native-usb",
+            "implementation_stage": 8,
+            "descriptor_contract_revision": 2,
+            "manifest_sha256": digest,
+            "modules": [
+                module("ds5bridge_gadget", "native-uac1-function", gadget),
+                module("ds5bridge_vhci", "virtual-controller", vhci),
+            ],
+        },
+    }
+
+
+class PurgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name) / "ds5bridge"
+        self.root.mkdir(mode=0o755)
+        self.owner = os.geteuid()
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_complete_supported_tree_is_planned_before_explicit_deletion(self) -> None:
+        write_file(self.root / ".bootstrap.lock", b"")
+        write_json(self.root / "settings.json", {"version": 1, "poll_mode": "realtime"})
+        write_json(self.root / "lifecycle.json", {"schema": 1, "load_policy": "manual"})
+
+        state = self.root / "kernel/state"
+        private_directory(state)
+        write_json(state / "state.json", manager_state())
+        write_file(state / ".state.json.lock", b"")
+
+        cache = self.root / "kernel/cache"
+        private_directory(cache)
+        digest = "a" * 64
+        cache_entry = cache / digest
+        private_directory(cache_entry)
+        gadget = b"gadget-module"
+        vhci = b"vhci-module"
+        write_file(cache_entry / "ds5bridge_gadget.ko", gadget)
+        write_file(cache_entry / "ds5bridge_vhci.ko", vhci)
+        write_json(cache_entry / "receipt.json", cache_receipt(digest, gadget, vhci))
+
+        private_directory(self.root / "kernel/downloads")
+        downloads = self.root / "kernel/downloads/.download-1-2"
+        private_directory(downloads)
+        write_file(downloads / "ds5bridge_vhci.ko.zst", b"download")
+
+        builds = self.root / "kernel/builds"
+        private_directory(builds)
+        workspace = builds / ".build-3-4"
+        private_directory(workspace, 0o711)
+        write_json(
+            workspace / "workspace.json",
+            {
+                "schema": 1,
+                "kind": "ds5bridge_local_build",
+                "build_uid": self.owner,
+                "build_gid": os.getegid(),
+            },
+        )
+        for name in ("download", "source", "output-a", "output-b"):
+            private_directory(workspace / name)
+        write_file(
+            workspace / "download/ds5bridge-kernel-source.tar.zst", b"source"
+        )
+        private_directory(workspace / "source/ds5bridge-kernel")
+        private_directory(workspace / "source/ds5bridge-kernel/kernel")
+        write_file(
+            workspace / "source/ds5bridge-kernel/kernel/bundle.json", b"{}\n"
+        )
+        write_file(workspace / "output-a/SHA256SUMS", b"fixture\n")
+        write_file(workspace / "artifact-a.tar", b"tar")
+        oci = workspace / "oci-user"
+        private_directory(oci)
+        private_directory(oci / "storage")
+        write_file(oci / "storage/private", b"opaque")
+
+        plan = purge.inspect_state(self.root, self.owner)
+
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertTrue(self.root.is_dir())
+        self.assertEqual(
+            set(plan.categories),
+            {
+                "settings",
+                "lifecycle_settings",
+                "kernel_state",
+                "kernel_cache",
+                "kernel_downloads",
+                "kernel_builds",
+            },
+        )
+        self.assertEqual(len(plan.opaque_trees), 1)
+
+        def remove_opaque(tree: purge.OpaqueTree) -> None:
+            self.assertEqual(tree.uid, self.owner)
+            self.assertEqual(tree.gid, os.getegid())
+            (tree.node.path / "storage/private").unlink()
+            (tree.node.path / "storage").rmdir()
+            tree.node.path.rmdir()
+
+        removed = purge.execute_plan(plan, remove_opaque)
+        self.assertEqual(set(removed), set(plan.categories))
+        self.assertFalse(self.root.exists())
+
+    def test_unknown_schema_extra_link_hardlink_and_mode_all_fail_closed(self) -> None:
+        mutations = ("schema", "extra", "symlink", "hardlink", "mode")
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                self.temporary.cleanup()
+                self.temporary = tempfile.TemporaryDirectory()
+                self.root = Path(self.temporary.name) / "ds5bridge"
+                self.root.mkdir(mode=0o755)
+                settings = self.root / "settings.json"
+                write_json(settings, {"version": 1})
+                if mutation == "schema":
+                    write_json(settings, {"version": 2})
+                elif mutation == "extra":
+                    write_file(self.root / "foreign", b"no")
+                elif mutation == "symlink":
+                    settings.unlink()
+                    settings.symlink_to("elsewhere")
+                elif mutation == "hardlink":
+                    os.link(settings, Path(self.temporary.name) / "outside")
+                elif mutation == "mode":
+                    settings.chmod(0o660)
+
+                with self.assertRaises(purge.PurgeError):
+                    purge.inspect_state(self.root, self.owner)
+                self.assertTrue(self.root.exists())
+
+    def test_replaced_node_is_refused_after_validation(self) -> None:
+        settings = self.root / "settings.json"
+        write_json(settings, {"version": 1})
+        plan = purge.inspect_state(self.root, self.owner)
+        assert plan is not None
+        replacement = self.root / ".replacement"
+        write_json(replacement, {"version": 1})
+        os.replace(replacement, settings)
+
+        with self.assertRaisesRegex(purge.PurgeError, "replaced"):
+            purge.execute_plan(plan)
+        self.assertTrue(settings.is_file())
+        self.assertTrue(self.root.is_dir())
+
+    def test_opaque_storage_requires_a_matching_workspace_receipt(self) -> None:
+        private_directory(self.root / "kernel/builds")
+        workspace = self.root / "kernel/builds/.build-1-1"
+        private_directory(workspace)
+        for name in ("download", "source", "output-a", "output-b", "oci-user"):
+            private_directory(workspace / name)
+
+        with self.assertRaisesRegex(purge.PurgeError, "workspace"):
+            purge.inspect_state(self.root, self.owner)
+
+
+if __name__ == "__main__":
+    unittest.main()

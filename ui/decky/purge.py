@@ -1,0 +1,1181 @@
+"""Schema-aware deletion of DS5Bridge-owned persistent state.
+
+The validator builds a complete post-order deletion plan before it mutates
+anything.  Unknown schemas, names, links, hard links, owners, modes and special
+files fail closed.  The one intentionally opaque subtree is rootless Podman's
+private storage inside a recorded local-build workspace; it is removed as the
+recorded desktop uid, never recursively by root.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+
+PRODUCT = "ds5bridge"
+PAYLOAD_MANIFEST_SCHEMA = 1
+SETTINGS_VERSION = 1
+LIFECYCLE_SCHEMA = 1
+KERNEL_STATE_SCHEMA = 5
+CACHE_RECEIPT_SCHEMA = 1
+BUILD_WORKSPACE_SCHEMA = 1
+MANAGED_MARKER = b"# DS5Bridge managed file v1\n"
+
+MAX_JSON_SIZE = 1024 * 1024
+MAX_SETTINGS_SIZE = 64 * 1024
+MAX_MANIFEST_SIZE = 64 * 1024
+MAX_MANAGED_FILE_SIZE = 256 * 1024
+MAX_COMPRESSED_MODULE_SIZE = 16 * 1024 * 1024
+MAX_UNCOMPRESSED_MODULE_SIZE = 64 * 1024 * 1024
+MAX_BUILD_ARCHIVE_SIZE = 64 * 1024 * 1024
+MAX_BUILD_ENTRY_SIZE = 32 * 1024 * 1024
+MAX_BUILD_TREE_SIZE = 256 * 1024 * 1024
+MAX_BUILD_ENTRIES = 16 * 1024
+
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
+DOWNLOAD_RE = re.compile(r"\.download-[0-9]+-[0-9]+")
+INCOMING_RE = re.compile(r"\.incoming-[0-9]+-[0-9]+")
+BUILD_RE = re.compile(r"\.build-[0-9]+-[0-9]+")
+
+EXPECTED_VERSION_FILES: dict[str, tuple[int, int, bool]] = {
+    "bin/ds5bridged": (0o755, 64 * 1024 * 1024, True),
+    "lib/libds5_uhid_hook.so": (0o644, 16 * 1024 * 1024, True),
+    "systemd/ds5bridge.service": (0o644, MAX_MANAGED_FILE_SIZE, False),
+    "systemd/bluetooth.service.d/50-ds5bridge-hook.conf": (
+        0o644,
+        MAX_MANAGED_FILE_SIZE,
+        False,
+    ),
+    "wireplumber/90-ds5bridge-usb-audio.conf": (
+        0o644,
+        MAX_MANAGED_FILE_SIZE,
+        False,
+    ),
+}
+COMPRESSED_MODULE_FILES = {
+    "ds5bridge_gadget.ko.zst",
+    "ds5bridge_vhci.ko.zst",
+}
+BUILD_OUTPUT_FILES = {
+    "SHA256SUMS",
+    "ds5bridge_gadget.ko",
+    "ds5bridge_gadget.ko.zst",
+    "ds5bridge_vhci.ko",
+    "ds5bridge_vhci.ko.zst",
+    "manifest.json",
+}
+
+FIXED_INTEGRATION_PATHS = (
+    Path("/etc/systemd/system/ds5bridge.service"),
+    Path("/etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf"),
+    Path("/etc/systemd/system/multi-user.target.wants/ds5bridge.service"),
+    Path("/etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf"),
+    Path("/usr/lib/systemd/system/ds5bridge.service"),
+    Path("/lib/systemd/system/ds5bridge.service"),
+    Path("/usr/lib/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf"),
+    Path("/lib/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf"),
+    Path("/usr/lib/udev/rules.d/61-ds5bridge-internal-audio.rules"),
+    Path("/lib/udev/rules.d/61-ds5bridge-internal-audio.rules"),
+    Path("/usr/share/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf"),
+)
+FIXED_RUNTIME_PATHS = (
+    Path("/sys/module/ds5bridge_gadget"),
+    Path("/sys/module/ds5bridge_vhci"),
+    Path("/sys/class/udc/ds5bridge-vhci-udc.0"),
+    Path("/sys/class/misc/ds5bridge-uac-state"),
+    Path("/dev/ds5bridge-uac-state"),
+    Path("/sys/kernel/config/usb_gadget/ds5bridge_native"),
+    Path("/sys/devices/platform/ds5bridge-vhci-hcd.0"),
+    Path("/run/udev/rules.d/61-ds5bridge-internal-audio.rules"),
+)
+FIXED_RUNTIME_SOCKET = Path("/run/ds5bridge/control.sock")
+
+
+class PurgeError(RuntimeError):
+    """The retained state cannot be proven to belong to a supported schema."""
+
+
+@dataclass(frozen=True)
+class PlannedNode:
+    path: Path
+    device: int
+    inode: int
+    kind: str
+
+
+@dataclass(frozen=True)
+class OpaqueTree:
+    node: PlannedNode
+    uid: int
+    gid: int
+
+
+@dataclass(frozen=True)
+class PurgePlan:
+    root: Path
+    files: tuple[PlannedNode, ...]
+    links: tuple[PlannedNode, ...]
+    directories: tuple[PlannedNode, ...]
+    opaque_trees: tuple[OpaqueTree, ...]
+    categories: tuple[str, ...]
+
+
+def _node(path: Path, metadata: os.stat_result, kind: str) -> PlannedNode:
+    return PlannedNode(path, metadata.st_dev, metadata.st_ino, kind)
+
+
+def _mode(metadata: os.stat_result) -> int:
+    return stat.S_IMODE(metadata.st_mode)
+
+
+def _safe_name(name: str) -> bool:
+    return bool(name) and name not in {".", ".."} and "/" not in name and "\0" not in name
+
+
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _hex64(value: object) -> bool:
+    return isinstance(value, str) and HEX64_RE.fullmatch(value) is not None
+
+
+def _require_keys(value: object, keys: set[str], description: str) -> dict[str, object]:
+    if not isinstance(value, dict) or set(value) != keys:
+        raise PurgeError(f"{description} has missing or unknown fields")
+    return value
+
+
+def _json_without_duplicates(contents: bytes, description: str) -> object:
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in items:
+            if key in result:
+                raise PurgeError(f"{description} has duplicate field {key}")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(contents, object_pairs_hook=pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PurgeError(f"invalid {description}: {error}") from error
+
+
+class _Planner:
+    def __init__(self, root: Path, owner: int) -> None:
+        self.root = root
+        self.owner = owner
+        self.files: list[PlannedNode] = []
+        self.links: list[PlannedNode] = []
+        self.directories: list[PlannedNode] = []
+        self.opaque_trees: list[OpaqueTree] = []
+        self.categories: set[str] = set()
+
+    def lstat(self, path: Path) -> os.stat_result:
+        try:
+            return path.lstat()
+        except OSError as error:
+            raise PurgeError(f"cannot inspect {path}: {error}") from error
+
+    def directory(
+        self,
+        path: Path,
+        *,
+        owner: int | None = None,
+        modes: set[int] | None = None,
+    ) -> os.stat_result:
+        metadata = self.lstat(path)
+        expected_owner = self.owner if owner is None else owner
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)
+            or metadata.st_uid != expected_owner
+            or metadata.st_mode & 0o6000
+            or metadata.st_mode & 0o022
+            or (modes is not None and _mode(metadata) not in modes)
+        ):
+            raise PurgeError(f"unsafe directory metadata at {path}")
+        return metadata
+
+    def regular(
+        self,
+        path: Path,
+        *,
+        owner: int | None = None,
+        modes: set[int] | None = None,
+        maximum: int | None = None,
+        exact_size: int | None = None,
+        record: bool = True,
+    ) -> tuple[bytes, os.stat_result]:
+        expected_owner = self.owner if owner is None else owner
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as error:
+            raise PurgeError(f"cannot open {path}: {error}") from error
+        try:
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != expected_owner
+                or metadata.st_nlink != 1
+                or metadata.st_mode & 0o6000
+                or metadata.st_mode & 0o022
+                or (modes is not None and _mode(metadata) not in modes)
+                or (maximum is not None and metadata.st_size > maximum)
+                or (exact_size is not None and metadata.st_size != exact_size)
+            ):
+                raise PurgeError(f"unsafe file metadata at {path}")
+            limit = maximum if maximum is not None else metadata.st_size
+            contents = bytearray()
+            while len(contents) <= limit:
+                chunk = os.read(descriptor, min(1024 * 1024, limit + 1 - len(contents)))
+                if not chunk:
+                    break
+                contents.extend(chunk)
+            if len(contents) != metadata.st_size or len(contents) > limit:
+                raise PurgeError(f"file changed or exceeds its limit at {path}")
+            if record:
+                self.files.append(_node(path, metadata, "file"))
+            return bytes(contents), metadata
+        finally:
+            os.close(descriptor)
+
+    def empty_lock(self, path: Path) -> None:
+        self.regular(path, modes={0o600}, exact_size=0)
+
+    def add_directory(self, path: Path, metadata: os.stat_result) -> None:
+        self.directories.append(_node(path, metadata, "directory"))
+
+    def entries(self, path: Path) -> dict[str, Path]:
+        result: dict[str, Path] = {}
+        try:
+            entries = list(os.scandir(path))
+        except OSError as error:
+            raise PurgeError(f"cannot enumerate {path}: {error}") from error
+        for entry in entries:
+            if not _safe_name(entry.name) or entry.name in result:
+                raise PurgeError(f"unsafe entry below {path}")
+            result[entry.name] = path / entry.name
+        return result
+
+
+def _expected_version_directories() -> set[str]:
+    result: set[str] = set()
+    for relative in EXPECTED_VERSION_FILES:
+        parent = Path(relative).parent
+        while parent != Path("."):
+            result.add(parent.as_posix())
+            parent = parent.parent
+    return result
+
+
+def _payload_release_id(version: str, architecture: str, files: list[dict[str, object]]) -> str:
+    digest = hashlib.sha256()
+    for value in ("ds5bridge-decky-payload-v1", version, architecture):
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\0")
+    for entry in sorted(files, key=lambda item: str(item["path"])):
+        for value in (
+            str(entry["path"]),
+            str(entry["mode"]),
+            str(entry["size"]),
+            str(entry["sha256"]),
+        ):
+            digest.update(value.encode("ascii"))
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _validate_elf_prefix(contents: bytes, architecture: str, path: Path) -> None:
+    expected_machine = {"x86_64": 62, "aarch64": 183}.get(architecture)
+    if (
+        expected_machine is None
+        or len(contents) < 20
+        or contents[:4] != b"\x7fELF"
+        or contents[4] != 2
+        or contents[5] != 1
+        or int.from_bytes(contents[18:20], "little") != expected_machine
+    ):
+        raise PurgeError(f"installed payload has the wrong ELF format at {path}")
+
+
+def _validate_version(planner: _Planner, directory: Path, release_id: str) -> None:
+    root_metadata = planner.directory(directory, modes={0o755})
+    discovered_directories: set[str] = set()
+    discovered_files: set[str] = set()
+
+    def walk(path: Path, relative: str) -> None:
+        for name, child in sorted(planner.entries(path).items()):
+            child_relative = f"{relative}/{name}" if relative else name
+            metadata = planner.lstat(child)
+            if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
+                planner.directory(child, modes={0o755})
+                discovered_directories.add(child_relative)
+                walk(child, child_relative)
+                planner.add_directory(child, metadata)
+            elif stat.S_ISREG(metadata.st_mode):
+                discovered_files.add(child_relative)
+            else:
+                raise PurgeError(f"installed payload contains a link or special file at {child}")
+
+    walk(directory, "")
+    if discovered_directories != _expected_version_directories():
+        raise PurgeError(f"installed payload has missing or extra directories at {directory}")
+    if discovered_files != set(EXPECTED_VERSION_FILES) | {"manifest.json"}:
+        raise PurgeError(f"installed payload has missing or extra files at {directory}")
+
+    manifest_bytes, _ = planner.regular(
+        directory / "manifest.json", modes={0o644}, maximum=MAX_MANIFEST_SIZE
+    )
+    manifest = _require_keys(
+        _json_without_duplicates(manifest_bytes, "installed payload manifest"),
+        {"schema", "product", "version", "architecture", "release_id", "files"},
+        "installed payload manifest",
+    )
+    version = manifest["version"]
+    architecture = manifest["architecture"]
+    raw_files = manifest["files"]
+    if (
+        not _is_int(manifest["schema"])
+        or manifest["schema"] != PAYLOAD_MANIFEST_SCHEMA
+        or manifest["product"] != PRODUCT
+        or not isinstance(version, str)
+        or VERSION_RE.fullmatch(version) is None
+        or not isinstance(architecture, str)
+        or architecture not in {"x86_64", "aarch64"}
+        or manifest["release_id"] != release_id
+        or not isinstance(raw_files, list)
+    ):
+        raise PurgeError(f"unsupported installed payload manifest at {directory}")
+
+    normalized: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for value in raw_files:
+        entry = _require_keys(
+            value, {"path", "size", "sha256", "mode"}, "installed payload file entry"
+        )
+        relative = entry["path"]
+        if not isinstance(relative, str) or relative not in EXPECTED_VERSION_FILES or relative in seen:
+            raise PurgeError(f"unexpected installed payload path {relative!r}")
+        seen.add(relative)
+        expected_mode, maximum, is_elf = EXPECTED_VERSION_FILES[relative]
+        if (
+            not _is_int(entry["size"])
+            or not 0 < entry["size"] <= maximum
+            or not _hex64(entry["sha256"])
+            or entry["mode"] != f"{expected_mode:04o}"
+        ):
+            raise PurgeError(f"unsafe installed payload manifest entry {relative}")
+        contents, _ = planner.regular(
+            directory / relative,
+            modes={expected_mode},
+            maximum=maximum,
+            exact_size=entry["size"],
+        )
+        if hashlib.sha256(contents).hexdigest() != entry["sha256"]:
+            raise PurgeError(f"installed payload digest mismatch at {directory / relative}")
+        if is_elf:
+            _validate_elf_prefix(contents[:64], str(architecture), directory / relative)
+        elif not contents.startswith(MANAGED_MARKER):
+            raise PurgeError(f"installed managed file lacks its marker at {directory / relative}")
+        normalized.append(entry)
+    if seen != set(EXPECTED_VERSION_FILES):
+        raise PurgeError(f"installed payload manifest has a missing file at {directory}")
+    if _payload_release_id(str(version), str(architecture), normalized) != release_id:
+        raise PurgeError(f"installed payload release id mismatch at {directory}")
+    planner.add_directory(directory, root_metadata)
+
+
+def _validate_settings(value: object) -> None:
+    allowed = {
+        "version",
+        "poll_mode",
+        "output_route",
+        "haptics",
+        "haptics_gain_percent",
+        "microphone",
+        "microphone_source",
+        "speaker_hardware_gain",
+        "trigger_feedback_reduction",
+        "idle_disconnect_minutes",
+        "buffer_len",
+        "interval_us",
+        "trim",
+    }
+    if not isinstance(value, dict) or not set(value).issubset(allowed):
+        raise PurgeError("settings.json has unknown fields")
+    version = value.get("version", SETTINGS_VERSION)
+    if not _is_int(version) or version != SETTINGS_VERSION:
+        raise PurgeError(f"unsupported settings version {version!r}")
+    enum_fields = {
+        "poll_mode": {"realtime", "250", "500"},
+        "output_route": {"auto", "builtin", "headset", "off"},
+        "microphone_source": {"auto", "builtin", "headset", "off"},
+    }
+    for name, choices in enum_fields.items():
+        if name in value and (not isinstance(value[name], str) or value[name] not in choices):
+            raise PurgeError(f"settings.json has invalid {name}")
+    for name in ("haptics", "microphone"):
+        if name in value and type(value[name]) is not bool:
+            raise PurgeError(f"settings.json has invalid {name}")
+    unsigned_limits = {
+        "haptics_gain_percent": 0xFFFF,
+        "speaker_hardware_gain": 0xFF,
+        "trigger_feedback_reduction": 0xFF,
+        "idle_disconnect_minutes": 0xFFFF,
+        "buffer_len": 0xFF,
+        "interval_us": 0xFFFFFFFF,
+    }
+    for name, maximum in unsigned_limits.items():
+        if name in value and (not _is_int(value[name]) or not 0 <= value[name] <= maximum):
+            raise PurgeError(f"settings.json has invalid {name}")
+    if "trim" in value:
+        trim = value["trim"]
+        fields = {
+            "speaker_left_mb",
+            "speaker_right_mb",
+            "haptics_left_mb",
+            "haptics_right_mb",
+            "microphone_mb",
+        }
+        if not isinstance(trim, dict) or not set(trim).issubset(fields):
+            raise PurgeError("settings.json has invalid trim fields")
+        if any(not _is_int(item) or not -32768 <= item <= 32767 for item in trim.values()):
+            raise PurgeError("settings.json has invalid trim value")
+
+
+def _validate_lifecycle(value: object) -> None:
+    settings = _require_keys(value, {"schema", "load_policy"}, "lifecycle.json")
+    if (
+        not _is_int(settings["schema"])
+        or settings["schema"] != LIFECYCLE_SCHEMA
+        or not isinstance(settings["load_policy"], str)
+        or settings["load_policy"] not in {"startup", "controller", "manual"}
+    ):
+        raise PurgeError("unsupported lifecycle.json schema or policy")
+
+
+def _validate_attempt(value: object, description: str) -> dict[str, object]:
+    attempt = _require_keys(value, {"boot_id", "kernel_release", "manifest_sha256"}, description)
+    if (
+        not isinstance(attempt["boot_id"], str)
+        or not attempt["boot_id"]
+        or not isinstance(attempt["kernel_release"], str)
+        or not attempt["kernel_release"]
+        or not _hex64(attempt["manifest_sha256"])
+    ):
+        raise PurgeError(f"invalid {description}")
+    return attempt
+
+
+def _validate_kernel_state(value: object) -> None:
+    state = _require_keys(
+        value,
+        {
+            "schema",
+            "accepted_index",
+            "selected_candidate",
+            "last_known_good",
+            "pending_attempt",
+            "loaded_attempt",
+            "quarantine",
+        },
+        "kernel manager state",
+    )
+    if not _is_int(state["schema"]) or state["schema"] != KERNEL_STATE_SCHEMA:
+        raise PurgeError(f"unsupported kernel manager state schema {state['schema']!r}")
+    checkpoint = state["accepted_index"]
+    if checkpoint is not None:
+        checkpoint = _require_keys(checkpoint, {"generated_at", "sha256"}, "index checkpoint")
+        if (
+            not _is_int(checkpoint["generated_at"])
+            or checkpoint["generated_at"] <= 0
+            or not _hex64(checkpoint["sha256"])
+        ):
+            raise PurgeError("invalid index checkpoint")
+    selected = state["selected_candidate"]
+    if selected is not None:
+        selected = _require_keys(
+            selected, {"target", "manifest_sha256", "origin"}, "selected candidate"
+        )
+        target = _require_keys(selected["target"], {"architecture", "kernel_release"}, "target")
+        if (
+            not isinstance(target["architecture"], str)
+            or not target["architecture"]
+            or not isinstance(target["kernel_release"], str)
+            or not target["kernel_release"]
+            or not _hex64(selected["manifest_sha256"])
+            or not isinstance(selected["origin"], str)
+            or selected["origin"] not in {"signed_release", "explicit_local_build"}
+        ):
+            raise PurgeError("invalid selected candidate")
+    attempts: dict[str, dict[str, object] | None] = {}
+    for name in ("last_known_good", "pending_attempt", "loaded_attempt"):
+        raw = state[name]
+        attempts[name] = None if raw is None else _validate_attempt(raw, name)
+    quarantine = state["quarantine"]
+    if not isinstance(quarantine, dict):
+        raise PurgeError("invalid kernel quarantine map")
+    for digest, raw in quarantine.items():
+        if HEX64_RE.fullmatch(digest) is None:
+            raise PurgeError("invalid kernel quarantine key")
+        entry = _require_keys(raw, {"kernel_release", "reason"}, "quarantine entry")
+        if (
+            not isinstance(entry["kernel_release"], str)
+            or not entry["kernel_release"]
+            or not isinstance(entry["reason"], str)
+            or not entry["reason"]
+        ):
+            raise PurgeError("invalid kernel quarantine entry")
+    quarantined = set(quarantine)
+    if selected is not None and selected["manifest_sha256"] in quarantined:
+        raise PurgeError("selected candidate is quarantined")
+    for attempt in attempts.values():
+        if attempt is not None and attempt["manifest_sha256"] in quarantined:
+            raise PurgeError("recorded attempt is quarantined")
+    loaded = attempts["loaded_attempt"]
+    if loaded is not None and (
+        loaded != attempts["last_known_good"] or attempts["pending_attempt"] is not None
+    ):
+        raise PurgeError("invalid loaded-attempt invariant")
+
+
+def _validated_bundle(value: object) -> tuple[str, list[dict[str, object]]]:
+    bundle = _require_keys(
+        value,
+        {
+            "origin",
+            "target_id",
+            "architecture",
+            "kernel_release",
+            "bundle_name",
+            "implementation_stage",
+            "descriptor_contract_revision",
+            "manifest_sha256",
+            "modules",
+        },
+        "cache bundle",
+    )
+    if (
+        not isinstance(bundle["origin"], str)
+        or bundle["origin"] not in {"signed_release", "explicit_local_build"}
+        or any(
+            not isinstance(bundle[field], str) or not bundle[field]
+            for field in ("target_id", "architecture", "kernel_release", "bundle_name")
+        )
+        or not _is_int(bundle["implementation_stage"])
+        or bundle["implementation_stage"] < 0
+        or not _is_int(bundle["descriptor_contract_revision"])
+        or bundle["descriptor_contract_revision"] < 0
+        or not _hex64(bundle["manifest_sha256"])
+        or not isinstance(bundle["modules"], list)
+    ):
+        raise PurgeError("invalid cache bundle")
+    modules: list[dict[str, object]] = []
+    expected_module_keys = {
+        "name",
+        "role",
+        "version",
+        "abi",
+        "implementation_stage",
+        "vermagic",
+        "upstream_commit",
+        "kernel_dependencies",
+        "file",
+        "size",
+        "compressed_sha256",
+        "uncompressed_file",
+        "uncompressed_size",
+        "uncompressed_sha256",
+    }
+    names: set[str] = set()
+    output_names: set[str] = set()
+    for raw in bundle["modules"]:
+        module = _require_keys(raw, expected_module_keys, "cache module")
+        if (
+            not isinstance(module["name"], str)
+            or not module["name"]
+            or module["name"] in names
+            or not isinstance(module["role"], str)
+            or not module["role"]
+            or not isinstance(module["version"], str)
+            or not module["version"]
+            or not _is_int(module["abi"])
+            or not _is_int(module["implementation_stage"])
+            or not isinstance(module["vermagic"], str)
+            or not module["vermagic"]
+            or (module["upstream_commit"] is not None and not isinstance(module["upstream_commit"], str))
+            or not isinstance(module["kernel_dependencies"], list)
+            or any(not isinstance(item, str) or not item for item in module["kernel_dependencies"])
+            or not isinstance(module["file"], str)
+            or module["file"] not in COMPRESSED_MODULE_FILES
+            or not _is_int(module["size"])
+            or not 0 < module["size"] <= MAX_COMPRESSED_MODULE_SIZE
+            or not _hex64(module["compressed_sha256"])
+            or not isinstance(module["uncompressed_file"], str)
+            or module["uncompressed_file"]
+            not in {"ds5bridge_gadget.ko", "ds5bridge_vhci.ko"}
+            or module["uncompressed_file"] in output_names
+            or not _is_int(module["uncompressed_size"])
+            or not 0 < module["uncompressed_size"] <= MAX_UNCOMPRESSED_MODULE_SIZE
+            or not _hex64(module["uncompressed_sha256"])
+        ):
+            raise PurgeError("invalid cache module")
+        names.add(str(module["name"]))
+        output_names.add(str(module["uncompressed_file"]))
+        modules.append(module)
+    if names != {"ds5bridge_gadget", "ds5bridge_vhci"}:
+        raise PurgeError("cache bundle has the wrong module set")
+    return str(bundle["manifest_sha256"]), modules
+
+
+def _validate_cache_entry(
+    planner: _Planner, directory: Path, *, expected_digest: str | None
+) -> None:
+    metadata = planner.directory(directory, modes={0o700})
+    entries = planner.entries(directory)
+    if "receipt.json" not in entries:
+        raise PurgeError(f"kernel cache entry has no receipt at {directory}")
+    receipt_bytes, _ = planner.regular(
+        entries["receipt.json"], modes={0o600}, maximum=MAX_JSON_SIZE
+    )
+    receipt = _require_keys(
+        _json_without_duplicates(receipt_bytes, "kernel cache receipt"),
+        {"schema", "bundle"},
+        "kernel cache receipt",
+    )
+    if not _is_int(receipt["schema"]) or receipt["schema"] != CACHE_RECEIPT_SCHEMA:
+        raise PurgeError(f"unsupported kernel cache receipt schema {receipt['schema']!r}")
+    digest, modules = _validated_bundle(receipt["bundle"])
+    if expected_digest is not None and digest != expected_digest:
+        raise PurgeError(f"kernel cache receipt does not match {directory.name}")
+    expected = {"receipt.json"} | {str(module["uncompressed_file"]) for module in modules}
+    if set(entries) != expected:
+        raise PurgeError(f"kernel cache entry has missing or extra files at {directory}")
+    for module in modules:
+        path = entries[str(module["uncompressed_file"])]
+        contents, _ = planner.regular(
+            path,
+            modes={0o600},
+            maximum=MAX_UNCOMPRESSED_MODULE_SIZE,
+            exact_size=int(module["uncompressed_size"]),
+        )
+        if hashlib.sha256(contents).hexdigest() != module["uncompressed_sha256"]:
+            raise PurgeError(f"kernel cache module digest mismatch at {path}")
+    planner.add_directory(directory, metadata)
+
+
+def _validate_downloads(planner: _Planner, directory: Path) -> None:
+    metadata = planner.directory(directory, modes={0o700})
+    for name, staging in sorted(planner.entries(directory).items()):
+        if DOWNLOAD_RE.fullmatch(name) is None:
+            raise PurgeError(f"unexpected kernel download entry {staging}")
+        staging_metadata = planner.directory(staging, modes={0o700})
+        entries = planner.entries(staging)
+        if not set(entries).issubset(COMPRESSED_MODULE_FILES):
+            raise PurgeError(f"kernel download staging has an unexpected file at {staging}")
+        for path in entries.values():
+            planner.regular(path, modes={0o600}, maximum=MAX_COMPRESSED_MODULE_SIZE)
+        planner.add_directory(staging, staging_metadata)
+    planner.add_directory(directory, metadata)
+
+
+def _walk_root_owned_build_tree(planner: _Planner, directory: Path) -> None:
+    count = 0
+    total = 0
+
+    def walk(path: Path) -> None:
+        nonlocal count, total
+        for _, child in sorted(planner.entries(path).items()):
+            count += 1
+            if count > MAX_BUILD_ENTRIES:
+                raise PurgeError(f"local-build source tree has too many entries at {directory}")
+            metadata = planner.lstat(child)
+            if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
+                planner.directory(child, modes={0o700, 0o555})
+                walk(child)
+                planner.add_directory(child, metadata)
+            elif stat.S_ISREG(metadata.st_mode):
+                contents, file_metadata = planner.regular(
+                    child,
+                    modes={0o600, 0o444, 0o400},
+                    maximum=MAX_BUILD_ENTRY_SIZE,
+                )
+                del contents
+                total += file_metadata.st_size
+                if total > MAX_BUILD_TREE_SIZE:
+                    raise PurgeError(f"local-build source tree is too large at {directory}")
+            else:
+                raise PurgeError(f"local-build source tree contains a link or special file at {child}")
+
+    walk(directory)
+
+
+def _validate_build_output(planner: _Planner, directory: Path) -> None:
+    metadata = planner.directory(directory, modes={0o700})
+    entries = planner.entries(directory)
+    if not set(entries).issubset(BUILD_OUTPUT_FILES):
+        raise PurgeError(f"local-build output has an unexpected file at {directory}")
+    for name, path in entries.items():
+        maximum = MAX_JSON_SIZE if name in {"manifest.json", "SHA256SUMS"} else MAX_UNCOMPRESSED_MODULE_SIZE
+        planner.regular(path, modes={0o600}, maximum=maximum)
+    planner.add_directory(directory, metadata)
+
+
+def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
+    metadata = planner.directory(directory, modes={0o700, 0o711})
+    entries = planner.entries(directory)
+    allowed = {
+        "workspace.json",
+        "download",
+        "source",
+        "output-a",
+        "output-b",
+        "artifact-a.tar",
+        "artifact-b.tar",
+        "oci-user",
+    }
+    required = {"workspace.json", "download", "source", "output-a", "output-b"}
+    if not required.issubset(entries) or not set(entries).issubset(allowed):
+        raise PurgeError(f"local-build workspace has missing or extra entries at {directory}")
+    receipt_bytes, _ = planner.regular(
+        entries["workspace.json"], modes={0o600}, maximum=MAX_JSON_SIZE
+    )
+    receipt = _require_keys(
+        _json_without_duplicates(receipt_bytes, "local-build workspace receipt"),
+        {"schema", "kind", "build_uid", "build_gid"},
+        "local-build workspace receipt",
+    )
+    if (
+        not _is_int(receipt["schema"])
+        or receipt["schema"] != BUILD_WORKSPACE_SCHEMA
+        or receipt["kind"] != "ds5bridge_local_build"
+        or not _is_int(receipt["build_uid"])
+        or not 0 <= receipt["build_uid"] <= 0xFFFFFFFF
+        or not _is_int(receipt["build_gid"])
+        or not 0 <= receipt["build_gid"] <= 0xFFFFFFFF
+    ):
+        raise PurgeError(f"unsupported local-build workspace receipt at {directory}")
+
+    download_metadata = planner.directory(entries["download"], modes={0o700})
+    download_entries = planner.entries(entries["download"])
+    if not set(download_entries).issubset({"ds5bridge-kernel-source.tar.zst"}):
+        raise PurgeError(f"local-build download has an unexpected file at {directory}")
+    for path in download_entries.values():
+        planner.regular(path, modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
+    planner.add_directory(entries["download"], download_metadata)
+
+    source_metadata = planner.directory(entries["source"], modes={0o700, 0o555})
+    _walk_root_owned_build_tree(planner, entries["source"])
+    planner.add_directory(entries["source"], source_metadata)
+    _validate_build_output(planner, entries["output-a"])
+    _validate_build_output(planner, entries["output-b"])
+    for name in ("artifact-a.tar", "artifact-b.tar"):
+        if name in entries:
+            planner.regular(entries[name], modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
+
+    if "oci-user" in entries:
+        uid = int(receipt["build_uid"])
+        gid = int(receipt["build_gid"])
+        oci_metadata = planner.directory(entries["oci-user"], owner=uid, modes={0o700})
+        if oci_metadata.st_gid != gid:
+            raise PurgeError(f"local-build OCI storage gid does not match its receipt at {directory}")
+        planner.opaque_trees.append(OpaqueTree(_node(entries["oci-user"], oci_metadata, "opaque"), uid, gid))
+    planner.add_directory(directory, metadata)
+
+
+def _validate_kernel(planner: _Planner, directory: Path) -> None:
+    metadata = planner.directory(directory, modes={0o700, 0o755})
+    entries = planner.entries(directory)
+    if not set(entries).issubset({"state", "cache", "downloads", "builds"}):
+        raise PurgeError(f"kernel state has an unexpected entry at {directory}")
+
+    if "state" in entries:
+        state_metadata = planner.directory(entries["state"], modes={0o700})
+        state_entries = planner.entries(entries["state"])
+        if not set(state_entries).issubset({"state.json", ".state.json.lock"}):
+            raise PurgeError(f"kernel manager state has an unexpected entry at {entries['state']}")
+        if "state.json" in state_entries:
+            contents, _ = planner.regular(
+                state_entries["state.json"], modes={0o600}, maximum=MAX_JSON_SIZE
+            )
+            _validate_kernel_state(_json_without_duplicates(contents, "kernel manager state"))
+            planner.categories.add("kernel_state")
+        if ".state.json.lock" in state_entries:
+            planner.empty_lock(state_entries[".state.json.lock"])
+        planner.add_directory(entries["state"], state_metadata)
+
+    if "cache" in entries:
+        cache_metadata = planner.directory(entries["cache"], modes={0o700})
+        for name, cache_entry in sorted(planner.entries(entries["cache"]).items()):
+            if HEX64_RE.fullmatch(name) is not None:
+                _validate_cache_entry(planner, cache_entry, expected_digest=name)
+            elif INCOMING_RE.fullmatch(name) is not None:
+                _validate_cache_entry(planner, cache_entry, expected_digest=None)
+            else:
+                raise PurgeError(f"unexpected kernel cache entry {cache_entry}")
+        planner.add_directory(entries["cache"], cache_metadata)
+        planner.categories.add("kernel_cache")
+
+    if "downloads" in entries:
+        _validate_downloads(planner, entries["downloads"])
+        planner.categories.add("kernel_downloads")
+
+    if "builds" in entries:
+        builds_metadata = planner.directory(entries["builds"], modes={0o700})
+        for name, workspace in sorted(planner.entries(entries["builds"]).items()):
+            if BUILD_RE.fullmatch(name) is None:
+                raise PurgeError(f"unexpected local-build workspace {workspace}")
+            _validate_build_workspace(planner, workspace)
+        planner.add_directory(entries["builds"], builds_metadata)
+        planner.categories.add("kernel_builds")
+
+    planner.add_directory(directory, metadata)
+
+
+def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
+    """Validate all retained state and return a complete immutable delete plan."""
+
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return None
+    planner = _Planner(root, owner)
+    root_metadata = planner.directory(root, modes={0o700, 0o755})
+    entries = planner.entries(root)
+    allowed = {
+        ".bootstrap.lock",
+        "current",
+        "versions",
+        "settings.json",
+        "lifecycle.json",
+        "kernel",
+    }
+    if not set(entries).issubset(allowed):
+        unexpected = sorted(set(entries) - allowed)
+        raise PurgeError(f"retained state has unexpected entries: {unexpected}")
+
+    if ".bootstrap.lock" in entries:
+        planner.empty_lock(entries[".bootstrap.lock"])
+
+    releases: set[str] = set()
+    if "versions" in entries:
+        versions_metadata = planner.directory(entries["versions"], modes={0o755})
+        for release_id, directory in sorted(planner.entries(entries["versions"]).items()):
+            if HEX64_RE.fullmatch(release_id) is None:
+                raise PurgeError(f"unexpected installed release directory {directory}")
+            _validate_version(planner, directory, release_id)
+            releases.add(release_id)
+        planner.add_directory(entries["versions"], versions_metadata)
+        planner.categories.add("versioned_userspace")
+
+    if "current" in entries:
+        metadata = planner.lstat(entries["current"])
+        if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != owner or metadata.st_nlink != 1:
+            raise PurgeError(f"unsafe current release link at {entries['current']}")
+        target = os.readlink(entries["current"])
+        match = re.fullmatch(r"versions/([0-9a-f]{64})", target)
+        if match is None or match.group(1) not in releases:
+            raise PurgeError(f"current release link has an unsupported target at {entries['current']}")
+        planner.links.append(_node(entries["current"], metadata, "link"))
+
+    if "settings.json" in entries:
+        contents, _ = planner.regular(
+            entries["settings.json"], modes={0o600}, maximum=MAX_SETTINGS_SIZE
+        )
+        _validate_settings(_json_without_duplicates(contents, "settings.json"))
+        planner.categories.add("settings")
+
+    if "lifecycle.json" in entries:
+        contents, _ = planner.regular(
+            entries["lifecycle.json"], modes={0o600}, maximum=MAX_SETTINGS_SIZE
+        )
+        _validate_lifecycle(_json_without_duplicates(contents, "lifecycle.json"))
+        planner.categories.add("lifecycle_settings")
+
+    if "kernel" in entries:
+        _validate_kernel(planner, entries["kernel"])
+
+    planner.add_directory(root, root_metadata)
+    directories = tuple(
+        sorted(planner.directories, key=lambda item: (-len(item.path.parts), str(item.path)))
+    )
+    files = tuple(
+        sorted(
+            planner.files,
+            key=lambda item: (
+                item.path.name == ".bootstrap.lock",
+                -len(item.path.parts),
+                str(item.path),
+            ),
+        )
+    )
+    return PurgePlan(
+        root=root,
+        files=files,
+        links=tuple(sorted(planner.links, key=lambda item: str(item.path))),
+        directories=directories,
+        opaque_trees=tuple(sorted(planner.opaque_trees, key=lambda item: str(item.node.path))),
+        categories=tuple(sorted(planner.categories)),
+    )
+
+
+def _same_node(node: PlannedNode) -> os.stat_result:
+    try:
+        metadata = node.path.lstat()
+    except OSError as error:
+        raise PurgeError(f"planned purge path changed at {node.path}: {error}") from error
+    kind_matches = {
+        "file": stat.S_ISREG(metadata.st_mode),
+        "link": stat.S_ISLNK(metadata.st_mode),
+        "directory": stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode),
+        "opaque": stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode),
+    }.get(node.kind, False)
+    if metadata.st_dev != node.device or metadata.st_ino != node.inode or not kind_matches:
+        raise PurgeError(f"planned purge path was replaced at {node.path}")
+    return metadata
+
+
+def _secure_executable(name: str) -> Path:
+    for directory in (Path("/usr/bin"), Path("/usr/local/bin"), Path("/bin")):
+        candidate = directory / name
+        try:
+            metadata = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISREG(metadata.st_mode)
+            and not stat.S_ISLNK(metadata.st_mode)
+            and metadata.st_uid == 0
+            and not metadata.st_mode & 0o022
+            and metadata.st_mode & 0o111
+        ):
+            return candidate
+        raise PurgeError(f"unsafe required executable {candidate}")
+    raise PurgeError(f"required executable is unavailable: {name}")
+
+
+def _remove_opaque_as_user(tree: OpaqueTree) -> None:
+    metadata = _same_node(tree.node)
+    if metadata.st_uid != tree.uid or metadata.st_gid != tree.gid or _mode(metadata) != 0o700:
+        raise PurgeError(f"local-build OCI storage changed at {tree.node.path}")
+    setpriv = _secure_executable("setpriv")
+    remove = _secure_executable("rm")
+    try:
+        completed = subprocess.run(
+            [
+                str(setpriv),
+                "--reuid",
+                str(tree.uid),
+                "--regid",
+                str(tree.gid),
+                "--clear-groups",
+                "--",
+                str(remove),
+                "--recursive",
+                "--force",
+                "--one-file-system",
+                "--",
+                str(tree.node.path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd="/",
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PurgeError(f"cannot remove local-build OCI storage: {error}") from error
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()
+        raise PurgeError(
+            f"local-build OCI storage cleanup failed ({completed.returncode}): {detail}"
+        )
+    try:
+        tree.node.path.lstat()
+    except FileNotFoundError:
+        return
+    raise PurgeError(f"local-build OCI storage remains at {tree.node.path}")
+
+
+def execute_plan(
+    plan: PurgePlan,
+    opaque_remover: Callable[[OpaqueTree], None] | None = None,
+) -> tuple[str, ...]:
+    """Execute a previously validated plan without any recursive root deletion."""
+
+    remove_opaque = opaque_remover or _remove_opaque_as_user
+    for tree in plan.opaque_trees:
+        remove_opaque(tree)
+    for node in plan.links:
+        _same_node(node)
+        node.path.unlink()
+    for node in plan.files:
+        _same_node(node)
+        node.path.unlink()
+    for node in plan.directories:
+        _same_node(node)
+        try:
+            node.path.rmdir()
+        except OSError as error:
+            raise PurgeError(f"cannot remove validated directory {node.path}: {error}") from error
+    try:
+        descriptor = os.open(
+            plan.root.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except OSError as error:
+        raise PurgeError(f"cannot open purge parent {plan.root.parent}: {error}") from error
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return plan.categories
+
+
+def purge_state(
+    root: Path,
+    owner: int = 0,
+    opaque_remover: Callable[[OpaqueTree], None] | None = None,
+) -> tuple[str, ...]:
+    plan = inspect_state(root, owner)
+    if plan is None:
+        return ()
+    return execute_plan(plan, opaque_remover)
+
+
+def _format_categories(categories: Iterable[str]) -> str:
+    values = tuple(categories)
+    return ",".join(values) if values else "empty"
+
+
+def _path_present(path: Path) -> bool:
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _daemon_accepting(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISSOCK(metadata.st_mode):
+        return False
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(0.2)
+    try:
+        client.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        client.close()
+
+
+def _require_fixed_purge_idle() -> None:
+    integration = tuple(path for path in FIXED_INTEGRATION_PATHS if _path_present(path))
+    if integration:
+        raise PurgeError(
+            "fixed system integration is still installed: "
+            + ", ".join(str(path) for path in integration)
+        )
+    if _daemon_accepting(FIXED_RUNTIME_SOCKET):
+        raise PurgeError("the DS5Bridge daemon is still accepting connections")
+    runtime = tuple(path for path in FIXED_RUNTIME_PATHS if _path_present(path))
+    if runtime:
+        raise PurgeError(
+            "project runtime is not empty: " + ", ".join(str(path) for path in runtime)
+        )
+
+
+def _acquire_fixed_lock(root: Path, owner: int) -> int | None:
+    try:
+        metadata = root.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or stat.S_ISLNK(metadata.st_mode)
+        or metadata.st_uid != owner
+        or _mode(metadata) not in {0o700, 0o755}
+    ):
+        raise PurgeError(f"unsafe retained-state root at {root}")
+    path = root / ".bootstrap.lock"
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as error:
+        raise PurgeError(f"cannot open fixed purge lock {path}: {error}") from error
+    try:
+        lock_metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(lock_metadata.st_mode)
+            or lock_metadata.st_uid != owner
+            or lock_metadata.st_nlink != 1
+            or _mode(lock_metadata) != 0o600
+            or lock_metadata.st_size != 0
+        ):
+            raise PurgeError(f"unsafe fixed purge lock at {path}")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise PurgeError("another DS5Bridge bootstrap or purge operation is running") from error
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def main(arguments: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate or purge fixed DS5Bridge state")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--check", action="store_true")
+    action.add_argument("--purge", action="store_true")
+    options = parser.parse_args(arguments)
+    root = Path("/var/lib/ds5bridge")
+    lock: int | None = None
+    try:
+        if options.purge:
+            _require_fixed_purge_idle()
+            lock = _acquire_fixed_lock(root, 0)
+        plan = inspect_state(root, 0)
+        if plan is None:
+            print("DS5Bridge retained state is absent")
+            return 0
+        if options.purge:
+            categories = execute_plan(plan)
+            print(f"purged DS5Bridge retained state: {_format_categories(categories)}")
+        else:
+            print(f"validated DS5Bridge retained state: {_format_categories(plan.categories)}")
+        return 0
+    except PurgeError as error:
+        print(f"refusing DS5Bridge purge: {error}", file=os.sys.stderr)
+        return 1
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

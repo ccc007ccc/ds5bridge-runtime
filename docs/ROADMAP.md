@@ -107,8 +107,11 @@ the installation, warns that Bluetooth devices will disconnect, restarts
 Bluetooth and the daemon together and waits for its control socket. System
 Remove now requires an empty project runtime, deletes only verified system
 integration, restarts Bluetooth to unload the hook and retains versioned
-userspace, settings and kernel cache. Schema-aware purge and a fresh SteamOS
-acceptance run remain before this gate can close.
+userspace, settings and kernel cache. A separate confirmed schema-aware Purge
+now validates every supported retained-state layout before deleting individual
+entries and refuses unknown schemas, paths, links, owners or modes. Ordinary
+Linux packages and a fresh SteamOS acceptance run remain before this gate can
+close.
 
 - Main-repository CI publishes Decky and ordinary Linux packages.
 - Kernel CI publishes signed per-kernel artifacts and machine-readable index

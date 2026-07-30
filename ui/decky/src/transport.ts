@@ -75,4 +75,5 @@ export const bootstrapAdapter: BootstrapAdapter = {
   install: () => call<[], BootstrapResponse>("bootstrap_install"),
   activate: () => call<[], BootstrapResponse>("bootstrap_activate"),
   remove: () => call<[], BootstrapResponse>("bootstrap_remove"),
+  purge: () => call<[], BootstrapResponse>("bootstrap_purge"),
 };

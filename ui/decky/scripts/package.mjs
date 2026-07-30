@@ -50,7 +50,7 @@ mkdirSync(staging, { recursive: true });
 // Exactly what Decky loads, and nothing else: the bundle, the backend, the
 // manifest. Sources are not shipped because the bundle already inlines them.
 cpSync(join(root, "dist"), join(staging, "dist"), { recursive: true });
-for (const file of ["bootstrap.py", "main.py", "plugin.json", "package.json"]) {
+for (const file of ["bootstrap.py", "purge.py", "main.py", "plugin.json", "package.json"]) {
   cpSync(join(root, file), join(staging, file));
 }
 

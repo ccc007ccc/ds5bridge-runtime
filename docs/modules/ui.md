@@ -201,7 +201,15 @@ audio runtime are all absent. Removal stops the daemon, deletes only the exact
 verified unit/drop-in/enablement/WirePlumber files, reloads systemd and restarts
 Bluetooth so the hook is unloaded. It retains `/var/lib/ds5bridge`, including
 versioned userspace, settings, manager state and verified kernel cache; purge is
-a different operation and is not performed by Remove.
+a different operation and is not performed by Remove. Once system integration,
+the daemon and project runtime are absent, a second independent confirmation
+can invoke the fixed Purge verb. The backend first validates the entire
+supported `/var/lib/ds5bridge` schema tree and exposes any refusal reason; only
+then does it unlink each planned file and remove each planned directory. Unknown
+schemas, extra entries, symbolic/hard links and unsafe owners or modes disable
+the action. A recorded rootless Podman subtree is cleaned as its exact receipt
+uid/gid, while Purge itself never restarts services, touches Bluetooth or
+loads/unloads modules.
 Decky's normal byte-forwarding backend still does not start services on panel
 load, and its unload callback never stops the independent daemon because Decky
 also invokes that callback during plugin updates.

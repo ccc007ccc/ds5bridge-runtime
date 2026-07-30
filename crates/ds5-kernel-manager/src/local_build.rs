@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -328,6 +328,13 @@ impl LocalBuildSource for ReleaseFetcher {
 
 pub trait BuildExecutor {
     fn build_twice(&mut self, request: &BuildRequest<'_>) -> LocalBuildResult<()>;
+
+    fn purge_identity(&self) -> (u32, u32) {
+        (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        )
+    }
 }
 
 pub struct BuildRequest<'a> {
@@ -348,7 +355,7 @@ fn install_local_build_with(
 ) -> LocalBuildResult<CachedBundle> {
     let plan = source.fetch_plan()?;
     let selected = select_target(&plan, target)?.clone();
-    let workspace = BuildWorkspace::create(&paths.work_root)?;
+    let workspace = BuildWorkspace::create(&paths.work_root, executor.purge_identity())?;
     source.fetch_source(&plan, &workspace.download)?;
     let archive = workspace.download.join(&plan.plan.source.archive.file);
     crate::verify_artifact(
@@ -531,8 +538,16 @@ struct BuildWorkspace {
     active: bool,
 }
 
+#[derive(Serialize)]
+struct BuildWorkspaceReceipt {
+    schema: u32,
+    kind: &'static str,
+    build_uid: u32,
+    build_gid: u32,
+}
+
 impl BuildWorkspace {
-    fn create(work_root: &Path) -> LocalBuildResult<Self> {
+    fn create(work_root: &Path, purge_identity: (u32, u32)) -> LocalBuildResult<Self> {
         ensure_private_directory(work_root)?;
         for _ in 0..MAX_BUILD_WORKSPACES {
             let sequence = BUILD_WORKSPACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -549,6 +564,7 @@ impl BuildWorkspace {
                             .create(path)
                             .map_err(|source| io_error(path, source))?;
                     }
+                    write_workspace_receipt(&root, purge_identity)?;
                     return Ok(Self {
                         root,
                         download,
@@ -571,6 +587,27 @@ impl BuildWorkspace {
         self.active = false;
         Ok(())
     }
+}
+
+fn write_workspace_receipt(root: &Path, purge_identity: (u32, u32)) -> LocalBuildResult<()> {
+    let path = root.join("workspace.json");
+    let receipt = BuildWorkspaceReceipt {
+        schema: 1,
+        kind: "ds5bridge_local_build",
+        build_uid: purge_identity.0,
+        build_gid: purge_identity.1,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&receipt)?;
+    bytes.push(b'\n');
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|source| io_error(&path, source))?;
+    file.write_all(&bytes)
+        .map_err(|source| io_error(&path, source))?;
+    file.sync_all().map_err(|source| io_error(&path, source))
 }
 
 impl Drop for BuildWorkspace {
@@ -857,6 +894,10 @@ impl OciBuildExecutor {
 }
 
 impl BuildExecutor for OciBuildExecutor {
+    fn purge_identity(&self) -> (u32, u32) {
+        (self.user.uid, self.user.gid)
+    }
+
     fn build_twice(&mut self, request: &BuildRequest<'_>) -> LocalBuildResult<()> {
         let oci_root = self.prepare_user_storage(request)?;
         let result = (|| {
@@ -2048,6 +2089,35 @@ mod tests {
         let source = extract_source_archive(&compressed, &output, &plan).unwrap();
         assert!(source.join("kernel/bundle.json").is_file());
         assert!(source.join("tools/kernel-builder/Containerfile").is_file());
+    }
+
+    #[test]
+    fn build_workspace_records_the_exact_purge_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let work_root = root.path().join("builds");
+        let workspace = BuildWorkspace::create(&work_root, (1234, 5678)).unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(workspace.root.join("workspace.json")).unwrap())
+                .unwrap();
+
+        assert_eq!(
+            receipt,
+            serde_json::json!({
+                "schema": 1,
+                "kind": "ds5bridge_local_build",
+                "build_uid": 1234,
+                "build_gid": 5678,
+            })
+        );
+        assert_eq!(
+            fs::metadata(workspace.root.join("workspace.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        workspace.cleanup().unwrap();
     }
 
     #[test]

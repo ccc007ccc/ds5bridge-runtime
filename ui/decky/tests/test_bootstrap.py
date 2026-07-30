@@ -529,6 +529,60 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(cache.read_bytes(), b"cache\n")
         self.assertTrue(probe.is_dir())
 
+    def test_purge_is_separate_and_deletes_only_a_fully_validated_state_tree(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        self.fixture.manager().remove()
+        manager = self.fixture.manager()
+
+        status = manager.status()
+        self.assertFalse(status["installed"])
+        self.assertTrue(status["retained_state"])
+        self.assertTrue(status["purge_available"])
+        self.assertEqual(status["purge_blocked_reason"], None)
+        result = manager.purge()
+
+        self.assertTrue(result["purged"])
+        self.assertFalse(result["retained_state"])
+        self.assertFalse(result["purge_available"])
+        self.assertEqual(result["purge_blocked_reason"], "no_retained_state")
+        self.assertFalse(self.fixture.layout.state_root.exists())
+
+    def test_purge_refuses_installed_integration_without_calling_systemctl(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        runner = Runner()
+        manager = self.fixture.manager(runner)
+        manager.install()
+
+        status = manager.status()
+        self.assertFalse(status["purge_available"])
+        self.assertEqual(
+            status["purge_blocked_reason"], "system_integration_present"
+        )
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "system integration"):
+            manager.purge()
+
+        self.assertEqual(runner.events, ["daemon-reload"])
+        self.assertTrue(self.fixture.layout.state_root.is_dir())
+
+    def test_unknown_retained_schema_blocks_purge_before_any_deletion(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        self.fixture.manager().remove()
+        lifecycle = self.fixture.layout.state_root / "lifecycle.json"
+        write_file(lifecycle, b'{"schema":2,"load_policy":"manual"}\n', 0o600)
+        manager = self.fixture.manager()
+
+        status = manager.status()
+        self.assertFalse(status["purge_available"])
+        self.assertEqual(status["purge_blocked_reason"], "retained_state_unsafe")
+        self.assertIn("schema", status["purge_error"])
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "purge refused"):
+            manager.purge()
+
+        self.assertTrue(lifecycle.is_file())
+        self.assertTrue(self.fixture.layout.current.is_symlink())
+
     def test_remove_refuses_runtime_residue_before_systemctl(self) -> None:
         build_package(self.fixture.package, "0.1.0")
         self.fixture.manager().install()

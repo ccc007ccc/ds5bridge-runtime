@@ -646,12 +646,18 @@ describe("the fixed Decky bootstrap", () => {
         remove_available: false,
         remove_blocked_reason: "not_installed",
         runtime_residue: [],
+        integration_residue: [],
+        retained_state: false,
+        retained_data: [],
+        purge_available: false,
+        purge_blocked_reason: "no_retained_state",
       },
       error: null,
       refresh: vi.fn(),
       install: vi.fn(),
       activate: vi.fn(),
       remove: vi.fn(),
+      purge: vi.fn(),
       ...overrides,
     };
   }
@@ -760,6 +766,47 @@ describe("the fixed Decky bootstrap", () => {
     expect(bootstrap.refresh).toHaveBeenCalledOnce();
   });
 
+  it("requires a separate confirmation before permanently purging validated state", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        current_release: "b".repeat(64),
+        retained_state: true,
+        retained_data: ["settings", "versioned_userspace", "kernel_cache"],
+        purge_available: true,
+        purge_blocked_reason: null,
+        removed: true,
+      },
+    });
+    render(<BootstrapMaintenance bootstrap={bootstrap} />);
+
+    fireEvent.click(screen.getByTestId("bootstrap-purge"));
+    expect(bootstrap.purge).not.toHaveBeenCalled();
+    expect(screen.getByText(/settings\.json/i)).toBeTruthy();
+    expect(screen.getByText(/Rootless Podman storage/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("bootstrap-confirm-purge"));
+    expect(bootstrap.purge).toHaveBeenCalledOnce();
+    expect(bootstrap.remove).not.toHaveBeenCalled();
+  });
+
+  it("shows the schema-aware purge refusal without exposing a destructive action", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        retained_state: true,
+        purge_available: false,
+        purge_blocked_reason: "retained_state_unsafe",
+        purge_error: "unsupported kernel manager state schema 6",
+      },
+    });
+    render(<BootstrapMaintenance bootstrap={bootstrap} />);
+
+    expect((screen.getByTestId("bootstrap-purge") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("bootstrap-purge-blocked").textContent).toMatch(/unknown schema/i);
+    expect(screen.getByTestId("bootstrap-purge-error").textContent).toMatch(/schema 6/i);
+  });
+
   it("replaces the generic daemon hint only on Decky's unreachable path", () => {
     const bridge = bridgeFixture();
     bridge.connection = { kind: "unreachable", message: "ENOENT" };
@@ -798,6 +845,7 @@ describe("the fixed Decky bootstrap", () => {
       install: vi.fn(),
       activate: vi.fn(),
       remove: vi.fn(() => removal),
+      purge: vi.fn(),
     };
 
     function Probe() {

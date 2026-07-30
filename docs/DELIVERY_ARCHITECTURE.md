@@ -15,10 +15,10 @@ bootstrap and protected production signing now exist. The embedded production
 key verifies the immutable schema-2 stable index published as
 `kernel-stable-index-0001`. That bootstrap index intentionally has no artifacts:
 the current Stage 7 kernel bundle remains below the Stage 8 product contract and
-is not installable. Local-build orchestration, ordinary Linux packages,
-schema-aware purge and fresh-host acceptance still remain. The progress table
-at the end of this document is part of the architecture: an item is not treated
-as implemented until its acceptance test passes.
+is not installable. Protected local-build orchestration and schema-aware purge
+now exist; ordinary Linux packages and fresh-host acceptance still remain. The
+progress table at the end of this document is part of the architecture: an item
+is not treated as implemented until its acceptance test passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -435,8 +435,27 @@ overwriting concurrent foreign changes, systemd is reloaded again, Bluetooth is
 restarted if it had already been touched, and a previously accepting daemon is
 started again. The immutable versions, `current` link, settings, manager state
 and verified kernel cache below `/var/lib/ds5bridge` are retained. Schema-aware
-purge remains a separate unimplemented action; the Python bootstrap never
-recursively deletes dynamic cache/state.
+Purge is a separate fixed backend verb and separate UI confirmation. It is
+available only after all fixed system integration is absent, the daemon is not
+accepting connections and every project runtime object is gone. Before deleting
+anything, its shared Python helper validates the complete retained tree:
+schema-1 immutable userspace releases and `current` link, settings version 1,
+lifecycle schema 1, kernel-manager state schema 5, cache receipt schema 1,
+bounded download staging and receipt-bearing local-build workspaces. Missing or
+unknown fields/schemas, extra paths, symbolic or hard links, special files and
+unexpected owners or modes block the whole plan. Execution unlinks validated
+files and removes validated directories individually; neither the state root
+nor a recognized root-owned subtree is passed to an unconditional recursive
+delete.
+
+A failed rootless local build can retain provider-owned Podman storage. Each
+new workspace records schema 1 plus the exact build uid/gid in a root-owned
+mode-`0600` receipt before the build starts. Purge treats only the fixed
+`oci-user` child as opaque and invokes the same trusted `setpriv` plus
+`rm --recursive --force --one-file-system -- <exact-path>` boundary used by the
+builder, as that recorded user with supplementary groups cleared. Root never
+recursively deletes this user-owned tree. Purge does not call systemd, restart
+Bluetooth, or load/unload a module.
 
 The service keeps a private `UMask=0077`, while systemd creates and preserves
 `/run/ds5bridge` explicitly as root-owned mode `0755`. The active desktop uid
@@ -457,9 +476,9 @@ Decky uses the same backend uninstall callback while replacing a plugin during
 an update and while actually removing it. That callback therefore closes only
 the socket relay and never removes the independent system service; on a
 graceful Loader update it first lets an in-flight fixed bootstrap publication
-finish. System removal is an explicit confirmed bootstrap action, while purge
-will be a separate schema-aware action. A routine Decky update therefore cannot
-tear down an active game session or delete retained state.
+finish. System removal and schema-aware Purge are separate explicitly confirmed
+bootstrap actions. A routine Decky update therefore cannot tear down an active
+game session or delete retained state.
 
 An AppImage cannot silently install a root service. Its Install button invokes
 the packaged bootstrap through the platform authorization adapter and shows the
@@ -564,7 +583,7 @@ They describe tested code in the repositories, not intent.
 | D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, every attach requires current-boot ownership, and accepted revocations block matching new loads; reboot/reconnect acceptance pending |
 | D12 | Explicit canonical local-build job | done | protected signed source/plan release, exact SteamOS target selection, bounded safe extraction, rootless Podman acquisition plus offline dual build, reproducibility comparison and normal Stage/ABI/vermagic/cache validation tests; the currently published Stage 7 source is deliberately rejected by the Stage 8 consumer |
 | D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-11 component tree; local build and shared Chinese/English two-step first-run actions are wired, while final viewport acceptance remains pending |
-| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation and transactional Remove with retained state/cache, backend fixed verbs and constrained ZIP pass; schema-aware purge and fresh SteamOS acceptance remain |
+| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation, transactional Remove and schema-aware Purge with rootless-workspace UID receipts pass backend/UI/ZIP tests; fresh SteamOS acceptance remains |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | done | separate protected sign/publish environments, qualification-gated candidate path and immutable signed `kernel-stable-index-0001` bootstrap release |

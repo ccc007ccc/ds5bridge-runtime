@@ -5,7 +5,8 @@ method names. The desktop shell's native half does the same job in Rust for the
 same reason: if either side understood the protocol there would be two
 implementations of it, and they would drift. Independently of the daemon socket,
 Decky also exposes fixed argument-free verbs for the bundled, manifest-verified
-bootstrap: status, install, explicit activation and confirmed system removal.
+bootstrap: status, install, explicit activation, confirmed system removal and
+separately confirmed schema-aware state purge.
 Decky's Loader unload callback still never impersonates removal.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
@@ -84,6 +85,19 @@ class Plugin:
                 return {
                     "ok": False,
                     "error_code": "bootstrap_remove_failed",
+                    "error": str(error),
+                }
+        return {"ok": True, "status": status}
+
+    async def bootstrap_purge(self) -> dict:
+        """Purge only a completely validated fixed retained-state tree."""
+        async with self._bootstrap_lock:
+            try:
+                status = await asyncio.to_thread(default_bootstrap().purge)
+            except (BootstrapError, OSError, ValueError) as error:
+                return {
+                    "ok": False,
+                    "error_code": "bootstrap_purge_failed",
                     "error": str(error),
                 }
         return {"ok": True, "status": status}

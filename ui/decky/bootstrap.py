@@ -6,7 +6,9 @@ root-owned immutable version, then publishes fixed systemd/WirePlumber files.
 It deliberately enables the service for the next boot without starting or
 restarting Bluetooth, the bridge daemon, or any kernel module. A separate
 confirmed removal transaction deletes only those fixed system files and retains
-the versioned userspace, settings and kernel manager state.
+the versioned userspace, settings and kernel manager state. An independently
+confirmed purge validates every supported retained-state schema before deleting
+individual planned entries.
 """
 
 from __future__ import annotations
@@ -27,6 +29,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+import purge as state_purge
 
 
 MANIFEST_SCHEMA = 1
@@ -827,6 +831,16 @@ def _runtime_residue(layout: Layout) -> tuple[str, ...]:
     return tuple(str(path) for path in paths if _path_present(path))
 
 
+def _integration_residue(layout: Layout) -> tuple[str, ...]:
+    paths = (
+        layout.service,
+        layout.bluetooth_dropin,
+        layout.service_wants_link,
+        layout.wireplumber_rule,
+    )
+    return tuple(str(path) for path in paths if _path_present(path))
+
+
 def _remove_stale_runtime(layout: Layout, owner: int) -> None:
     directory = layout.runtime_socket.parent
     try:
@@ -958,7 +972,35 @@ class Bootstrap:
         configured = current is not None and self._stable_files_match(current)
         daemon_running = _daemon_accepting(self.layout.runtime_socket)
         runtime_residue = _runtime_residue(self.layout)
-        return {
+        integration_residue = _integration_residue(self.layout)
+        retained_state = _path_present(self.layout.state_root)
+        purge_error: str | None = None
+        retained_data: list[str] = []
+        purge_plan: state_purge.PurgePlan | None = None
+        if retained_state:
+            try:
+                purge_plan = state_purge.inspect_state(
+                    self.layout.state_root, self.owner
+                )
+                if purge_plan is not None:
+                    retained_data = list(purge_plan.categories)
+            except state_purge.PurgeError as error:
+                purge_error = str(error)
+
+        if purge_error is not None:
+            purge_blocked_reason = "retained_state_unsafe"
+        elif not retained_state or purge_plan is None:
+            purge_blocked_reason = "no_retained_state"
+        elif integration_residue:
+            purge_blocked_reason = "system_integration_present"
+        elif daemon_running:
+            purge_blocked_reason = "daemon_running"
+        elif runtime_residue:
+            purge_blocked_reason = "runtime_not_empty"
+        else:
+            purge_blocked_reason = None
+
+        result: dict[str, object] = {
             "schema": 1,
             "package_version": packaged.version,
             "package_release": packaged.release_id,
@@ -976,7 +1018,15 @@ class Bootstrap:
                 else ("not_installed" if not configured else None)
             ),
             "runtime_residue": list(runtime_residue),
+            "integration_residue": list(integration_residue),
+            "retained_state": retained_state,
+            "retained_data": retained_data,
+            "purge_available": purge_blocked_reason is None,
+            "purge_blocked_reason": purge_blocked_reason,
         }
+        if purge_error is not None:
+            result["purge_error"] = purge_error
+        return result
 
     def status(self) -> dict[str, object]:
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
@@ -1138,6 +1188,61 @@ class Bootstrap:
                         "retained_state": True,
                         "activation_required": False,
                         "activation_reason": "system_integration_removed",
+                    }
+                )
+                return result
+            finally:
+                os.close(lock_fd)
+
+    def purge(self) -> dict[str, object]:
+        """Delete only a completely validated retained-state tree."""
+
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        with _open_payload(self.layout, self.owner, self.architecture) as payload:
+            try:
+                self.layout.state_root.lstat()
+            except FileNotFoundError as error:
+                raise BootstrapError("there is no retained DS5Bridge state to purge") from error
+            _validate_safe_directory(self.layout.state_root, self.owner)
+            lock_fd = self._install_lock()
+            try:
+                integration = _integration_residue(self.layout)
+                if integration:
+                    raise BootstrapError(
+                        "remove DS5Bridge system integration before purge: "
+                        + ", ".join(integration)
+                    )
+                if _daemon_accepting(self.layout.runtime_socket):
+                    raise BootstrapError("stop the DS5Bridge daemon before purge")
+                residue = _runtime_residue(self.layout)
+                if residue:
+                    raise BootstrapError(
+                        "unload the owned kernel bundle before purge: "
+                        + ", ".join(residue)
+                    )
+                try:
+                    plan = state_purge.inspect_state(
+                        self.layout.state_root, self.owner
+                    )
+                    if plan is None:
+                        raise BootstrapError(
+                            "there is no retained DS5Bridge state to purge"
+                        )
+                    removed_categories = state_purge.execute_plan(plan)
+                except state_purge.PurgeError as error:
+                    raise BootstrapError(f"retained-state purge refused: {error}") from error
+
+                result = self._status_with_payload(payload.manifest)
+                result.update(
+                    {
+                        "purged": True,
+                        "retained_state": False,
+                        "retained_data": [],
+                        "purged_data": list(removed_categories),
+                        "activation_required": False,
+                        "activation_reason": "retained_state_purged",
                     }
                 )
                 return result
