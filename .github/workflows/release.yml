@@ -257,6 +257,9 @@ jobs:
       contents: write
       id-token: write
     steps:
+      - name: Check out release notes
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
       - name: Download Decky ZIP
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -303,28 +306,12 @@ jobs:
           subject-path: dist/release/*
 
       - name: Write bilingual preview notes
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          cat >dist/RELEASE_NOTES.md <<EOF
-          ## Preview release / 预览版
-
-          SteamOS + Decky users should download **ds5bridge-decky-${VERSION}.zip**. Do not download GitHub's automatic “Source code” archives as the plugin.
-
-          SteamOS + Decky 用户请下载 **ds5bridge-decky-${VERSION}.zip**。不要把 GitHub 自动生成的 “Source code” 压缩包当作插件。
-
-          The deb, RPM and Arch files contain ordinary Linux userspace only. Every published asset is covered by SHA256SUMS and GitHub build provenance. No main-repository asset contains a kernel module.
-
-          deb、RPM 和 Arch 文件只包含普通 Linux 用户态组件。所有发布附件都有 SHA256SUMS 和 GitHub 构建来源证明；主仓库附件不包含内核模块。
-
-          **Current limitation / 当前限制:** the signed stable kernel index has no prebuilt module entry, and the currently published local-build source is Stage 7 while this userspace requires Stage 8. This release can validate download, plugin bootstrap and package installation on a clean machine, but the bridge remains blocked until an accepted Stage 8 kernel source or artifact is published. Installation itself does not restart Bluetooth, start the daemon or load a module.
-
-          **当前限制：**签名稳定内核索引没有预编译模块条目，而当前发布的本地构建源码是 Stage 7，本用户态要求 Stage 8。这个版本可以在干净系统验证下载、插件引导和安装包流程，但在发布可接受的 Stage 8 内核源码或产物前，桥接功能会保持阻止状态。安装本身不会重启蓝牙、启动服务或加载模块。
-
-          Documentation / 文档: https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/docs/RELEASES.md
-          EOF
+          notes=".github/release-notes/${GITHUB_REF_NAME}.md"
+          test -f "${notes}"
+          cp "${notes}" dist/RELEASE_NOTES.md
 
       - name: Publish immutable GitHub prerelease
         env:
