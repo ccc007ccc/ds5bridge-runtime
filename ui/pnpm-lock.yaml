@@ -6,14 +6,7 @@ settings:
 
 importers:
 
-  .:
-    devDependencies:
-      typescript:
-        specifier: ^5.7.2
-        version: 5.9.3
-      vitest:
-        specifier: ^3.0.5
-        version: 3.2.7(jsdom@26.1.0)
+  .: {}
 
   components:
     dependencies:
@@ -76,9 +69,6 @@ importers:
       '@decky/ui':
         specifier: ^4.7.2
         version: 4.12.0
-      '@rollup/plugin-json':
-        specifier: ^6.1.0
-        version: 6.1.0(rollup@4.62.2)
       '@types/react':
         specifier: ^19.0.0
         version: 19.2.17
@@ -94,9 +84,6 @@ importers:
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
-      vitest:
-        specifier: ^3.0.5
-        version: 3.2.7(jsdom@26.1.0)
 
   desktop:
     dependencies:
@@ -134,9 +121,6 @@ importers:
       vite:
         specifier: ^6.0.7
         version: 6.4.3
-      vitest:
-        specifier: ^3.0.5
-        version: 3.2.7(jsdom@26.1.0)
 
 packages:
 

@@ -1,12 +1,11 @@
 {
   "name": "@ds5bridge/desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
     "build": "vite build",
     "bundle": "tauri build"
   },
@@ -23,7 +22,6 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.2",
-    "vite": "^6.0.7",
-    "vitest": "^3.0.5"
+    "vite": "^6.0.7"
   }
 }

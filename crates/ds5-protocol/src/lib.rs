@@ -170,7 +170,7 @@ pub mod output {
     /// send.
     ///
     /// It is kept as a named id because the layout is documented in
-    /// `docs/modules/protocol.md` and a capture may contain one, but there is
+    /// `docs/PROTOCOL.md` and a capture may contain one, but there is
     /// no builder: `0x39` carries twice the audio for the same three baseband
     /// slots, and the firmware's own `0x36` sender is marked `unused` with no
     /// call sites. It was retained here for a while as "an MTU fallback",
@@ -977,8 +977,8 @@ mod tests {
     #[test]
     fn microphone_socket_paths_are_scoped_and_sanitised() {
         assert_eq!(
-            microphone_socket_path("7C:66:EF:4C:62:97").as_deref(),
-            Some("/run/ds5bridge/mic-7c_66_ef_4c_62_97.sock")
+            microphone_socket_path("00:11:22:33:44:55").as_deref(),
+            Some("/run/ds5bridge/mic-00_11_22_33_44_55.sock")
         );
         assert!(microphone_socket_path("../../tmp/escape").is_none());
         assert!(microphone_socket_path("7c:66:ef:4c:62").is_none());

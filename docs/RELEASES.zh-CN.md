@@ -15,8 +15,8 @@ GitHub 自动生成的 “Source code” 压缩包当作 Decky 插件。
 | Fedora 或其他兼容 RPM 的 x86_64 系统 | `ds5bridge-VERSION-1.x86_64.rpm` |
 | Arch Linux x86_64 | `ds5bridge-VERSION-1-x86_64.pkg.tar.zst` |
 
-SteamOS 是主要目标。普通 Linux 包已经通过可复现构建和包契约测试，但
-Debian、Fedora 和 Arch 还没有完成真实硬件资格测试。
+SteamOS 是主要目标。普通 Linux 包已经通过可复现构建和包契约测试，但没有在
+Debian/Ubuntu、Fedora/RPM 或 Arch 宿主上做安装、运行或硬件测试。
 
 ## SteamOS 预览版安装
 
@@ -30,7 +30,7 @@ Debian、Fedora 和 Arch 还没有完成真实硬件资格测试。
 5. 等可接受的 Stage 8 源码或产物发布后，**激活**仍需要单独确认。它会重启
    蓝牙，因此会先断开所有蓝牙设备，然后启动 DS5Bridge。
 
-首个版本是“安装器/安装包 Preview”，不是可工作的桥接发布。它用于从 GitHub
+这些版本是“安装器/安装包 Preview”，不是可工作的桥接发布。它们用于从 GitHub
 干净下载后验证 Decky 引导、安装包安装和卸载流程，同时不会假装内核门槛已经
 完成。
 

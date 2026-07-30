@@ -1,0 +1,159 @@
+# 架构
+
+[English](ARCHITECTURE.md)
+
+DS5Bridge 只有一个生产后端，不保留功能较弱的回退路径：
+
+```text
+蓝牙 DualSense
+  -> BlueZ + ds5-uhid-hook
+  -> 隐藏的 hook HID 入口
+  -> ds5bridged NativeSession
+  -> ds5bridge_vhci + ConfigFS + FunctionFS HID + UAC1
+  -> 一个 Sony 054c:0ce6 USB 父设备
+       -> hid-playstation
+       -> snd-usb-audio + Sony UCM
+```
+
+hook 的 UHID 设备只是内部蓝牙入口。游戏和桌面音频客户端只能看到原生 USB
+复合设备。项目 WirePlumber 规则只处理 DS5Bridge 声卡，保留 Linux 的扬声器/
+耳机便利路由，同时避免 Windows USB Container 接口把它们误当成额外渲染端点。
+
+## 仓库和内核边界
+
+主仓库负责蓝牙 hook、报告转换、claim/reconnect、FunctionFS HID、ConfigFS
+组合、Opus/音频、daemon、控制协议、UI、普通 Linux 包，以及内核 bundle 的
+选择、下载和本地构建编排。
+
+独立 `ds5bridge-kernel` 仓库负责 `ds5bridge_vhci`、
+`ds5bridge_gadget`、固定构建器、目标矩阵、资格测试和签名发布。普通包不包含
+`.ko`。内核模块只提供虚拟高速 HCD/UDC、调度与项目 UAC function；蓝牙策略、
+USB 描述符、Feature、Opus 和手柄逻辑留在用户态。
+
+模块不进入启动关键路径。完整 `uname -r`、vermagic、架构、ABI 和 manifest
+必须精确匹配；失败时桥接不可用，不切换到旧后端。
+
+## 原生会话启动
+
+启动顺序保证不公开半成品 Sony 设备：
+
+1. 发现且只发现一只 hook 的蓝牙 DualSense。
+2. 安装地址级临时 udev claim，只回收它的 hook HID 子节点，不断开蓝牙。
+3. 获取原生 ownership lock，只恢复携带精确项目 marker 的对象。
+4. 读取并校验必需 Feature；硬件/固件/校准不变，只派生公开配对 MAC。
+5. 创建 ConfigFS 复合设备、打开 FunctionFS HID，并在 `connect_ready=0`
+   时绑定项目 UDC。
+6. 等待内部 ALSA PCM，启动全部必需音频、codec 和输出 worker。
+7. 最后写入 `connect_ready=1`，此时才向主机公开 `054c:0ce6`。
+
+第 7 步前任一失败都反向清理。首次启动失败会归还 claim；活动重连失败保留已有
+claim，避免 Steam 在下一次重试前抢到新的隐藏节点。
+
+## 数据路径
+
+### 输入
+
+hook 生成精确 64 字节有线格式输入。蓝牙 reader 与内核各使用四项、丢最旧的
+有界队列，保留成对 burst 顺序且不制造无界延迟。用户态不做固定轮询；250/500
+Hz 模式重复最新状态，realtime 只转发新状态并对空轮询 NAK。
+
+### 输出
+
+FunctionFS EP0 和 interrupt OUT 都接受原生有线输出，交给唯一 transmitter。
+它独占蓝牙序列号、持久 set-state、麦克风握手和音频计数。交互状态优先；过期
+音频丢弃，不能延迟扳机或震动。
+
+### 音频和触觉
+
+USB 四声道 S16LE/48 kHz 中，前 L/R 是普通音频，后 L/R 是两路触觉。engine
+把 512 个 host frame 转为一个 Opus frame 和一个 64 字节触觉块，两个 frame
+通过 `0x39` 发送。
+
+hook 从地址级 Unix datagram 侧信道转发私有 `0x31` 麦克风 Opus。engine
+解码为 mono，复制到原生双声道 UAC capture，并通过有界低延迟 buffer 写入内部
+ALSA playback。
+
+内部 mixer 镜像 UAC mute/volume。mute 在 PCM 边界执行；在真实映射完成前不把
+UAC dB 再乘一次 PCM。项目校准独立、默认 unity。扬声器/耳机、内置/耳麦输入
+可跟随插孔或被强制选择，音频与 HD 触觉开关独立。
+
+## 所有权和关闭
+
+`Supervisor` 拥有可重连 claim，`NativeSession` 拥有 gadget、FunctionFS、
+ALSA 和 worker。阻塞启动/停止不在 phase lock 内执行。
+
+意外断连或必需 worker 失败会拆除 USB，但为自然重连保留 standing claim；
+显式停止先拆 USB 再归还手柄。运行对象只在 ConfigFS/`/run`。持久偏好只有
+`/var/lib/ds5bridge/settings.json`，版本化、私有并原子替换。
+
+teardown 若不能证明 USB/ALSA 对象消失，就进入 `blocked` 并停止自动 attach。
+显式 retry 必须先通过 ownership-aware recovery，绝不在不确定对象上再创建第二
+个复合设备。
+
+可选 idle disconnect 默认关闭，只观察按键、摇杆、扳机和有效触点，不把 sensor
+或 sequence noise 当作活动。到期时只请求 BlueZ 断开当前精确手柄，不 suspend
+宿主也不主动重连；standing claim 允许用户按 PS 键自然重连。
+
+## 线程与优先级
+
+| Worker | 唯一所有权 |
+| --- | --- |
+| Bluetooth input | 手柄读句柄与最新输入 |
+| FunctionFS input/control/output | 对应 USB HID 端点 |
+| ALSA workers | 内部 PCM 与 mixer |
+| audio engine | Opus 与声道校准 |
+| transmitter | 唯一蓝牙写入与全部输出状态 |
+
+优先级依次是 USB control/input、扳机和状态输出、触觉、扬声器、麦克风。所有
+阻塞操作都有有界 shutdown；FunctionFS data endpoint 使用 native AIO，在超时
+时取消并回收精确 USB request，不把未实现的 endpoint `poll()` 当作完成信号。
+蓝牙输入按真实到达速率转发。
+
+## 进程与权限边界
+
+`ds5bridged` 是长期 root 服务，拥有 hook、USB 拓扑和内核生命周期。Decky
+backend 因 manifest 的 `root` flag 也以 root 运行，但只作为控制/bootstrap
+客户端。Decky 更新和卸载都会停止插件进程，所以长期服务不能依赖插件进程存活。
+
+桌面 Tauri shell 是非特权进程。两个前端使用同一个版本化、逐行 Unix socket
+协议；所有授权、所有权和状态校验都在 daemon 内，UI 按钮不是信任边界。
+
+bootstrap 只提供固定的 install/activate/remove/purge/status 动词，不接受 shell
+片段或任意路径。安装写入不可变版本并原子发布集成；激活单独确认；remove 保留
+设置和内核状态；purge 先验证 retained-state schema，再逐项删除。
+
+## 内核获取与回滚
+
+内嵌 consumer contract 固定仓库、schema、公钥、bundle 名、描述符 revision、
+模块 ABI、加载顺序和最低产品 Stage。
+
+```text
+请求桥接
+  -> 识别发行版和精确内核目标
+  -> 验证缓存或签名稳定索引
+  -> 选择完整 uname -r + 架构
+  -> 验证 manifest、签名、hash、ELF 和依赖
+  -> 没有产物时提供已签名源码的规范本地双构建
+  -> 记录 pending
+  -> 固定顺序加载并做健康检查
+       成功：记录 ownership 与 last-known-good
+       失败：反向卸载并隔离精确 manifest
+```
+
+缓存与状态位于 `/var/lib/ds5bridge/kernel`。未知 schema fail-closed。跨重启
+遗留 pending 会隔离精确 manifest，避免无限重试可能崩溃的 bundle。稳定索引按
+完整架构和内核版本 append-only，撤销通过新的签名索引表达。
+
+SteamOS 是主要 provider。Debian/Ubuntu、RPM、Arch 共用 probe 和包契约，但包
+级逻辑通过不代表运行或硬件支持。
+
+## 必需验收
+
+晋级需要全部满足：
+
+- Rust/UI/打包门禁；
+- 精确目标内核上的 HID、四声道 OUT、双声道 IN 和负载 teardown；
+- 重复启动/停止后 HID、ALSA、UCM、PipeWire、KDE 对象不累积；
+- `hid-playstation` 可见真实 Feature 和硬件信息；
+- 游戏/Proton/直接访问工具无需项目补丁；
+- 人工确认输入延迟、扳机、触觉、扬声器、耳机路由和麦克风质量。

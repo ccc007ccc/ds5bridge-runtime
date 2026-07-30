@@ -16,8 +16,8 @@ use GitHub's automatic “Source code” archives as a Decky plugin.
 | Arch Linux x86_64 | `ds5bridge-VERSION-1-x86_64.pkg.tar.zst` |
 
 SteamOS is the primary target. The ordinary Linux packages pass reproducible
-package-contract tests, but Debian, Fedora and Arch have not completed hardware
-qualification.
+package-contract tests, but they have not been installed, run or hardware-tested
+on Debian/Ubuntu, Fedora/RPM or Arch hosts.
 
 ## SteamOS preview installation
 
@@ -33,9 +33,9 @@ qualification.
    be a separate confirmation. It restarts Bluetooth and therefore disconnects
    every Bluetooth device before starting DS5Bridge.
 
-This first release is an installer/package Preview, not an operational bridge
-release. It exists so a clean GitHub download, Decky bootstrap, package install
-and removal can be tested without pretending the kernel gate is complete.
+These releases are installer/package Previews, not operational bridge releases.
+They exist so a clean GitHub download, Decky bootstrap, package install and
+removal can be tested without pretending the kernel gate is complete.
 
 ## Ordinary Linux installation
 

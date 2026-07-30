@@ -11,7 +11,7 @@ Decky's Loader unload callback still never impersonates removal.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
 is never started implicitly on panel load; only the separately confirmed fixed
-activation verb may restart it -- see `docs/modules/ui.md` for why.
+activation verb may restart it -- see `docs/ARCHITECTURE.md` for why.
 """
 
 import asyncio

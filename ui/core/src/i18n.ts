@@ -69,7 +69,7 @@ function lookup(source: unknown, path: string): string | undefined {
  * `state.label.bridged` is obviously broken, whereas a blank space looks like a
  * value that happens to be empty and can survive for months.
  */
-export function translate(
+function translate(
   key: string,
   values?: Record<string, string | number>,
 ): string {

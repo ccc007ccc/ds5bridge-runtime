@@ -327,7 +327,7 @@ mod tests {
         let mut report = vec![0u8; length];
         report[0] = id;
         if id == feature::PAIRING_INFO {
-            report[1..7].copy_from_slice(&[0x97, 0x62, 0x4c, 0xef, 0x66, 0x7c]);
+            report[1..7].copy_from_slice(&[0x55, 0x44, 0x33, 0x22, 0x11, 0x00]);
         }
         report
     }
@@ -343,8 +343,8 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(features.real_mac(), "7c:66:ef:4c:62:97");
-        assert_eq!(features.virtual_mac(), "7e:66:ef:4c:62:97");
+        assert_eq!(features.real_mac(), "00:11:22:33:44:55");
+        assert_eq!(features.virtual_mac(), "02:11:22:33:44:55");
         assert_eq!(features.unavailable().get(&0x0a).unwrap(), "unsupported");
         assert!(features.feature(0x0a).is_none());
         assert_eq!(
@@ -353,9 +353,9 @@ mod tests {
         );
         assert_eq!(
             features.feature(0x09).unwrap()[1..6],
-            [0x97, 0x62, 0x4c, 0xef, 0x66]
+            [0x55, 0x44, 0x33, 0x22, 0x11]
         );
-        assert_eq!(features.feature(0x09).unwrap()[6], 0x7e);
+        assert_eq!(features.feature(0x09).unwrap()[6], 0x02);
     }
 
     #[test]
@@ -398,8 +398,8 @@ mod tests {
 
     #[test]
     fn uevent_parser_requires_an_exact_key() {
-        let text = "HID_UNIQ_EXTRA=wrong\nHID_UNIQ=7c:66:ef:4c:62:97\n";
-        assert_eq!(uevent_value(text, "HID_UNIQ"), Some("7c:66:ef:4c:62:97"));
+        let text = "HID_UNIQ_EXTRA=wrong\nHID_UNIQ=00:11:22:33:44:55\n";
+        assert_eq!(uevent_value(text, "HID_UNIQ"), Some("00:11:22:33:44:55"));
     }
 
     #[test]

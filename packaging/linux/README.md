@@ -1,5 +1,7 @@
 # Ordinary Linux packages
 
+[简体中文](README.zh-CN.md)
+
 DS5Bridge builds one x86_64 userspace payload as Debian, RPM and Arch package
 formats. These packages are currently package-contract artifacts, not a claim
 that Debian, Fedora or Arch has passed end-to-end hardware qualification. CI

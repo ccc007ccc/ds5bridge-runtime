@@ -1,0 +1,23 @@
+# Documentation
+
+[简体中文](README.zh-CN.md)
+
+These files are the canonical DS5Bridge documentation. Historical designs and
+per-module notes live in Git history; current behavior should be described
+here, not in a second competing document.
+
+| Document | Purpose |
+| --- | --- |
+| [Product contract](SPEC.md) | Required behavior, safety properties and completion criteria |
+| [Architecture](ARCHITECTURE.md) | Repository, process, data, trust and ownership boundaries |
+| [Bluetooth protocol](PROTOCOL.md) | Private report framing, pacing, CRC and audio transport |
+| [Native USB baseline](NATIVE_USB_BASELINE.md) | Measured wired DualSense identity and descriptors |
+| [Installation](INSTALLATION.md) | Decky and ordinary Linux install, activation, remove and purge |
+| [Development](DEVELOPMENT.md) | SteamOS-safe build, test and diagnostic workflow |
+| [Releases](RELEASES.md) | Download names, checksums, provenance and release scope |
+| [Roadmap](ROADMAP.md) | Verified state and remaining acceptance gates |
+
+Kernel-module implementation, exact-target builders and signing operations are
+documented in the separate
+[`ds5bridge-kernel`](https://github.com/ccc007ccc/ds5bridge-kernel)
+repository.

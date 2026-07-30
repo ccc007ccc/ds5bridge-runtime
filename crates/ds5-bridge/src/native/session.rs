@@ -1212,8 +1212,8 @@ mod tests {
 
     #[test]
     fn one_controller_is_selected_without_rewriting_its_address() {
-        let selected = exactly_one(vec![controller("7c:66:ef:4c:62:97")]).unwrap();
-        assert_eq!(selected.address, "7c:66:ef:4c:62:97");
+        let selected = exactly_one(vec![controller("00:11:22:33:44:55")]).unwrap();
+        assert_eq!(selected.address, "00:11:22:33:44:55");
     }
 
     fn neutral_input() -> [u8; WIRED_INPUT_LENGTH] {

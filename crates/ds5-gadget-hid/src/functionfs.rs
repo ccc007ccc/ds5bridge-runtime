@@ -26,6 +26,216 @@ const EVENT_SETUP: u8 = 4;
 const EVENT_SUSPEND: u8 = 5;
 const EVENT_RESUME: u8 = 6;
 const USB_DIRECTION_IN: u8 = 0x80;
+const IOCB_CMD_PREAD: u16 = 0;
+const IOCB_CMD_PWRITE: u16 = 1;
+
+type AioContextId = libc::c_ulong;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct AioEvent {
+    data: u64,
+    object: u64,
+    result: i64,
+    result2: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CancelOutcome {
+    Cancelled(AioEvent),
+    CompletionWon(AioEvent),
+}
+
+/// One native-Linux AIO queue for one FunctionFS endpoint.
+///
+/// FunctionFS has no endpoint `.poll` implementation. Its synchronous
+/// read/write path therefore cannot be given a completion timeout with
+/// `poll(2)`: after `usb_ep_queue()` it waits until the host or an endpoint
+/// disable completes the request. The kernel's asynchronous path installs
+/// `ffs_aio_cancel`, which dequeues that exact USB request. Native AIO is used
+/// directly here so a timeout owns and reaps the cancellation before the
+/// borrowed report buffer can leave scope.
+#[derive(Debug)]
+struct AioContext {
+    id: AioContextId,
+}
+
+impl AioContext {
+    fn new() -> io::Result<Self> {
+        let mut id = 0;
+        // Safety: io_setup writes one context identifier to a valid pointer.
+        let result = unsafe { libc::syscall(libc::SYS_io_setup, 1u32, &mut id) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { id })
+    }
+
+    fn transfer(
+        &self,
+        fd: RawFd,
+        opcode: u16,
+        buffer: *mut u8,
+        length: usize,
+        timeout: Duration,
+    ) -> io::Result<Option<usize>> {
+        // Safety: all-zero is the kernel ABI's documented empty iocb. Every
+        // field used by PREAD/PWRITE is initialized below before submission.
+        let mut request: libc::iocb = unsafe { std::mem::zeroed() };
+        request.aio_lio_opcode = opcode;
+        request.aio_fildes = fd.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "negative endpoint descriptor")
+        })?;
+        request.aio_buf = buffer as usize as u64;
+        request.aio_nbytes = length as u64;
+        request.aio_offset = 0;
+
+        let mut request_pointer = &mut request as *mut libc::iocb;
+        // Safety: the context is live, the iocb pointer array contains one
+        // initialized request, and request plus its borrowed buffer remain in
+        // scope until completion or a fully reaped cancellation below.
+        let submitted = unsafe {
+            libc::syscall(
+                libc::SYS_io_submit,
+                self.id,
+                1 as libc::c_long,
+                &mut request_pointer,
+            )
+        };
+        if submitted < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if submitted != 1 {
+            return Err(io::Error::other(format!(
+                "io_submit accepted {submitted} of 1 endpoint request"
+            )));
+        }
+
+        match self.get_event(Some(timeout)) {
+            Ok(Some(event)) => Self::event_result(event).map(Some),
+            Ok(None) => self.finish_wait(&mut request, None),
+            Err(wait_error) => self.finish_wait(&mut request, Some(wait_error)),
+        }
+    }
+
+    fn finish_wait(
+        &self,
+        request: &mut libc::iocb,
+        wait_error: Option<io::Error>,
+    ) -> io::Result<Option<usize>> {
+        match self.cancel_and_reap(request)? {
+            CancelOutcome::Cancelled(_event) => {
+                // The cancellation completion is intentionally discarded, but
+                // it still has to be reaped before the borrowed buffer returns.
+                match wait_error {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                }
+            }
+            CancelOutcome::CompletionWon(event) => Self::event_result(event).map(Some),
+        }
+    }
+
+    fn get_event(&self, timeout: Option<Duration>) -> io::Result<Option<AioEvent>> {
+        let mut event = AioEvent::default();
+        let mut timespec = timeout.map(duration_to_timespec);
+        let timeout_pointer = timespec
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |value| value as *mut libc::timespec);
+        // Safety: the context is live, event has space for one result and the
+        // optional timespec remains valid for the syscall.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_io_getevents,
+                self.id,
+                1 as libc::c_long,
+                1 as libc::c_long,
+                &mut event,
+                timeout_pointer,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match result {
+            0 => Ok(None),
+            1 => Ok(Some(event)),
+            actual => Err(io::Error::other(format!(
+                "io_getevents returned {actual} events for a one-event queue"
+            ))),
+        }
+    }
+
+    fn cancel_and_reap(&self, request: &mut libc::iocb) -> io::Result<CancelOutcome> {
+        let mut event = AioEvent::default();
+        // Safety: request is the exact live iocb submitted to this context and
+        // FunctionFS's cancel callback synchronously dequeues its USB request.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_io_cancel,
+                self.id,
+                request as *mut libc::iocb,
+                &mut event,
+            )
+        };
+        if result == 0 {
+            // Older Linux AIO implementations returned the cancelled event
+            // directly instead of queueing it.
+            return Ok(CancelOutcome::Cancelled(event));
+        }
+
+        let cancel_error = io::Error::last_os_error();
+        // Current Linux reports a successfully initiated asynchronous cancel
+        // as EINPROGRESS and posts its completion to the AIO ring. Any other
+        // result means completion won the lookup/cancel race (or cancellation
+        // was unavailable), so the reaped event remains the authoritative I/O
+        // result instead of being misreported as a timeout.
+        let event = match self.reap_event() {
+            Ok(event) => event,
+            Err(_) => return Err(cancel_error),
+        };
+        if cancel_error.raw_os_error() == Some(libc::EINPROGRESS) {
+            Ok(CancelOutcome::Cancelled(event))
+        } else {
+            Ok(CancelOutcome::CompletionWon(event))
+        }
+    }
+
+    fn reap_event(&self) -> io::Result<AioEvent> {
+        loop {
+            match self.get_event(None) {
+                Ok(Some(event)) => return Ok(event),
+                Ok(None) => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn event_result(event: AioEvent) -> io::Result<usize> {
+        if event.result < 0 {
+            let errno = i32::try_from(-event.result).unwrap_or(libc::EIO);
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        usize::try_from(event.result)
+            .map_err(|_| io::Error::other("endpoint result does not fit usize"))
+    }
+}
+
+impl Drop for AioContext {
+    fn drop(&mut self) {
+        // Safety: endpoint methods never return with an outstanding request,
+        // so destroying this live context cannot outlive a borrowed buffer.
+        let _ = unsafe { libc::syscall(libc::SYS_io_destroy, self.id) };
+    }
+}
+
+fn duration_to_timespec(duration: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: duration.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: duration.subsec_nanos().into(),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -310,6 +520,7 @@ impl FunctionFsHid {
 pub struct FunctionFsInput {
     file: File,
     path: PathBuf,
+    aio: AioContext,
 }
 
 impl FunctionFsInput {
@@ -322,10 +533,12 @@ impl FunctionFsInput {
                 path: path.to_owned(),
                 source,
             })?;
-        Ok(Self {
-            file,
-            path: path.to_owned(),
-        })
+        Self::from_file(file, path.to_owned())
+    }
+
+    fn from_file(file: File, path: PathBuf) -> Result<Self> {
+        let aio = AioContext::new().map_err(map_endpoint_error)?;
+        Ok(Self { file, path, aio })
     }
 
     pub fn path(&self) -> &Path {
@@ -354,37 +567,19 @@ impl FunctionFsInput {
             });
         }
 
-        let mut watch = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // Safety: one initialized pollfd remains valid for the call.
-        let result = unsafe { libc::poll(&mut watch, 1, milliseconds) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(None);
-            }
-            return Err(map_endpoint_error(error));
-        }
-        if result == 0 {
-            return Ok(None);
-        }
-        if watch.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(Error::Disconnected);
-        }
-        if watch.revents & libc::POLLOUT == 0 {
-            return Ok(None);
-        }
-
-        match self.file.write(report) {
-            Ok(actual) if actual == report.len() => Ok(Some(())),
-            Ok(actual) => Err(Error::ShortWrite {
+        match self.aio.transfer(
+            self.file.as_raw_fd(),
+            IOCB_CMD_PWRITE,
+            report.as_ptr().cast_mut(),
+            report.len(),
+            timeout,
+        ) {
+            Ok(Some(actual)) if actual == report.len() => Ok(Some(())),
+            Ok(Some(actual)) => Err(Error::ShortWrite {
                 expected: report.len(),
                 actual,
             }),
+            Ok(None) => Ok(None),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -402,6 +597,7 @@ impl FunctionFsInput {
 pub struct FunctionFsOutput {
     file: File,
     path: PathBuf,
+    aio: AioContext,
 }
 
 impl FunctionFsOutput {
@@ -414,10 +610,12 @@ impl FunctionFsOutput {
                 path: path.to_owned(),
                 source,
             })?;
-        Ok(Self {
-            file,
-            path: path.to_owned(),
-        })
+        Self::from_file(file, path.to_owned())
+    }
+
+    fn from_file(file: File, path: PathBuf) -> Result<Self> {
+        let aio = AioContext::new().map_err(map_endpoint_error)?;
+        Ok(Self { file, path, aio })
     }
 
     pub fn path(&self) -> &Path {
@@ -433,34 +631,16 @@ impl FunctionFsOutput {
         buffer: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<usize>> {
-        let mut watch = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let milliseconds = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // Safety: one initialized pollfd remains valid for the call.
-        let result = unsafe { libc::poll(&mut watch, 1, milliseconds) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(None);
-            }
-            return Err(map_endpoint_error(error));
-        }
-        if result == 0 {
-            return Ok(None);
-        }
-        if watch.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(Error::Disconnected);
-        }
-        if watch.revents & libc::POLLIN == 0 {
-            return Ok(None);
-        }
-
-        match self.file.read(buffer) {
-            Ok(0) => Err(Error::Disconnected),
-            Ok(length) => Ok(Some(length)),
+        match self.aio.transfer(
+            self.file.as_raw_fd(),
+            IOCB_CMD_PREAD,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            timeout,
+        ) {
+            Ok(Some(0)) => Err(Error::Disconnected),
+            Ok(Some(length)) => Ok(Some(length)),
+            Ok(None) => Ok(None),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -624,10 +804,7 @@ mod tests {
     #[test]
     fn oversized_interrupt_input_fails_before_io() {
         let file = File::open("/dev/null").unwrap();
-        let mut input = FunctionFsInput {
-            file,
-            path: PathBuf::from("/dev/null"),
-        };
+        let mut input = FunctionFsInput::from_file(file, PathBuf::from("/dev/null")).unwrap();
         assert!(matches!(
             input.write_report(&[0; 65]),
             Err(Error::ReportTooLong { length: 65 })
@@ -644,10 +821,8 @@ mod tests {
         // Safety: ownership of this descriptor moves out of endpoint exactly
         // once and File has the same owned-fd representation.
         let file = unsafe { File::from_raw_fd(endpoint.into_raw_fd()) };
-        let mut input = FunctionFsInput {
-            file,
-            path: PathBuf::from("/test/functionfs/ep84"),
-        };
+        let mut input =
+            FunctionFsInput::from_file(file, PathBuf::from("/test/functionfs/ep84")).unwrap();
         let report = [0x5a; 64];
 
         assert_eq!(
@@ -690,10 +865,8 @@ mod tests {
         // Safety: ownership of this descriptor moves out of endpoint exactly
         // once and File has the same owned-fd representation.
         let file = unsafe { File::from_raw_fd(endpoint.into_raw_fd()) };
-        let mut input = FunctionFsInput {
-            file,
-            path: PathBuf::from("/test/functionfs/ep84"),
-        };
+        let mut input =
+            FunctionFsInput::from_file(file, PathBuf::from("/test/functionfs/ep84")).unwrap();
         let started = std::time::Instant::now();
 
         assert_eq!(

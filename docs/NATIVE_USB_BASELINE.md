@@ -1,5 +1,7 @@
 # Native DualSense USB baseline
 
+[简体中文](NATIVE_USB_BASELINE.zh-CN.md)
+
 This document separates measured USB behavior from the Bluetooth transport
 that ds5bridge adapts. Raw captures are intentionally stored under `captures/`
 and excluded from Git; the repeatable collector is
@@ -28,10 +30,10 @@ Two physical DualSense controllers were compared over native USB. They have
 different hardware revisions but the same main firmware and capability
 version:
 
-| Controller MAC | Hardware info | Generation / trial | Firmware | Update version |
+| Controller | Hardware info | Generation / trial | Firmware | Update version |
 |---|---:|---:|---:|---:|
-| `a0:fa:9c:35:29:6f` | `0x00000810` | `0x08 / 0x10` | `0x0110002a` | `0x0630` |
-| `7c:66:ef:4c:62:97` | `0x00000414` | `0x04 / 0x14` | `0x0110002a` | `0x0630` |
+| A | `0x00000810` | `0x08 / 0x10` | `0x0110002a` | `0x0630` |
+| B | `0x00000414` | `0x04 / 0x14` | `0x0110002a` | `0x0630` |
 
 The firmware report build date is `Jul 4 2025` on both controllers. Their
 hardware revision is different; this is not a new-firmware versus old-firmware
@@ -75,8 +77,8 @@ The configuration has four interfaces:
 | 2 | Audio Streaming capture | `0x82` IN, isochronous asynchronous, S16_LE, 48 kHz, 2 channels, max packet 196 bytes, 1 ms data interval |
 | 3 | HID 1.11 | `0x84` IN and `0x03` OUT, interrupt, 64-byte packets |
 
-The playback channel map is `FL, FR, RL, RR`; capture is `FL, FR`. Detailed UCM
-splits and channel routing are documented in `docs/modules/device-model.md`.
+The playback channel map is `FL, FR, RL, RR`; capture is `FL, FR`. UCM
+splits and channel routing are documented in [Architecture](ARCHITECTURE.md).
 
 ## Native audio controls
 

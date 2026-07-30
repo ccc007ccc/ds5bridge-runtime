@@ -1,5 +1,7 @@
 # Architecture
 
+[简体中文](ARCHITECTURE.zh-CN.md)
+
 DS5Bridge turns one Bluetooth DualSense into one native-looking USB composite
 DualSense on Linux. Production has one backend and no fallback:
 
@@ -96,6 +98,9 @@ FunctionFS control and interrupt OUT both accept native wired output reports.
 They enter one transmitter, which owns the Bluetooth sequence number, persistent
 set-state block, microphone handshake and audio packet counter. Interactive
 state wins once eligible; stale audio is dropped rather than delaying controls.
+Endpoint data I/O uses FunctionFS native AIO. A bounded wait cancels and reaps
+the exact queued USB request; endpoint `poll()` is not treated as a transfer
+completion signal because FunctionFS does not implement that operation.
 
 ### Speaker and HD haptics
 
@@ -120,7 +125,6 @@ attenuates both audio and haptics. DS5Bridge's optional per-channel calibration
 is separate, defaults to exact unity and is explicit in the UI.
 
 Audible output and HD haptics are independent gates. Output and microphone
-routes may follow the headset jack or be forced to a specific controller path.
 Controller speaker hardware gain and trigger feedback reduction are applied at
 send time to a copy of the newest host state; automatic `0` leaves host-owned
 fields untouched.
@@ -172,13 +176,64 @@ haptics, speaker, then microphone. Every blocking operation has a bounded
 shutdown wait, but incoming Bluetooth reports are forwarded at their actual
 arrival rate rather than polled at an invented USB cadence.
 
+## Process and privilege boundaries
+
+`ds5bridged` is the long-lived root service that owns the hook, runtime USB
+topology and kernel lifecycle. The Decky backend is also a root plugin because
+Decky Loader starts entries with the reviewed `root` flag without dropping
+privileges, but it is only a control/bootstrap client. Decky update and removal
+both stop the plugin process, so persistent service ownership must never depend
+on that process staying alive.
+
+The desktop Tauri shell is unprivileged. Both front ends use the same
+newline-delimited, versioned Unix-socket protocol. The daemon performs every
+authorization, ownership and state check; a UI button is not a trust boundary.
+
+Bootstrap exposes only fixed install, activate, remove, purge and status verbs.
+It accepts no shell fragments or arbitrary paths. Install writes an immutable
+version under `/var/lib/ds5bridge/versions`, verifies the exact manifest and
+atomically publishes owned integration. Activation is separate because it may
+restart Bluetooth. Remove deletes verified integration but retains settings
+and kernel state; purge validates the retained-state schema before deleting
+individual owned entries.
+
+## Kernel acquisition and rollback
+
+The embedded consumer contract pins the release repository, accepted schemas,
+public signing keys, bundle name, descriptor revision, module ABIs, load order
+and minimum product stage.
+
+```text
+request bridge
+  -> classify distribution and exact kernel target
+  -> verify cached or signed stable index
+  -> select exact architecture + complete uname -r
+  -> verify manifest, signatures, hashes, ELF metadata and dependencies
+  -> otherwise offer the signed-source canonical local build
+  -> reproduce the build twice and validate the same contract
+  -> persist pending attempt
+  -> load in fixed order and run health checks
+       success: record current ownership and last-known-good
+       failure: unload, quarantine exact manifest, keep bridge unavailable
+```
+
+The cache and lifecycle records live below `/var/lib/ds5bridge/kernel`.
+Unknown state schemas fail closed. A pending attempt left across boot
+quarantines that exact manifest rather than retrying a potentially crashing
+bundle forever. Stable index entries are append-only by full architecture and
+kernel release; revocation is expressed by a newer signed index.
+
+SteamOS is the primary provider. Debian/Ubuntu, RPM and Arch providers share
+probe and package contracts, but package-level logic does not imply runtime or
+hardware support.
+
 ## Required validation
 
 Promotion requires all of the following:
 
 - workspace tests, clippy, release build and UI verification;
-- exact-SteamOS-kernel VM stress with HID, four-channel OUT, two-channel IN and
-  teardown under load;
+- exact-target-kernel qualification with HID, four-channel OUT, two-channel IN
+  and teardown under load;
 - repeated host start/stop with no accumulating HID, ALSA, UCM, PipeWire or KDE
   objects;
 - native Feature reports and hardware information visible through

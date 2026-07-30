@@ -35,8 +35,8 @@ trigger feedback reduction0
 idle disconnect 0 min
 audio buffer    96
 audio interval  21333 us
-controller      a0:fa:9c:35:29:6f
-virtual device  a2:fa:9c:35:29:6f
+controller      00:11:22:33:44:55
+virtual device  02:11:22:33:44:55
 rate            637.6 Hz
 gap p50         ≤ 50 µs
 gap p99         ≤ 20.00 ms
@@ -310,8 +310,8 @@ trigger feedback reduction0
 idle disconnect 0 min
 audio buffer    96
 audio interval  21333 us
-controller      a0:fa:9c:35:29:6f
-virtual device  a2:fa:9c:35:29:6f
+controller      00:11:22:33:44:55
+virtual device  02:11:22:33:44:55
 rate            637.6 Hz
 gap p50         ≤ 50 µs
 gap p99         ≤ 20.00 ms
@@ -795,8 +795,8 @@ HD 触觉           true
 闲置断连            0 min
 音频缓冲            96
 音频间隔            21333 us
-手柄地址            a0:fa:9c:35:29:6f
-虚拟设备            a2:fa:9c:35:29:6f
+手柄地址            00:11:22:33:44:55
+虚拟设备            02:11:22:33:44:55
 回报率             637.6 Hz
 间隔 p50          ≤ 50 微秒
 间隔 p99          ≤ 20.00 毫秒

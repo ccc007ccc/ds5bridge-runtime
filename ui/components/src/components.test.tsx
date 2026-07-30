@@ -51,8 +51,8 @@ const shells = {
 
 const bridged: Status = {
   state: "bridged",
-  real_mac: "a0:fa:9c:35:29:6f",
-  virtual_mac: "a2:fa:9c:35:29:6f",
+  real_mac: "00:11:22:33:44:55",
+  virtual_mac: "02:11:22:33:44:55",
   uptime_ms: 125_000,
   input: DEFAULT_INPUT_STATUS,
   controller: DEFAULT_CONTROLLER_STATUS,
@@ -901,8 +901,8 @@ describe("diagnostics", () => {
     );
     const text = screen.getByTestId("diagnostics").textContent ?? "";
     for (const expected of [
-      "a0:fa:9c:35:29:6f",
-      "a2:fa:9c:35:29:6f",
+      "00:11:22:33:44:55",
+      "02:11:22:33:44:55",
       "637.6 Hz",
       "34.07 ms",
       "protocol",

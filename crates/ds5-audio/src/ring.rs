@@ -9,7 +9,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// A byte ring for PCM.
 ///
@@ -132,21 +132,41 @@ impl ByteRing {
 /// producer to take the mutex, and not closing it loses the edge.
 ///
 /// The handle arrives after the ALSA worker does, so it lives behind a
-/// `OnceLock`; a wake before attachment is harmless.
+/// `OnceLock`. `before_attach` closes the only window `Thread::unpark` cannot:
+/// work published before the thread handle itself exists.
 #[derive(Default)]
-pub struct Waker(std::sync::OnceLock<std::thread::Thread>);
+pub struct Waker {
+    thread: std::sync::OnceLock<std::thread::Thread>,
+    before_attach: AtomicBool,
+}
 
 impl Waker {
     /// Called from a PCM producer or the controller input path. Never blocks.
     pub fn wake(&self) {
-        if let Some(thread) = self.0.get() {
+        if let Some(thread) = self.thread.get() {
             thread.unpark();
+            return;
+        }
+
+        // Publish the pending edge before checking the OnceLock again. This
+        // pairs with attach() so neither order of the two operations can lose
+        // the first producer wake.
+        self.before_attach.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.get() {
+            if self.before_attach.swap(false, Ordering::AcqRel) {
+                thread.unpark();
+            }
         }
     }
 
     /// Called once, when the thread to wake exists.
     pub fn attach(&self, thread: std::thread::Thread) {
-        let _ = self.0.set(thread);
+        if self.thread.set(thread).is_ok() && self.before_attach.swap(false, Ordering::AcqRel) {
+            self.thread
+                .get()
+                .expect("thread was just attached")
+                .unpark();
+        }
     }
 }
 
@@ -288,6 +308,34 @@ mod tests {
         assert!(ring.pop(&mut out));
         assert_eq!(out, frame_b);
         assert!(!ring.pop(&mut out));
+    }
+
+    #[test]
+    fn wake_before_attach_preserves_the_first_notification() {
+        // Remove any unrelated permit before testing this Waker's edge.
+        std::thread::park_timeout(std::time::Duration::ZERO);
+        let waker = Waker::default();
+        waker.wake();
+        waker.attach(std::thread::current());
+
+        let (cancel_watchdog, watchdog_cancelled) = std::sync::mpsc::channel();
+        let timed_out = std::sync::Arc::new(AtomicBool::new(false));
+        let watchdog_timed_out = std::sync::Arc::clone(&timed_out);
+        let parked_thread = std::thread::current();
+        let watchdog = std::thread::spawn(move || {
+            if watchdog_cancelled
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_err()
+            {
+                watchdog_timed_out.store(true, Ordering::Release);
+                parked_thread.unpark();
+            }
+        });
+
+        std::thread::park();
+        let _ = cancel_watchdog.send(());
+        watchdog.join().unwrap();
+        assert!(!timed_out.load(Ordering::Acquire));
     }
 
     #[test]

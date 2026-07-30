@@ -1,151 +1,118 @@
 # DS5Bridge
 
-DS5Bridge republishes one Bluetooth DualSense as one native-looking wired
-DualSense on Linux. Games and tools use the normal Sony USB interfaces instead
-of a project-specific virtual-controller API:
+[简体中文](README.zh-CN.md)
+
+DS5Bridge makes one Bluetooth DualSense appear to Linux as one native wired
+DualSense. Games use the normal Sony USB interfaces instead of a project-only
+controller API:
 
 ```text
 Bluetooth DualSense
   -> BlueZ + ds5-uhid-hook
   -> ds5bridged
   -> ds5bridge virtual HCD/UDC + ConfigFS
-  -> Sony 054c:0ce6 USB parent
+  -> Sony 054c:0ce6 USB composite device
        -> hid-playstation
        -> snd-usb-audio + Sony UCM
 ```
 
-The target includes buttons, sticks, touchpad, gyro, battery, LEDs, classic
-rumble, adaptive triggers, both audio-driven haptic actuators, controller
-speaker/headset output and microphone capture. Applications should not need a
-DS5Bridge-specific patch.
+The target covers buttons, sticks, touchpad, gyro, battery, LEDs, rumble,
+adaptive triggers, speaker/headset output, two audio-driven haptic channels and
+microphone input without patching individual games.
 
-## Project status
+## Current status
 
-This is active hardware-development software, not a stable release. The native
-USB identity, controller-derived feature reports, HID input/output and full
-duplex UAC1 transport have passed the exact SteamOS-kernel VM and controlled
-host qualification. Adaptive triggers and simultaneous speaker/haptic output
-have also been confirmed on hardware.
+The latest public release is an **Installer Preview**, not an operational
+bridge release. The Decky ZIP and deb/RPM/Arch packages can be downloaded and
+their installation paths can be tested, but activation remains fail-closed:
 
-Still open are broader game, Steam Input, Proton and community-tool
-compatibility; headset insertion/routing; subjective microphone quality and
-latency; stable userspace release qualification; fresh SteamOS installation
-acceptance; and real non-SteamOS package qualification. See
-[`docs/ROADMAP.md`](docs/ROADMAP.md) for the current gates.
+- the signed stable kernel index contains no prebuilt bundle;
+- the published local-build source reports product Stage 7;
+- userspace requires a qualified Stage 8 bundle.
 
-The installation, update, privilege and cross-distribution design, including
-an honest per-item implementation status, is maintained in
-[`docs/DELIVERY_ARCHITECTURE.md`](docs/DELIVERY_ARCHITECTURE.md). Runtime feature
-qualification and product delivery are separate gates; passing one does not
-imply the other is complete.
+SteamOS is the only platform on which controller hardware has been exercised.
+The Debian, RPM and Arch packages pass reproducible build and package-contract
+tests, but they have not been installed, run or hardware-tested on those
+distributions.
 
-## Downloads / 下载
+The native descriptor, HID, audio and teardown paths have substantial SteamOS
+qualification. Remaining product gates include repeated clean installation and
+reconnect, representative Steam Input/native/Proton software, headset routing
+and human audio/microphone acceptance. See [the roadmap](docs/ROADMAP.md).
 
-Preview builds are published on the
-[GitHub Releases page](https://github.com/ccc007ccc/ds5bridge/releases). SteamOS
-users should download the versioned `ds5bridge-decky-*.zip`, not GitHub's
-automatic source archive. Checksummed deb, RPM and Arch packages are published
-for ordinary x86_64 Linux systems.
+## Downloads
 
-预览版统一发布在
-[GitHub Releases 页面](https://github.com/ccc007ccc/ds5bridge/releases)。SteamOS
-用户应下载带版本号的 `ds5bridge-decky-*.zip`，不要下载 GitHub 自动生成的源码
-压缩包。Release 同时提供带校验和的 deb、RPM 和 Arch x86_64 安装包。
+Use the [GitHub Releases page](https://github.com/ccc007ccc/ds5bridge/releases).
+SteamOS users need the versioned `ds5bridge-decky-*.zip`, not GitHub's
+automatic source archive. The same release contains deb, RPM and Arch x86_64
+packages, `packages.json` and `SHA256SUMS`.
 
-The signed stable kernel index intentionally has no prebuilt module yet, and
-the published local-build source is still below the Stage 8 consumer gate. The
-first Preview therefore validates download and installation but cannot start
-the bridge yet. See [`docs/RELEASES.md`](docs/RELEASES.md) or the
-[中文发布说明](docs/RELEASES.zh-CN.md).
+Installation and removal behavior is documented in
+[Installation](docs/INSTALLATION.md). Release asset names and integrity checks
+are in [Releases](docs/RELEASES.md).
 
 ## Repository boundary
 
-This repository owns:
+This repository owns userspace:
 
-- the Bluetooth hook, report translation and reconnect-safe controller claim;
-- native USB userspace composition and the audio/Opus bridge;
+- Bluetooth claiming, the UHID hook and report conversion;
+- the native USB session, Opus/audio bridge and lifecycle supervisor;
 - `ds5bridged`, its control protocol, Decky and desktop front ends;
-- ordinary Linux packaging and the verified kernel-module consumer.
+- ordinary Linux packaging and the verified kernel-bundle consumer.
 
-The separate `ds5bridge-kernel` repository owns both exact-kernel modules,
-their pinned build containers, kernel target matrix, VM qualification and
-module releases. Decky and normal Linux packages do not embed `.ko` files.
-
-## Development
-
-Rust work is built inside the `dev` distrobox on SteamOS:
-
-```sh
-distrobox enter dev -- cargo test --workspace --locked
-distrobox enter dev -- cargo clippy --workspace --locked --all-targets -- -D warnings
-distrobox enter dev -- cargo build --workspace --locked --release
-```
-
-UI verification and Decky packaging use the workspace under `ui/`:
-
-```sh
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge/ui && pnpm install --frozen-lockfile'
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge/ui && pnpm verify'
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge/ui && pnpm package'
-```
-
-`pnpm package` consumes the release `ds5bridged` and
-`libds5_uhid_hook.so` built by the Rust command above, adds only fixed system
-assets, generates the exact bootstrap manifest and rejects links or kernel
-modules. The staged payload uses Decky Loader's real root-plugin `0755` mode;
-the manifest separately binds the stricter final modes restored under
-`/var/lib/ds5bridge`. CI transfers those two userspace outputs from the Rust
-job into the Decky packaging job.
-
-Ordinary x86_64 Linux package builds produce byte-identical deb, RPM and Arch
-payloads and verify their package-manager scripts without installing them on
-the host:
-
-```sh
-distrobox enter dev -- cargo build \
-  --manifest-path ui/desktop/src-tauri/Cargo.toml --locked --release
-distrobox enter dev -- python3 packaging/linux/build-packages.py \
-  --source-date-epoch "$(git show -s --format=%ct HEAD)"
-distrobox enter dev -- python3 packaging/linux/verify-packages.py dist/packages
-```
-
-See [`packaging/linux/README.md`](packaging/linux/README.md) for the package,
-activation, removal and schema-aware purge contracts. This is package-level
-evidence and theoretical cross-distribution compatibility, not a declaration
-that Debian, Fedora or Arch has passed hardware qualification.
-
-Kernel compilation must use the pinned, network-isolated builder in the kernel
-repository. Do not install host headers or DKMS into SteamOS for this project.
+The separate
+[`ds5bridge-kernel`](https://github.com/ccc007ccc/ds5bridge-kernel)
+repository owns both kernel modules, pinned target builders, qualification and
+signed kernel releases. No Decky ZIP or ordinary Linux package may contain a
+`.ko` file.
 
 ## Safety model
 
-- Kernel modules must exactly match the complete running `uname -r`, ABI,
-  architecture, descriptor contract and signed artifact manifest.
-- Modules are loaded after boot and are never initramfs- or boot-critical.
-- The bridge does not force Bluetooth reconnect, pairing, suspend or reboot.
-- Project runtime ownership is exact and volatile under ConfigFS and `/run`.
-  Foreign objects are never adopted or removed.
-- User tuning is the sole persistent runtime state, stored privately in
-  `/var/lib/ds5bridge/settings.json` and replaced atomically.
-- A teardown failure blocks automatic retry until ownership-checked cleanup
-  succeeds, preventing duplicate USB or audio objects from accumulating.
+- A module must match the complete `uname -r`, architecture, ABI, descriptor
+  contract and verified manifest.
+- Modules load after boot and are never placed in the initramfs or made
+  boot-critical.
+- Install does not start services, restart Bluetooth or load modules.
+- Activation is a separate confirmation because restarting Bluetooth
+  disconnects every Bluetooth device.
+- Runtime and cleanup operate only on exact project-owned objects. Ambiguous or
+  foreign ConfigFS, UDC, udev or state objects fail closed.
+- A failed teardown blocks automatic retry until exact recovery succeeds.
+
+## Development
+
+SteamOS is the runtime host, not the compiler environment. Rust and UI work is
+built in the `dev` distrobox:
+
+```sh
+distrobox enter dev -- bash -lc \
+  'cd /home/deck/Code/Steam/ds5bridge && \
+   cargo fmt --all -- --check && \
+   cargo test --workspace --locked && \
+   cargo clippy --workspace --locked --all-targets -- -D warnings && \
+   cargo build --workspace --locked --release'
+
+distrobox enter dev -- bash -lc \
+  'cd /home/deck/Code/Steam/ds5bridge/ui && \
+   pnpm install --frozen-lockfile && pnpm verify && pnpm package'
+```
+
+Kernel compilation uses only the pinned builder in `ds5bridge-kernel`; do not
+install host kernel headers, GCC or DKMS for this project. See
+[Development](docs/DEVELOPMENT.md).
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — system ownership and data
-  paths
-- [`docs/SPEC.md`](docs/SPEC.md) — product contract and acceptance criteria
-- [`docs/KERNEL_BACKEND.md`](docs/KERNEL_BACKEND.md) — module-consumer trust
-  contract
-- [`docs/DELIVERY_ARCHITECTURE.md`](docs/DELIVERY_ARCHITECTURE.md) — install,
-  update, privilege, packaging and distribution-provider architecture
-- [`docs/NATIVE_USB_BASELINE.md`](docs/NATIVE_USB_BASELINE.md) — measured wired
-  DualSense baseline
-- [`docs/modules/`](docs/modules/) — focused implementation notes
+- [Documentation index](docs/README.md)
+- [Product contract](docs/SPEC.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Bluetooth protocol](docs/PROTOCOL.md)
+- [Measured native USB baseline](docs/NATIVE_USB_BASELINE.md)
+- [Installation and lifecycle](docs/INSTALLATION.md)
+- [Development and verification](docs/DEVELOPMENT.md)
+- [Releases](docs/RELEASES.md)
+- [Roadmap](docs/ROADMAP.md)
 
 ## License
 
-Main-repository code is available under the MIT License. See [`LICENSE`](LICENSE).
+Main-repository code is available under the [MIT License](LICENSE).

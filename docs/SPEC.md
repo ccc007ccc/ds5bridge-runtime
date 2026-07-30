@@ -1,5 +1,7 @@
 # Product specification
 
+[简体中文](SPEC.zh-CN.md)
+
 ## Outcome
 
 After a DualSense connects over Bluetooth and DS5Bridge starts, Linux and
@@ -111,8 +113,9 @@ sound.
 
 Default controller audio cadence is `21,333 us` per two-frame `0x39` report and
 the default controller buffer byte is `96`. Both remain runtime-tunable for
-hardware qualification. Buffers are bounded by latency and accept a finite
-producer catch-up burst; no queue grows without limit.
+hardware qualification. Latency-sensitive buffers must be bounded and may
+accept only a finite producer catch-up burst. Any unbounded handoff is a
+release-blocking risk until measured or replaced.
 
 Every tuning control applies to the active session and persists across daemon
 restarts. Changing it must not re-enumerate the USB parent or discard unrelated

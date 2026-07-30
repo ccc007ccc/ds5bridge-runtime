@@ -9,7 +9,7 @@
 //! It does *not* write to the controller. An earlier version did, and also
 //! owned the sequence counter, the set-state block and the microphone
 //! handshake — four jobs, of which only two are audio. Those moved to
-//! `ds5-transport`; see `docs/modules/transport.md` for why they belong
+//! `ds5-transport`; see `docs/ARCHITECTURE.md` for why they belong
 //! together, and apart from this.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -30,7 +30,7 @@ use crate::{AudioOutputRoute, AudioTrim, MAX_HAPTICS_GAIN_PERCENT, MIN_HAPTICS_G
 ///
 /// Speaker left and right on 0 and 1, haptics left and right on 2 and 3 — the
 /// same layout a real DualSense presents over USB, where the haptic pair is
-/// the *rear* channel pair. See `docs/modules/device-model.md`.
+/// the *rear* channel pair. See `docs/ARCHITECTURE.md`.
 pub const SINK_CHANNELS: usize = 4;
 
 /// Host frames consumed per Opus frame.

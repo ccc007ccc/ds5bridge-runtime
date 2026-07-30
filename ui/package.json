@@ -7,9 +7,5 @@
     "verify": "pnpm -r build && pnpm -r typecheck && pnpm -r test",
     "test": "pnpm -r test",
     "package": "pnpm --filter @ds5bridge/core build && pnpm --filter @ds5bridge/components build && pnpm --filter @ds5bridge/decky package"
-  },
-  "devDependencies": {
-    "typescript": "^5.7.2",
-    "vitest": "^3.0.5"
   }
 }

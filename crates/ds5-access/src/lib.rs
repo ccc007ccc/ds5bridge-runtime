@@ -894,10 +894,10 @@ mod tests {
 
     #[test]
     fn hooked_claim_is_scoped_to_uhid_and_not_generic_usb() {
-        let rule = hooked_rule_text("7c:66:ef:4c:62:97");
+        let rule = hooked_rule_text("00:11:22:33:44:55");
         assert!(rule
             .contains("DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/hidraw/hidraw*\""));
-        assert!(rule.contains("ATTRS{uniq}==\"7c:66:ef:4c:62:97\""));
+        assert!(rule.contains("ATTRS{uniq}==\"00:11:22:33:44:55\""));
         assert!(rule.contains("KERNEL==\"event*|js*|mouse*\""));
         assert!(rule
             .contains("DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/input/input*/*\""));
@@ -1049,8 +1049,8 @@ mod tests {
     #[test]
     fn hooked_claim_name_is_address_scoped() {
         assert_eq!(
-            hooked_rule_file_name("7c:66:ef:4c:62:97"),
-            "72-ds5bridge-claim-hooked-7c66ef4c6297.rules"
+            hooked_rule_file_name("00:11:22:33:44:55"),
+            "72-ds5bridge-claim-hooked-001122334455.rules"
         );
     }
 
@@ -1058,8 +1058,8 @@ mod tests {
     fn only_exact_controller_addresses_are_accepted() {
         assert_eq!(RULE_DIRS, ["/run/udev/rules.d"]);
         assert_eq!(
-            normalize_address("7C:66:EF:4C:62:97").unwrap(),
-            "7c:66:ef:4c:62:97"
+            normalize_address("00:11:22:33:44:55").unwrap(),
+            "00:11:22:33:44:55"
         );
         assert!(matches!(
             normalize_address("../../etc/passwd"),
@@ -1072,22 +1072,22 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let rule = temporary
             .path()
-            .join(hooked_rule_file_name("7c:66:ef:4c:62:97"));
-        let first = acquire_claim_lock_inner(&rule, "7c:66:ef:4c:62:97", false).unwrap();
+            .join(hooked_rule_file_name("00:11:22:33:44:55"));
+        let first = acquire_claim_lock_inner(&rule, "00:11:22:33:44:55", false).unwrap();
         assert!(matches!(
-            acquire_claim_lock_inner(&rule, "7c:66:ef:4c:62:97", false),
-            Err(Error::ActiveClaim(address)) if address == "7c:66:ef:4c:62:97"
+            acquire_claim_lock_inner(&rule, "00:11:22:33:44:55", false),
+            Err(Error::ActiveClaim(address)) if address == "00:11:22:33:44:55"
         ));
         drop(first);
-        acquire_claim_lock_inner(&rule, "7c:66:ef:4c:62:97", false).unwrap();
+        acquire_claim_lock_inner(&rule, "00:11:22:33:44:55", false).unwrap();
     }
 
     #[test]
     fn hooked_rollback_names_round_trip_only_exact_addresses() {
-        let name = hooked_rule_file_name("7c:66:ef:4c:62:97");
+        let name = hooked_rule_file_name("00:11:22:33:44:55");
         assert_eq!(
             hooked_address_from_rule_name(&name).as_deref(),
-            Some("7c:66:ef:4c:62:97")
+            Some("00:11:22:33:44:55")
         );
         assert!(hooked_address_from_rule_name("72-ds5bridge-claim.rules").is_none());
         assert!(
@@ -1104,7 +1104,7 @@ mod tests {
             "72-ds5bridge-hooked-rule-test-{}.rules",
             std::process::id()
         ));
-        fs::write(&path, hooked_rule_text("7c:66:ef:4c:62:97")).unwrap();
+        fs::write(&path, hooked_rule_text("00:11:22:33:44:55")).unwrap();
         let output = Command::new("udevadm")
             .args(["verify", "--no-summary", "--no-style"])
             .arg(&path)
