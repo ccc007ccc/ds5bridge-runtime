@@ -4,8 +4,8 @@ After installation this file parses no product messages and knows no daemon
 method names. The desktop shell's native half does the same job in Rust for the
 same reason: if either side understood the protocol there would be two
 implementations of it, and they would drift. Before the daemon exists, Decky
-also exposes two argument-free verbs for the bundled, manifest-verified
-bootstrap: status and install.
+also exposes fixed argument-free verbs for the bundled, manifest-verified
+bootstrap: status, install and explicit activation.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
 itself is not started from here -- see `docs/modules/ui.md` for why.
@@ -56,6 +56,19 @@ class Plugin:
                 return {
                     "ok": False,
                     "error_code": "bootstrap_install_failed",
+                    "error": str(error),
+                }
+        return {"ok": True, "status": status}
+
+    async def bootstrap_activate(self) -> dict:
+        """Explicitly restart the fixed Bluetooth and daemon units together."""
+        async with self._bootstrap_lock:
+            try:
+                status = await asyncio.to_thread(default_bootstrap().activate)
+            except (BootstrapError, OSError, ValueError) as error:
+                return {
+                    "ok": False,
+                    "error_code": "bootstrap_activation_failed",
                     "error": str(error),
                 }
         return {"ok": True, "status": status}

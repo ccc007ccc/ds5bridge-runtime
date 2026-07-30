@@ -606,6 +606,7 @@ describe("the fixed Decky bootstrap", () => {
       error: null,
       refresh: vi.fn(),
       install: vi.fn(),
+      activate: vi.fn(),
       ...overrides,
     };
   }
@@ -642,6 +643,27 @@ describe("the fixed Decky bootstrap", () => {
     );
     expect(screen.getByText(/Restart Steam Deck/)).toBeTruthy();
     expect(screen.queryByTestId("bootstrap-install")).toBeNull();
+  });
+
+  it("requires explicit confirmation before disruptive activation", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        installed: true,
+        current_release: "b".repeat(64),
+        service_enabled: true,
+        activation_required: true,
+      },
+    });
+    render(<BootstrapNotice bootstrap={bootstrap} />);
+
+    fireEvent.click(screen.getByTestId("bootstrap-activate"));
+    expect(bootstrap.activate).not.toHaveBeenCalled();
+    expect(screen.getByText(/Every connected Bluetooth device/i)).toBeTruthy();
+    expect(screen.getByText(/exact manager-owned kernel bundle/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("bootstrap-confirm-activate"));
+    expect(bootstrap.activate).toHaveBeenCalledOnce();
   });
 
   it("replaces the generic daemon hint only on Decky's unreachable path", () => {

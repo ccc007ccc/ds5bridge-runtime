@@ -400,9 +400,15 @@ execute a deck-writable plugin or `homebrew/services` path. A fixed
 `multi-user.target.wants` link enables the service, but bootstrap runs only
 `systemctl daemon-reload`: it does not start/restart the daemon or Bluetooth and
 does not load a kernel module. The two-step UI therefore reports that reboot or
-a future explicit activation action is required. A different userspace release
-is not selected while the daemon socket is live, avoiding a new daemon/old
-Bluetooth-hook mixture if one process restarts before activation.
+the separate explicit activation action is required. Activation revalidates the
+package, installed immutable release, stable files, enablement and competing
+Bluetooth preload state under the same bootstrap lock, then runs only the fixed
+`systemctl restart bluetooth.service ds5bridge.service` transaction and waits
+for the control socket. Its second confirmation states that every Bluetooth
+device will disconnect and that the daemon may load only the exact
+manager-owned kernel bundle allowed by the saved startup policy. A different
+userspace release is not selected while the daemon socket is live, avoiding a
+new daemon/old Bluetooth-hook mixture if one process restarts before activation.
 
 The service keeps a private `UMask=0077`, while systemd creates and preserves
 `/run/ds5bridge` explicitly as root-owned mode `0755`. The active desktop uid
@@ -529,7 +535,7 @@ They describe tested code in the repositories, not intent.
 | D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, every attach requires current-boot ownership, and accepted revocations block matching new loads; reboot/reconnect acceptance pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-10 component tree; shared Chinese/English two-step first-run UI exists, while local build and final viewport acceptance remain pending |
-| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable unit/drop-in/rule publication, rollback tests, backend fixed verbs and constrained ZIP pass; explicit activation/remove/purge and fresh SteamOS acceptance remain |
+| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation, backend fixed verbs and constrained ZIP pass; remove/purge and fresh SteamOS acceptance remain |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |

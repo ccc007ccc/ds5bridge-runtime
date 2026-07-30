@@ -187,7 +187,12 @@ caller-selected command, URL or filesystem path. The shared two-step panel
 lists the fixed version directory, systemd/Bluetooth files and WirePlumber rule
 before confirmation. Installation only enables the service for a later boot
 and reloads systemd metadata; it does not start/restart Bluetooth or the daemon
-and cannot load a kernel module.
+and cannot load a kernel module. A separate second confirmation is required to
+activate without reboot: it names the fixed Bluetooth and daemon units, warns
+that every Bluetooth device will disconnect, revalidates the installed files
+and competing preload state, then restarts those two units and waits for the
+control socket. The daemon's saved startup policy may load only its exact
+manager-owned kernel bundle after that explicit activation.
 Decky's normal byte-forwarding backend still does not start services on panel
 load, and its unload callback never stops the independent daemon because Decky
 also invokes that callback during plugin updates.

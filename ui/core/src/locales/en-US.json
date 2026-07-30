@@ -226,9 +226,17 @@
     "missing": "The system service is not installed.",
     "installed": "System files are installed from release {release}.",
     "package": "Bundled userspace version: {version}",
-    "activation": "Installation is complete. Restart Steam Deck to activate the Bluetooth hook and service together; installation itself did not restart Bluetooth or load a module.",
+    "activation": "Installation is complete. Restart Steam Deck, or explicitly activate now after reviewing the disruption below. Installation itself did not restart Bluetooth or load a module.",
+    "active": "Bluetooth and the DS5Bridge service were activated. This panel will connect to the daemon automatically.",
+    "activationConfirm": "Activation immediately restarts system services and interrupts Bluetooth connections. Confirm these fixed actions:",
     "confirm": "Confirm these fixed root-owned changes:",
     "working": "Installing…",
+    "workingActivate": "Activating…",
+    "activationChange": {
+      "bluetooth": "Restart bluetooth.service so BlueZ loads the verified DS5Bridge hook. Every connected Bluetooth device, including controllers, will disconnect.",
+      "service": "Restart ds5bridge.service after Bluetooth; any active DS5Bridge session is stopped first and the control daemon starts again.",
+      "module": "The daemon may load the exact manager-owned kernel bundle according to the saved startup policy. No unverified module is accepted."
+    },
     "change": {
       "versioned": "Copy the verified daemon and Bluetooth hook below /var/lib/ds5bridge/versions/ and atomically update /var/lib/ds5bridge/current.",
       "service": "Write /etc/systemd/system/ds5bridge.service and /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf, then create /etc/systemd/system/multi-user.target.wants/ds5bridge.service for the next boot.",
@@ -238,10 +246,12 @@
     "action": {
       "install": "Review installation",
       "update": "Review update",
+      "activate": "Review activation",
       "cancel": "Cancel",
       "confirm": {
         "install": "Confirm installation",
-        "update": "Confirm update"
+        "update": "Confirm update",
+        "activate": "Restart Bluetooth and activate"
       }
     }
   },

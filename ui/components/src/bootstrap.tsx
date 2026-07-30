@@ -16,6 +16,7 @@ export interface BootstrapStatus {
   daemon_running: boolean;
   activation_required: boolean;
   changed?: boolean;
+  activated?: boolean;
   previous_release?: string | null;
   activation_reason?: string;
 }
@@ -27,14 +28,16 @@ export type BootstrapResponse =
 export interface BootstrapAdapter {
   status(): Promise<BootstrapResponse>;
   install(): Promise<BootstrapResponse>;
+  activate(): Promise<BootstrapResponse>;
 }
 
 export interface BootstrapController {
-  phase: "idle" | "checking" | "ready" | "installing" | "error";
+  phase: "idle" | "checking" | "ready" | "installing" | "activating" | "error";
   status: BootstrapStatus | null;
   error: string | null;
   refresh(): void;
   install(): void;
+  activate(): void;
 }
 
 function describe(error: unknown): string {
@@ -88,7 +91,15 @@ export function useBootstrap(
   }, [adapter, enabled, refresh]);
 
   const install = useCallback(() => {
-    if (!adapter || !enabled || phase === "installing") return;
+    if (
+      !adapter ||
+      !enabled ||
+      phase === "checking" ||
+      phase === "installing" ||
+      phase === "activating"
+    ) {
+      return;
+    }
     const request = ++generation.current;
     setPhase("installing");
     setError(null);
@@ -111,8 +122,47 @@ export function useBootstrap(
       });
   }, [adapter, enabled, phase]);
 
+  const activate = useCallback(() => {
+    if (
+      !adapter ||
+      !enabled ||
+      phase === "checking" ||
+      phase === "installing" ||
+      phase === "activating"
+    ) {
+      return;
+    }
+    const request = ++generation.current;
+    setPhase("activating");
+    setError(null);
+    void adapter
+      .activate()
+      .then((response) => {
+        if (request !== generation.current) return;
+        if (response.ok) {
+          setStatus(response.status);
+          setPhase("ready");
+        } else {
+          setError(response.error);
+          setPhase("error");
+        }
+      })
+      .catch((reason: unknown) => {
+        if (request !== generation.current) return;
+        setError(describe(reason));
+        setPhase("error");
+      });
+  }, [adapter, enabled, phase]);
+
   if (!adapter) return undefined;
-  return { phase, status, error, refresh: () => void refresh(), install };
+  return {
+    phase,
+    status,
+    error,
+    refresh: () => void refresh(),
+    install,
+    activate,
+  };
 }
 
 function shortRelease(value: string | null): string {
@@ -126,14 +176,22 @@ export function BootstrapNotice({
   bootstrap: BootstrapController;
   tokens?: Tokens;
 }) {
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<"install" | "activate" | null>(null);
   const status = bootstrap.status;
-  const busy = bootstrap.phase === "checking" || bootstrap.phase === "installing";
+  const busy =
+    bootstrap.phase === "checking" ||
+    bootstrap.phase === "installing" ||
+    bootstrap.phase === "activating";
   const action = status?.installed && status.update_available ? "update" : "install";
 
   useEffect(() => {
-    if (bootstrap.phase === "ready" && status?.changed) setConfirming(false);
-  }, [bootstrap.phase, status?.changed]);
+    if (
+      bootstrap.phase === "ready" &&
+      (status?.changed || status?.activated || status?.activation_required === false)
+    ) {
+      setConfirming(null);
+    }
+  }, [bootstrap.phase, status?.activated, status?.activation_required, status?.changed]);
 
   return (
     <section
@@ -176,8 +234,51 @@ export function BootstrapNotice({
           <span>{t("bootstrap.package", { version: status.package_version })}</span>
 
           {status.installed && !status.update_available ? (
-            <span>{t("bootstrap.activation")}</span>
-          ) : confirming ? (
+            status.daemon_running && !status.activation_required ? (
+              <span>{t("bootstrap.active")}</span>
+            ) : confirming === "activate" ? (
+              <>
+                <span>{t("bootstrap.activationConfirm")}</span>
+                <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
+                  <li>{t("bootstrap.activationChange.bluetooth")}</li>
+                  <li>{t("bootstrap.activationChange.service")}</li>
+                  <li>{t("bootstrap.activationChange.module")}</li>
+                </ul>
+                <div style={{ display: "flex", gap: tokens.gap }}>
+                  <button
+                    type="button"
+                    data-testid="bootstrap-confirm-activate"
+                    disabled={busy}
+                    onClick={bootstrap.activate}
+                  >
+                    {bootstrap.phase === "activating"
+                      ? t("bootstrap.workingActivate")
+                      : t("bootstrap.action.confirm.activate")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bootstrap-cancel"
+                    disabled={busy}
+                    onClick={() => setConfirming(null)}
+                  >
+                    {t("bootstrap.action.cancel")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span>{t("bootstrap.activation")}</span>
+                <button
+                  type="button"
+                  data-testid="bootstrap-activate"
+                  disabled={busy}
+                  onClick={() => setConfirming("activate")}
+                >
+                  {t("bootstrap.action.activate")}
+                </button>
+              </>
+            )
+          ) : confirming === "install" ? (
             <>
               <span>{t("bootstrap.confirm")}</span>
               <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
@@ -201,7 +302,7 @@ export function BootstrapNotice({
                   type="button"
                   data-testid="bootstrap-cancel"
                   disabled={busy}
-                  onClick={() => setConfirming(false)}
+                  onClick={() => setConfirming(null)}
                 >
                   {t("bootstrap.action.cancel")}
                 </button>
@@ -212,7 +313,7 @@ export function BootstrapNotice({
               type="button"
               data-testid="bootstrap-install"
               disabled={busy}
-              onClick={() => setConfirming(true)}
+              onClick={() => setConfirming("install")}
             >
               {t(`bootstrap.action.${action}`)}
             </button>

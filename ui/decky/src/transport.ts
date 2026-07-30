@@ -69,8 +69,9 @@ export async function connect(): Promise<Transport> {
   return transport;
 }
 
-/** The only two pre-daemon operations exposed by the root Decky backend. */
+/** The only fixed pre-daemon operations exposed by the root Decky backend. */
 export const bootstrapAdapter: BootstrapAdapter = {
   status: () => call<[], BootstrapResponse>("bootstrap_status"),
   install: () => call<[], BootstrapResponse>("bootstrap_install"),
+  activate: () => call<[], BootstrapResponse>("bootstrap_activate"),
 };

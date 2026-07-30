@@ -30,6 +30,7 @@ class FakeBootstrap:
     def __init__(self) -> None:
         self.status_calls = 0
         self.install_calls = 0
+        self.activate_calls = 0
 
     def status(self) -> dict[str, object]:
         self.status_calls += 1
@@ -38,6 +39,10 @@ class FakeBootstrap:
     def install(self) -> dict[str, object]:
         self.install_calls += 1
         return {"installed": True, "activation_required": True}
+
+    def activate(self) -> dict[str, object]:
+        self.activate_calls += 1
+        return {"installed": True, "activation_required": False}
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
@@ -53,6 +58,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         ):
             status = await plugin.bootstrap_status()
             install = await plugin.bootstrap_install()
+            activate = await plugin.bootstrap_activate()
 
         self.assertEqual(status, {"ok": True, "status": {"installed": False}})
         self.assertEqual(
@@ -62,8 +68,16 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 "status": {"installed": True, "activation_required": True},
             },
         )
+        self.assertEqual(
+            activate,
+            {
+                "ok": True,
+                "status": {"installed": True, "activation_required": False},
+            },
+        )
         self.assertEqual(fixed.status_calls, 1)
         self.assertEqual(fixed.install_calls, 1)
+        self.assertEqual(fixed.activate_calls, 1)
 
     async def test_plugin_unload_only_closes_the_socket_relay(self) -> None:
         plugin = main.Plugin()

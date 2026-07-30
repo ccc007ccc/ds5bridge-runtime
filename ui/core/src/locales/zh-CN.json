@@ -226,9 +226,17 @@
     "missing": "系统服务尚未安装。",
     "installed": "系统文件已从版本 {release} 安装。",
     "package": "插件内置用户态版本：{version}",
-    "activation": "安装已经完成。请重启 Steam Deck，让蓝牙 hook 与系统服务一同生效；安装过程本身没有重启蓝牙，也没有加载内核模块。",
+    "activation": "安装已经完成。你可以重启 Steam Deck，或在查看下方影响后立即显式激活。安装过程本身没有重启蓝牙，也没有加载内核模块。",
+    "active": "蓝牙与 DS5Bridge 系统服务已经激活，本面板会自动连接守护进程。",
+    "activationConfirm": "激活会立即重启系统服务并中断蓝牙连接。请确认以下固定动作：",
     "confirm": "请确认以下固定的 root 系统改动：",
     "working": "正在安装…",
+    "workingActivate": "正在激活…",
+    "activationChange": {
+      "bluetooth": "重启 bluetooth.service，让 BlueZ 加载已验证的 DS5Bridge hook；所有已连接的蓝牙设备（包括手柄）都会断开。",
+      "service": "在蓝牙之后重启 ds5bridge.service；当前 DS5Bridge 会话会先停止，随后重新启动控制守护进程。",
+      "module": "守护进程可能依照已保存的开机策略加载由管理器精确验证并拥有的内核模块包；不会接受未验证模块。"
+    },
     "change": {
       "versioned": "把已验证的守护进程和蓝牙 hook 复制到 /var/lib/ds5bridge/versions/，并原子更新 /var/lib/ds5bridge/current。",
       "service": "写入 /etc/systemd/system/ds5bridge.service 与 /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf，并为下次开机创建 /etc/systemd/system/multi-user.target.wants/ds5bridge.service。",
@@ -238,10 +246,12 @@
     "action": {
       "install": "查看安装内容",
       "update": "查看更新内容",
+      "activate": "查看激活影响",
       "cancel": "取消",
       "confirm": {
         "install": "确认安装",
-        "update": "确认更新"
+        "update": "确认更新",
+        "activate": "重启蓝牙并激活"
       }
     }
   },

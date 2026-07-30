@@ -96,8 +96,11 @@ The Decky package now carries only the architecture-specific userspace daemon,
 Bluetooth hook and fixed system assets. Its root backend verifies an exact
 hash/mode/owner manifest, installs an immutable version, publishes stable
 systemd/WirePlumber files with rollback and enables the daemon without starting
-services or loading modules. Explicit activation, system remove/purge and a
-fresh SteamOS acceptance run remain before this gate can close.
+services or loading modules. A separately confirmed fixed activation revalidates
+the installation, warns that Bluetooth devices will disconnect, restarts
+Bluetooth and the daemon together and waits for its control socket. System
+remove/purge and a fresh SteamOS acceptance run remain before this gate can
+close.
 
 - Main-repository CI publishes Decky and ordinary Linux packages.
 - Kernel CI publishes signed per-kernel artifacts and machine-readable index

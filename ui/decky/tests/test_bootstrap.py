@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import unittest
@@ -106,14 +107,26 @@ def build_package(root: Path, version: str, tag: bytes = b"one") -> str:
 
 
 class Runner:
-    def __init__(self, fail_calls: set[int] | None = None) -> None:
+    def __init__(
+        self,
+        fail_calls: set[int] | None = None,
+        *,
+        fail_activation: bool = False,
+    ) -> None:
         self.calls = 0
+        self.activate_calls = 0
         self.fail_calls = fail_calls or set()
+        self.fail_activation = fail_activation
 
     def daemon_reload(self) -> None:
         self.calls += 1
         if self.calls in self.fail_calls:
             raise bootstrap.BootstrapError("injected daemon-reload failure")
+
+    def activate(self) -> None:
+        self.activate_calls += 1
+        if self.fail_activation:
+            raise bootstrap.BootstrapError("injected activation failure")
 
 
 class Fixture:
@@ -343,6 +356,68 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(
             os.readlink(self.fixture.layout.current), f"versions/{first}"
         )
+
+    def test_a_stale_socket_name_is_not_reported_as_a_running_daemon(self) -> None:
+        self.fixture.runtime_socket.parent.mkdir(parents=True)
+        endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        endpoint.bind(str(self.fixture.runtime_socket))
+        endpoint.close()
+
+        self.assertTrue(bootstrap._socket_exists(self.fixture.runtime_socket))
+        self.assertFalse(bootstrap._daemon_accepting(self.fixture.runtime_socket))
+
+    def test_explicit_activation_revalidates_and_restarts_fixed_units(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        runner = Runner()
+        manager = self.fixture.manager(runner)
+        manager.install()
+
+        with patch.object(bootstrap, "_daemon_accepting", return_value=True):
+            result = manager.activate()
+
+        self.assertTrue(result["installed"])
+        self.assertTrue(result["activated"])
+        self.assertFalse(result["activation_required"])
+        self.assertEqual(runner.calls, 1)
+        self.assertEqual(runner.activate_calls, 1)
+
+    def test_production_activation_has_no_caller_selected_systemd_target(self) -> None:
+        runner = object.__new__(bootstrap.SystemctlRunner)
+        runner.systemctl = Path("/usr/bin/systemctl")
+        with patch.object(bootstrap.subprocess, "run") as execute:
+            execute.return_value.returncode = 0
+            execute.return_value.stderr = b""
+            runner.activate()
+
+        self.assertEqual(
+            execute.call_args.args[0],
+            [
+                "/usr/bin/systemctl",
+                "restart",
+                "bluetooth.service",
+                "ds5bridge.service",
+            ],
+        )
+        self.assertNotIn("shell", execute.call_args.kwargs)
+
+    def test_activation_refuses_an_incomplete_installation(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "not installed"):
+            self.fixture.manager().activate()
+
+    def test_activation_failure_is_reported_without_changing_files(self) -> None:
+        release = build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        runner = Runner(fail_activation=True)
+
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "injected activation"):
+            self.fixture.manager(runner).activate()
+
+        self.assertEqual(
+            os.readlink(self.fixture.layout.current), f"versions/{release}"
+        )
+        self.assertEqual(runner.activate_calls, 1)
 
     def test_tampered_installed_release_fails_closed(self) -> None:
         release = build_package(self.fixture.package, "0.1.0")

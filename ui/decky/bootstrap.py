@@ -17,9 +17,11 @@ import platform
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -31,6 +33,8 @@ MANAGED_MARKER = b"# DS5Bridge managed file v1\n"
 PACKAGE_FILE_MODE = 0o755
 MAX_MANIFEST_SIZE = 64 * 1024
 MAX_MANAGED_FILE_SIZE = 256 * 1024
+ACTIVATION_TIMEOUT_SECONDS = 10.0
+ACTIVATION_POLL_SECONDS = 0.05
 RELEASE_RE = re.compile(r"[0-9a-f]{64}")
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -131,12 +135,14 @@ class Layout:
         return self.wireplumber_dir / "90-ds5bridge-usb-audio.conf"
 
 
-class ReloadRunner(Protocol):
+class SystemRunner(Protocol):
     def daemon_reload(self) -> None: ...
+
+    def activate(self) -> None: ...
 
 
 class SystemctlRunner:
-    """Run the one allowed system command through a trusted absolute path."""
+    """Run only the fixed bootstrap systemd verbs through a trusted path."""
 
     CANDIDATES = (Path("/usr/bin/systemctl"), Path("/bin/systemctl"))
 
@@ -161,25 +167,35 @@ class SystemctlRunner:
             return resolved
         raise BootstrapError("no trusted systemctl executable is available")
 
-    def daemon_reload(self) -> None:
+    def _run(self, arguments: list[str], action: str, timeout: int) -> None:
         try:
             completed = subprocess.run(
-                [str(self.systemctl), "daemon-reload"],
+                [str(self.systemctl), *arguments],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd="/",
                 env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
-                timeout=15,
+                timeout=timeout,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise BootstrapError(f"systemctl daemon-reload failed: {error}") from error
+            raise BootstrapError(f"systemctl {action} failed: {error}") from error
         if completed.returncode != 0:
             detail = completed.stderr.decode("utf-8", "replace").strip()
             raise BootstrapError(
-                f"systemctl daemon-reload failed ({completed.returncode}): {detail}"
+                f"systemctl {action} failed ({completed.returncode}): {detail}"
             )
+
+    def daemon_reload(self) -> None:
+        self._run(["daemon-reload"], "daemon-reload", 15)
+
+    def activate(self) -> None:
+        self._run(
+            ["restart", "bluetooth.service", "ds5bridge.service"],
+            "restart bluetooth.service ds5bridge.service",
+            60,
+        )
 
 
 @dataclass
@@ -686,6 +702,22 @@ def _socket_exists(path: Path) -> bool:
         return False
 
 
+def _daemon_accepting(path: Path) -> bool:
+    """Prove liveness; a stale socket pathname is not a running daemon."""
+
+    if not _socket_exists(path):
+        return False
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(0.2)
+    try:
+        client.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        client.close()
+
+
 class Bootstrap:
     def __init__(
         self,
@@ -693,7 +725,7 @@ class Bootstrap:
         *,
         expected_owner: int = 0,
         architecture: str | None = None,
-        runner: ReloadRunner | None = None,
+        runner: SystemRunner | None = None,
         require_root: bool = True,
     ) -> None:
         self.layout = layout or Layout(Path(__file__).absolute().parent)
@@ -702,7 +734,7 @@ class Bootstrap:
         self.runner = runner
         self.require_root = require_root
 
-    def _runner(self) -> ReloadRunner:
+    def _runner(self) -> SystemRunner:
         return self.runner or SystemctlRunner(self.owner)
 
     def _open_installed(self, release_id: str) -> _Payload:
@@ -782,6 +814,7 @@ class Bootstrap:
     def _status_with_payload(self, packaged: PayloadManifest) -> dict[str, object]:
         current = self._current_release()
         configured = current is not None and self._stable_files_match(current)
+        daemon_running = _daemon_accepting(self.layout.runtime_socket)
         return {
             "schema": 1,
             "package_version": packaged.version,
@@ -791,13 +824,55 @@ class Bootstrap:
             "current_release": current,
             "update_available": current is not None and current != packaged.release_id,
             "service_enabled": configured,
-            "daemon_running": _socket_exists(self.layout.runtime_socket),
-            "activation_required": configured and not _socket_exists(self.layout.runtime_socket),
+            "daemon_running": daemon_running,
+            "activation_required": configured and not daemon_running,
         }
 
     def status(self) -> dict[str, object]:
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
             return self._status_with_payload(payload.manifest)
+
+    def activate(self) -> dict[str, object]:
+        """Explicitly restart Bluetooth and the installed daemon together."""
+
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        with _open_payload(self.layout, self.owner, self.architecture) as payload:
+            try:
+                self.layout.state_root.lstat()
+            except FileNotFoundError as error:
+                raise BootstrapError("the DS5Bridge system service is not installed") from error
+            _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
+            lock_fd = self._install_lock()
+            try:
+                current = self._current_release()
+                if current is None or not self._stable_files_match(current):
+                    raise BootstrapError(
+                        "the DS5Bridge system installation is incomplete or disabled"
+                    )
+                self._check_foreign_bluetooth_preload()
+                self._runner().activate()
+
+                deadline = time.monotonic() + ACTIVATION_TIMEOUT_SECONDS
+                while not _daemon_accepting(self.layout.runtime_socket):
+                    if time.monotonic() >= deadline:
+                        raise BootstrapError(
+                            "activation completed but the daemon did not publish its control socket"
+                        )
+                    time.sleep(ACTIVATION_POLL_SECONDS)
+
+                result = self._status_with_payload(payload.manifest)
+                result.update(
+                    {
+                        "activated": True,
+                        "activation_required": False,
+                        "activation_reason": "services_restarted",
+                    }
+                )
+                return result
+            finally:
+                os.close(lock_fd)
 
     def _prepare_directories(self) -> None:
         _validate_safe_directory(self.layout.state_parent, self.owner)
