@@ -123,9 +123,13 @@ LEDs and lightbar RGB. Validity bits travel with their corresponding fields.
 
 Rumble-mode bits always pass through. If no rumble mode is selected, motor
 bytes are explicitly cleared so a previous effect cannot remain active.
-Controller speaker-gain and trigger-reduction overrides are applied to a copy
-immediately before serialization; automatic zero preserves the game-owned
-state.
+Classic-rumble and adaptive-trigger adjustments are applied independently to a
+copy immediately before serialization. Both are signed percentages centred on
+neutral `0%`. Rumble changes only the two motor bytes. Trigger adjustment
+changes only documented strength fields in recognised official feedback,
+weapon and vibration modes; unknown or malformed modes remain byte-exact.
+HD-haptics intensity is a separate PCM gain and never changes set-state bytes.
+Controller speaker gain remains an independent automatic-zero override.
 
 ## CRC
 

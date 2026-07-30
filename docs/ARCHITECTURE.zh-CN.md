@@ -77,6 +77,10 @@ ALSA playback。
 UAC dB 再乘一次 PCM。项目校准独立、默认 unity。扬声器/耳机、内置/耳麦输入
 可跟随插孔或被强制选择，音频与 HD 触觉开关独立。
 
+传统震动、HD 触觉与自适应扳机还有三项互相独立的有符号力度调节。传统震动和
+可识别扳机力度在发送时应用到最新 host 状态副本；HD 触觉使用独立的音圈 PCM
+增益。每项中性值 `0%` 都保留游戏拥有的原始路径；扬声器硬件增益仍是独立覆盖。
+
 ## 所有权和关闭
 
 `Supervisor` 拥有可重连 claim，`NativeSession` 拥有 gadget、FunctionFS、
@@ -120,9 +124,10 @@ backend 因 manifest 的 `root` flag 也以 root 运行，但只作为控制/boo
 
 Decky Loader 按文件位置执行根目录 `main.py`，且只把插件的 `py_modules` 目录
 加入 Python module path。因此 DS5Bridge 的 Python bootstrap/purge 代码组成其中
-私有的 `ds5bridge_backend` package。前端通过 Decky 专用 control adapter 遵循
-Steam CommonUI 焦点模型；桌面 shell 仍使用普通 HTML 控件，同时共享同一套状态、
-校验和布局组件。
+私有的 `ds5bridge_backend` package。Decky 前端是适配 Steam 的纵向页面栈：概览
+不拦截 B，每个子页通过 `Focusable.onCancelButton` 返回，每个交互项都是全宽
+CommonUI 焦点行，下拉与滑杆保持左右调节语义。桌面 shell 保留较宽的 HTML 布局；
+两个 shell 共享同一 core 状态、协议、校验和 bridge hook，只分离导航与控件呈现。
 
 桌面 Tauri shell 是非特权进程。两个前端使用同一个版本化、逐行 Unix socket
 协议；所有授权、所有权和状态校验都在 daemon 内，UI 按钮不是信任边界。

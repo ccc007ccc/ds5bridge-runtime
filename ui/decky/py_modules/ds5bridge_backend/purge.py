@@ -26,7 +26,7 @@ from typing import Callable, Iterable
 
 PRODUCT = "ds5bridge"
 PAYLOAD_MANIFEST_SCHEMA = 1
-SETTINGS_VERSION = 1
+SETTINGS_VERSIONS = {1, 2}
 LIFECYCLE_SCHEMA = 1
 KERNEL_STATE_SCHEMA = 5
 CACHE_RECEIPT_SCHEMA = 1
@@ -402,26 +402,35 @@ def _validate_version(planner: _Planner, directory: Path, release_id: str) -> No
 
 
 def _validate_settings(value: object) -> None:
-    allowed = {
+    common = {
         "version",
         "poll_mode",
         "output_route",
         "haptics",
-        "haptics_gain_percent",
         "microphone",
         "microphone_source",
         "speaker_hardware_gain",
-        "trigger_feedback_reduction",
         "idle_disconnect_minutes",
         "buffer_len",
         "interval_us",
         "trim",
     }
-    if not isinstance(value, dict) or not set(value).issubset(allowed):
+    if not isinstance(value, dict):
         raise PurgeError("settings.json has unknown fields")
-    version = value.get("version", SETTINGS_VERSION)
-    if not _is_int(version) or version != SETTINGS_VERSION:
+    version = value.get("version", 1)
+    if not _is_int(version) or version not in SETTINGS_VERSIONS:
         raise PurgeError(f"unsupported settings version {version!r}")
+    versioned = (
+        {"haptics_gain_percent", "trigger_feedback_reduction"}
+        if version == 1
+        else {
+            "rumble_intensity_adjustment",
+            "haptics_intensity_adjustment",
+            "trigger_intensity_adjustment",
+        }
+    )
+    if not set(value).issubset(common | versioned):
+        raise PurgeError("settings.json has unknown fields")
     enum_fields = {
         "poll_mode": {"realtime", "250", "500"},
         "output_route": {"auto", "builtin", "headset", "off"},
@@ -434,16 +443,28 @@ def _validate_settings(value: object) -> None:
         if name in value and type(value[name]) is not bool:
             raise PurgeError(f"settings.json has invalid {name}")
     unsigned_limits = {
-        "haptics_gain_percent": 0xFFFF,
         "speaker_hardware_gain": 0xFF,
-        "trigger_feedback_reduction": 0xFF,
         "idle_disconnect_minutes": 0xFFFF,
         "buffer_len": 0xFF,
         "interval_us": 0xFFFFFFFF,
     }
+    if version == 1:
+        unsigned_limits.update(
+            {"haptics_gain_percent": 0xFFFF, "trigger_feedback_reduction": 0xFF}
+        )
     for name, maximum in unsigned_limits.items():
         if name in value and (not _is_int(value[name]) or not 0 <= value[name] <= maximum):
             raise PurgeError(f"settings.json has invalid {name}")
+    if version == 2:
+        for name in (
+            "rumble_intensity_adjustment",
+            "haptics_intensity_adjustment",
+            "trigger_intensity_adjustment",
+        ):
+            if name in value and (
+                not _is_int(value[name]) or not -100 <= value[name] <= 100
+            ):
+                raise PurgeError(f"settings.json has invalid {name}")
     if "trim" in value:
         trim = value["trim"]
         fields = {

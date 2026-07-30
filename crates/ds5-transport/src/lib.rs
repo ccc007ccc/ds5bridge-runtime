@@ -203,8 +203,11 @@ pub enum Message {
     SetMicrophoneSource(MicrophoneSource),
     /// Override the controller's hardware speaker pre-gain; zero is automatic.
     SetSpeakerHardwareGain(u8),
-    /// Reduce adaptive-trigger motor power; zero follows the game.
-    SetTriggerFeedbackReduction(u8),
+    /// Signed feedback adjustments; zero follows the game byte-for-byte.
+    SetFeedbackIntensity {
+        rumble_adjustment: i8,
+        trigger_adjustment: i8,
+    },
     /// The gap between audio reports, in microseconds, changed while running.
     ///
     /// 20 000 is the arithmetic answer: a 480-sample frame at 48 kHz is 10 ms,
@@ -546,10 +549,23 @@ impl<S: ReportSink> Transmitter<S> {
                     self.state_dirty = true;
                 }
             }
-            Message::SetTriggerFeedbackReduction(reduction) => {
-                let reduction = reduction.min(output::MAX_TRIGGER_FEEDBACK_REDUCTION);
-                if self.tuning.trigger_feedback_reduction != reduction {
-                    self.tuning.trigger_feedback_reduction = reduction;
+            Message::SetFeedbackIntensity {
+                rumble_adjustment,
+                trigger_adjustment,
+            } => {
+                let rumble_adjustment = rumble_adjustment.clamp(
+                    output::MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+                    output::MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+                );
+                let trigger_adjustment = trigger_adjustment.clamp(
+                    output::MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+                    output::MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+                );
+                if self.tuning.rumble_intensity_adjustment != rumble_adjustment
+                    || self.tuning.trigger_intensity_adjustment != trigger_adjustment
+                {
+                    self.tuning.rumble_intensity_adjustment = rumble_adjustment;
+                    self.tuning.trigger_intensity_adjustment = trigger_adjustment;
                     self.state_dirty = true;
                 }
             }
@@ -1017,22 +1033,29 @@ mod tests {
     fn controller_tuning_is_applied_live_and_auto_reveals_game_state() {
         let (mut t, _tx, reports) = transmitter();
         t.accept(Message::SetSpeakerHardwareGain(99));
-        t.accept(Message::SetTriggerFeedbackReduction(99));
+        t.accept(Message::Output(rumble(100)));
+        t.accept(Message::SetFeedbackIntensity {
+            rumble_adjustment: 100,
+            trigger_adjustment: 0,
+        });
         assert_eq!(t.dispatch(), Some(Sent::State));
         let overridden = reports.try_recv().expect("tuning 0x31");
         assert_eq!(overridden[3 + 37] & 0x07, 7);
-        assert_eq!(overridden[3 + 36] >> 4, 10);
+        assert_eq!(overridden[3 + 2], 200);
         assert!(crc::verify(&overridden));
 
         t.accept(Message::SetSpeakerHardwareGain(0));
-        t.accept(Message::SetTriggerFeedbackReduction(0));
+        t.accept(Message::SetFeedbackIntensity {
+            rumble_adjustment: 0,
+            trigger_adjustment: 0,
+        });
         assert_eq!(t.dispatch(), Some(Sent::State));
         let automatic = reports.try_recv().expect("automatic 0x31");
         assert_eq!(
             automatic[3 + 37] & 0x07,
             output::DEFAULT_SET_STATE[37] & 0x07
         );
-        assert_eq!(automatic[3 + 36], output::DEFAULT_SET_STATE[36]);
+        assert_eq!(automatic[3 + 2], 100);
     }
 
     #[test]

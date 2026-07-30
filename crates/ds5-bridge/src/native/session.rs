@@ -76,11 +76,12 @@ fn input_has_user_activity(report: &[u8]) -> bool {
 pub struct Options {
     pub output_route: AudioOutputRoute,
     pub haptics: bool,
-    pub haptics_gain_percent: u16,
     pub microphone: bool,
     pub microphone_source: MicrophoneSource,
     pub speaker_hardware_gain: u8,
-    pub trigger_feedback_reduction: u8,
+    pub rumble_intensity_adjustment: i8,
+    pub haptics_intensity_adjustment: i8,
+    pub trigger_intensity_adjustment: i8,
     pub buffer_len: u8,
     pub interval_us: u32,
     pub hid_poll_mode: ds5_usb::HidPollMode,
@@ -92,11 +93,12 @@ impl Default for Options {
         Self {
             output_route: AudioOutputRoute::Auto,
             haptics: true,
-            haptics_gain_percent: ds5_audio::MIN_HAPTICS_GAIN_PERCENT,
             microphone: false,
             microphone_source: MicrophoneSource::Auto,
             speaker_hardware_gain: 0,
-            trigger_feedback_reduction: 0,
+            rumble_intensity_adjustment: 0,
+            haptics_intensity_adjustment: 0,
+            trigger_intensity_adjustment: 0,
             buffer_len: ds5_audio::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: ds5_audio::DEFAULT_AUDIO_INTERVAL_US,
             hid_poll_mode: ds5_usb::DEFAULT_HID_POLL_MODE,
@@ -506,11 +508,16 @@ impl NativeSession {
             }
             audio.set_output_route(options.output_route);
             audio.set_haptics(options.haptics);
-            audio.set_haptics_gain(options.haptics_gain_percent);
+            audio.set_haptics_gain(ds5_audio::feedback_adjustment_gain_percent(
+                options.haptics_intensity_adjustment,
+            ));
             audio.set_microphone_source(options.microphone_source);
             audio.set_mic(options.microphone);
             audio.set_speaker_hardware_gain(options.speaker_hardware_gain);
-            audio.set_trigger_feedback_reduction(options.trigger_feedback_reduction);
+            audio.set_feedback_intensity(
+                options.rumble_intensity_adjustment,
+                options.trigger_intensity_adjustment,
+            );
             audio.set_trim(options.trim);
             audio.set_buffer_len(options.buffer_len);
             audio.set_audio_interval(options.interval_us.clamp(
@@ -520,14 +527,15 @@ impl NativeSession {
             ds5_diagnostic::record(
                 "native",
                 format_args!(
-                    "audio_configured output_route={} haptics={} haptics_gain={} mic={} mic_source={} speaker_hardware_gain={} trigger_feedback_reduction={} buffer_len={} interval_us={}",
+                    "audio_configured output_route={} haptics={} mic={} mic_source={} speaker_hardware_gain={} rumble_intensity_adjustment={} haptics_intensity_adjustment={} trigger_intensity_adjustment={} buffer_len={} interval_us={}",
                     options.output_route.as_str(),
                     options.haptics,
-                    options.haptics_gain_percent,
                     options.microphone,
                     options.microphone_source.as_str(),
                     options.speaker_hardware_gain,
-                    options.trigger_feedback_reduction,
+                    options.rumble_intensity_adjustment,
+                    options.haptics_intensity_adjustment,
+                    options.trigger_intensity_adjustment,
                     options.buffer_len,
                     options.interval_us.clamp(
                         ds5_audio::MIN_AUDIO_INTERVAL_US,
@@ -716,16 +724,19 @@ impl NativeSession {
         }
     }
 
-    pub fn set_haptics_gain(&self, percent: u16) {
-        if let Some(audio) = self.audio.as_ref() {
-            audio.set_haptics_gain(percent);
-        }
-    }
-
-    pub fn set_controller_tuning(&self, speaker_hardware_gain: u8, trigger_reduction: u8) {
+    pub fn set_controller_tuning(
+        &self,
+        speaker_hardware_gain: u8,
+        rumble_adjustment: i8,
+        haptics_adjustment: i8,
+        trigger_adjustment: i8,
+    ) {
         if let Some(audio) = self.audio.as_ref() {
             audio.set_speaker_hardware_gain(speaker_hardware_gain);
-            audio.set_trigger_feedback_reduction(trigger_reduction);
+            audio.set_haptics_gain(ds5_audio::feedback_adjustment_gain_percent(
+                haptics_adjustment,
+            ));
+            audio.set_feedback_intensity(rumble_adjustment, trigger_adjustment);
         }
     }
 

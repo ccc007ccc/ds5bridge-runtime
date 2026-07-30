@@ -56,12 +56,14 @@ helper import is invalid even if it works from a developer shell. The Python
 tests and staged-payload verifier reproduce this Loader import boundary with
 bytecode writes disabled, and the ZIP audit rejects Python caches.
 
-Browser focus is not Steam gamepad focus. Shared interactive components must
-use the platform-control adapter: the desktop fallback renders HTML controls,
-while the Decky shell renders CommonUI `Field`, `ToggleField`, `DropdownItem`
-and `SliderField` controls inside a column-flow `Focusable` tree. Do not add raw buttons,
-inputs, selects or browser confirmation dialogs to a shared path without a
-Decky adapter and activation test.
+Browser focus is not Steam gamepad focus. The desktop keeps the shared HTML
+panel, while Decky owns a presentation-only vertical page stack built from
+CommonUI `Field`, `ToggleField`, `DropdownItem`, `SliderField` and
+`ConfirmModal`. Both use the same `Bridge` hook and core types. Overview must
+not capture B; every subpage uses `Focusable.onCancelButton` to return to its
+parent. Never add a horizontal row of independent focus targets to Decky: use a
+dropdown, slider or full-width vertical action instead. Tests must cover
+activation, B navigation and left/right signed-slider bounds.
 
 ## Tauri and ordinary packages
 

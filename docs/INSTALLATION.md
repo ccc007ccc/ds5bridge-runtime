@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current public `v0.1.2` release is an Installer Preview. Installation can
+The current public `v0.1.3` release is an Installer Preview. Installation can
 be tested, but bridge activation is intentionally blocked until a product
 Stage 8 kernel bundle is published.
 

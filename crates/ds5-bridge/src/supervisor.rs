@@ -1,6 +1,6 @@
 //! Own the native USB bridge lifecycle and the reconnect-safe hooked claim.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -38,11 +38,12 @@ pub struct AudioState {
     pub interval_us: u32,
     pub output_route: AudioOutputRoute,
     pub haptics: bool,
-    pub haptics_gain_percent: u16,
     pub mic: bool,
     pub microphone_source: MicrophoneSource,
     pub speaker_hardware_gain: u8,
-    pub trigger_feedback_reduction: u8,
+    pub rumble_intensity_adjustment: i8,
+    pub haptics_intensity_adjustment: i8,
+    pub trigger_intensity_adjustment: i8,
     pub trim: AudioTrim,
 }
 
@@ -51,11 +52,12 @@ pub struct Supervisor {
     metrics: Arc<Metrics>,
     output_route: AtomicU8,
     haptics_wanted: AtomicBool,
-    haptics_gain_percent: AtomicU16,
     mic_wanted: AtomicBool,
     microphone_source: AtomicU8,
     speaker_hardware_gain: AtomicU8,
-    trigger_feedback_reduction: AtomicU8,
+    rumble_intensity_adjustment: AtomicI8,
+    haptics_intensity_adjustment: AtomicI8,
+    trigger_intensity_adjustment: AtomicI8,
     idle_disconnect_minutes: AtomicU16,
     buffer_len: AtomicU8,
     audio_interval: AtomicU32,
@@ -78,11 +80,12 @@ impl Supervisor {
             metrics,
             output_route: AtomicU8::new(AudioOutputRoute::Auto.code()),
             haptics_wanted: AtomicBool::new(true),
-            haptics_gain_percent: AtomicU16::new(ds5_audio::MIN_HAPTICS_GAIN_PERCENT),
             mic_wanted: AtomicBool::new(false),
             microphone_source: AtomicU8::new(MicrophoneSource::Auto.code()),
             speaker_hardware_gain: AtomicU8::new(0),
-            trigger_feedback_reduction: AtomicU8::new(0),
+            rumble_intensity_adjustment: AtomicI8::new(0),
+            haptics_intensity_adjustment: AtomicI8::new(0),
+            trigger_intensity_adjustment: AtomicI8::new(0),
             idle_disconnect_minutes: AtomicU16::new(0),
             buffer_len: AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
             audio_interval: AtomicU32::new(ds5_audio::DEFAULT_AUDIO_INTERVAL_US),
@@ -255,28 +258,41 @@ impl Supervisor {
             .expect("the supervisor stores only valid microphone sources")
     }
 
-    pub fn set_haptics_gain(&self, percent: u16) {
-        let percent = percent.clamp(
-            ds5_audio::MIN_HAPTICS_GAIN_PERCENT,
-            ds5_audio::MAX_HAPTICS_GAIN_PERCENT,
-        );
-        self.haptics_gain_percent.store(percent, Ordering::Relaxed);
-        if let Phase::Active(running) = &*self.lock() {
-            running.session.set_haptics_gain(percent);
-        }
-    }
-
-    pub fn set_controller_tuning(&self, speaker_gain: u8, trigger_reduction: u8) {
+    pub fn set_controller_tuning(
+        &self,
+        speaker_gain: u8,
+        rumble_adjustment: i8,
+        haptics_adjustment: i8,
+        trigger_adjustment: i8,
+    ) {
         let speaker_gain = speaker_gain.min(ds5_audio::MAX_SPEAKER_HARDWARE_GAIN);
-        let trigger_reduction = trigger_reduction.min(ds5_audio::MAX_TRIGGER_FEEDBACK_REDUCTION);
+        let rumble_adjustment = rumble_adjustment.clamp(
+            ds5_audio::MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+            ds5_audio::MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+        );
+        let haptics_adjustment = haptics_adjustment.clamp(
+            ds5_audio::MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+            ds5_audio::MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+        );
+        let trigger_adjustment = trigger_adjustment.clamp(
+            ds5_audio::MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+            ds5_audio::MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+        );
         self.speaker_hardware_gain
             .store(speaker_gain, Ordering::Relaxed);
-        self.trigger_feedback_reduction
-            .store(trigger_reduction, Ordering::Relaxed);
+        self.rumble_intensity_adjustment
+            .store(rumble_adjustment, Ordering::Relaxed);
+        self.haptics_intensity_adjustment
+            .store(haptics_adjustment, Ordering::Relaxed);
+        self.trigger_intensity_adjustment
+            .store(trigger_adjustment, Ordering::Relaxed);
         if let Phase::Active(running) = &*self.lock() {
-            running
-                .session
-                .set_controller_tuning(speaker_gain, trigger_reduction);
+            running.session.set_controller_tuning(
+                speaker_gain,
+                rumble_adjustment,
+                haptics_adjustment,
+                trigger_adjustment,
+            );
         }
     }
 
@@ -379,11 +395,12 @@ impl Supervisor {
             interval_us: self.audio_interval.load(Ordering::Relaxed),
             output_route: self.audio_output_route(),
             haptics: self.haptics_wanted.load(Ordering::Relaxed),
-            haptics_gain_percent: self.haptics_gain_percent.load(Ordering::Relaxed),
             mic: self.mic_wanted.load(Ordering::Relaxed),
             microphone_source: self.microphone_source(),
             speaker_hardware_gain: self.speaker_hardware_gain.load(Ordering::Relaxed),
-            trigger_feedback_reduction: self.trigger_feedback_reduction.load(Ordering::Relaxed),
+            rumble_intensity_adjustment: self.rumble_intensity_adjustment.load(Ordering::Relaxed),
+            haptics_intensity_adjustment: self.haptics_intensity_adjustment.load(Ordering::Relaxed),
+            trigger_intensity_adjustment: self.trigger_intensity_adjustment.load(Ordering::Relaxed),
             trim: self.audio_trim(),
         }
     }
@@ -511,11 +528,12 @@ impl Supervisor {
         let options = NativeOptions {
             output_route: self.audio_output_route(),
             haptics: self.haptics_wanted.load(Ordering::Relaxed),
-            haptics_gain_percent: self.haptics_gain_percent.load(Ordering::Relaxed),
             microphone: self.mic_wanted.load(Ordering::Relaxed),
             microphone_source: self.microphone_source(),
             speaker_hardware_gain: self.speaker_hardware_gain.load(Ordering::Relaxed),
-            trigger_feedback_reduction: self.trigger_feedback_reduction.load(Ordering::Relaxed),
+            rumble_intensity_adjustment: self.rumble_intensity_adjustment.load(Ordering::Relaxed),
+            haptics_intensity_adjustment: self.haptics_intensity_adjustment.load(Ordering::Relaxed),
+            trigger_intensity_adjustment: self.trigger_intensity_adjustment.load(Ordering::Relaxed),
             buffer_len: self.buffer_len.load(Ordering::Relaxed),
             interval_us: self.audio_interval.load(Ordering::Relaxed),
             hid_poll_mode: self.hid_poll_mode(),
@@ -524,14 +542,15 @@ impl Supervisor {
         ds5_diagnostic::record(
             "supervisor",
             format_args!(
-                "build address={address} output_route={} haptics={} haptics_gain={} mic={} mic_source={} speaker_hardware_gain={} trigger_feedback_reduction={} buffer_len={} interval_us={} hid_poll_mode={} trim={:?}",
+                "build address={address} output_route={} haptics={} mic={} mic_source={} speaker_hardware_gain={} rumble_intensity_adjustment={} haptics_intensity_adjustment={} trigger_intensity_adjustment={} buffer_len={} interval_us={} hid_poll_mode={} trim={:?}",
                 options.output_route.as_str(),
                 options.haptics,
-                options.haptics_gain_percent,
                 options.microphone,
                 options.microphone_source.as_str(),
                 options.speaker_hardware_gain,
-                options.trigger_feedback_reduction,
+                options.rumble_intensity_adjustment,
+                options.haptics_intensity_adjustment,
+                options.trigger_intensity_adjustment,
                 options.buffer_len,
                 options.interval_us,
                 options.hid_poll_mode,

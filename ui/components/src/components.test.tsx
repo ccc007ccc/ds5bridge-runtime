@@ -105,11 +105,12 @@ function bridgeFixture(): Bridge {
     resetSettings: vi.fn(),
     setOutputRoute: vi.fn(),
     setHaptics: vi.fn(),
-    setHapticsGain: vi.fn(),
+    setRumbleIntensityAdjustment: vi.fn(),
+    setHapticsIntensityAdjustment: vi.fn(),
     setMic: vi.fn(),
     setMicrophoneSource: vi.fn(),
     setSpeakerHardwareGain: vi.fn(),
-    setTriggerFeedbackReduction: vi.fn(),
+    setTriggerIntensityAdjustment: vi.fn(),
     setIdleDisconnect: vi.fn(),
     setPollMode: vi.fn(),
     setBuffer: vi.fn(),
@@ -175,7 +176,9 @@ describe("the shared operational panel", () => {
       }
       fireEvent.click(screen.getByTestId("input-poll-500"));
       expect(bridge.setPollMode).toHaveBeenCalledWith("500");
-      expect(screen.getByTestId("controller-trigger-reduction")).toBeTruthy();
+      expect(screen.getByTestId("controller-rumble-intensity")).toBeTruthy();
+      expect(screen.getByTestId("controller-haptics-intensity")).toBeTruthy();
+      expect(screen.getByTestId("controller-trigger-intensity")).toBeTruthy();
       expect(screen.getByTestId("controller-idle-disconnect")).toBeTruthy();
       expect(screen.getByTestId("input-reset-defaults")).toBeTruthy();
 
@@ -183,7 +186,6 @@ describe("the shared operational panel", () => {
       for (const control of [
         "audio-output-route",
         "audio-haptics",
-        "audio-haptics-gain",
         "audio-mic",
         "audio-microphone-source",
         "audio-speaker-hardware-gain",
@@ -242,6 +244,21 @@ describe("the shared operational panel", () => {
     expect(bridge.resetSettings).toHaveBeenCalledWith("system");
     expect(bridge.resetSettings).toHaveBeenCalledTimes(3);
   });
+
+  it("keeps Input restore available when only HD haptics differs", () => {
+    const bridge = bridgeFixture();
+    bridge.status = {
+      ...bridge.status,
+      controller: {
+        ...bridge.status.controller,
+        haptics_intensity_adjustment: 25,
+      },
+    };
+    render(<BridgePanel bridge={bridge} />);
+
+    fireEvent.click(screen.getByTestId("page-input"));
+    expect(screen.getByTestId("input-reset-defaults")).toHaveProperty("disabled", false);
+  });
 });
 
 describe("the input section", () => {
@@ -259,25 +276,49 @@ describe("the input section", () => {
 });
 
 describe("the controller settings section", () => {
-  it("commits trigger reduction and idle timeout independently", () => {
+  it("shows the neutral point as an explicit 0% pass-through", () => {
+    render(
+      <ControllerSection
+        controller={DEFAULT_CONTROLLER_STATUS}
+        onRumbleIntensityAdjustment={() => {}}
+        onHapticsIntensityAdjustment={() => {}}
+        onTriggerIntensityAdjustment={() => {}}
+      />,
+    );
+    expect(screen.getAllByText("0%", { exact: true })).toHaveLength(3);
+  });
+
+  it("commits signed rumble, haptics, trigger, and idle settings independently", () => {
     vi.useFakeTimers();
+    const rumble = vi.fn();
+    const haptics = vi.fn();
     const trigger = vi.fn();
     const idle = vi.fn();
     render(
       <ControllerSection
         controller={DEFAULT_CONTROLLER_STATUS}
-        onTriggerFeedbackReduction={trigger}
+        onRumbleIntensityAdjustment={rumble}
+        onHapticsIntensityAdjustment={haptics}
+        onTriggerIntensityAdjustment={trigger}
         onIdleDisconnect={idle}
       />,
     );
-    fireEvent.change(screen.getByTestId("controller-trigger-reduction"), {
-      target: { value: "4" },
+    fireEvent.change(screen.getByTestId("controller-rumble-intensity"), {
+      target: { value: "45" },
+    });
+    fireEvent.change(screen.getByTestId("controller-haptics-intensity"), {
+      target: { value: "-15" },
+    });
+    fireEvent.change(screen.getByTestId("controller-trigger-intensity"), {
+      target: { value: "-40" },
     });
     fireEvent.change(screen.getByTestId("controller-idle-disconnect"), {
       target: { value: "17" },
     });
     act(() => vi.advanceTimersByTime(150));
-    expect(trigger).toHaveBeenCalledWith(4);
+    expect(rumble).toHaveBeenCalledWith(45);
+    expect(haptics).toHaveBeenCalledWith(-15);
+    expect(trigger).toHaveBeenCalledWith(-40);
     expect(idle).toHaveBeenCalledWith(17);
   });
 });
@@ -1172,27 +1213,21 @@ describe("the audio section", () => {
     expect(buffer).toHaveBeenCalledWith(160);
   });
 
-  it("commits haptics and hardware gain without coupling them", () => {
+  it("commits speaker hardware gain independently", () => {
     vi.useFakeTimers();
-    const hapticsGain = vi.fn();
     const hardwareGain = vi.fn();
     render(
       <AudioSection
         audio={audio}
         bridged
         {...requiredAudioHandlers}
-        onHapticsGain={hapticsGain}
         onSpeakerHardwareGain={hardwareGain}
       />,
     );
-    fireEvent.change(screen.getByTestId("audio-haptics-gain"), {
-      target: { value: "135" },
-    });
     fireEvent.change(screen.getByTestId("audio-speaker-hardware-gain"), {
       target: { value: "6" },
     });
     act(() => vi.advanceTimersByTime(150));
-    expect(hapticsGain).toHaveBeenCalledWith(135);
     expect(hardwareGain).toHaveBeenCalledWith(6);
   });
 

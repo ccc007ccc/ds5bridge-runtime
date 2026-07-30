@@ -88,11 +88,15 @@ down the complete USB parent. There is no input-only or synthetic-audio mode.
   trims.
 - Every trim defaults to `0 mB` (`0 dB`, exact `1.0x`). Unity must leave samples
   bit-exact; non-unity processing saturates rather than wrapping.
-- Haptics master gain defaults to `100%` and supports `100-200%` after
-  per-channel calibration.
-- Controller speaker hardware gain and trigger-feedback reduction default to
-  automatic `0`, which preserves the latest game-owned value. A nonzero override
-  modifies only its own controller field at send time.
+- Classic rumble, HD haptics and adaptive-trigger intensity are three independent
+  signed adjustments from `-100%` to `+100%`. Each defaults to neutral `0%`,
+  which preserves the game-owned value; left weakens and right strengthens.
+- Classic rumble scales only the two rumble bytes, HD haptics scales only the
+  rear actuator PCM channels, and adaptive-trigger intensity scales only the
+  documented force fields of recognised official effects. Unknown trigger
+  effects remain byte-exact.
+- Controller speaker hardware gain defaults to automatic `0` and modifies only
+  its controller field at send time.
 
 ## Scheduling contract
 
@@ -141,6 +145,9 @@ host output state.
 - `/var/lib/ds5bridge/settings.json` is the only persistent runtime preference
   file. It is versioned, private and atomically replaced; malformed settings are
   rejected as a whole.
+- Settings schema 2 stores the three signed feedback adjustments separately.
+  Schema 1 haptics gain migrates only to HD haptics, trigger reduction migrates
+  to a negative adaptive-trigger adjustment, and classic rumble remains zero.
 - Restoring defaults is page-scoped and daemon-owned. Input and Audio each use
   one control request that restores every setting displayed on that page while
   preserving other pages; System restores only the kernel load policy.

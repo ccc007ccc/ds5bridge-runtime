@@ -124,10 +124,12 @@ DualSense receives those controls in firmware; guessing a second software gain
 attenuates both audio and haptics. DS5Bridge's optional per-channel calibration
 is separate, defaults to exact unity and is explicit in the UI.
 
-Audible output and HD haptics are independent gates. Output and microphone
-Controller speaker hardware gain and trigger feedback reduction are applied at
-send time to a copy of the newest host state; automatic `0` leaves host-owned
-fields untouched.
+Audible output and HD haptics are independent gates. Classic rumble, HD haptics
+and adaptive triggers also have independent signed intensity adjustments.
+Rumble and recognised trigger force are applied at send time to a copy of the
+newest host state; HD haptics uses a separate actuator-channel PCM gain.
+Neutral `0%` leaves each game-owned path untouched. Controller speaker
+hardware gain remains a separate send-time override.
 
 ## Ownership and shutdown
 
@@ -192,9 +194,12 @@ on that process staying alive.
 Decky Loader executes the root `main.py` by file location and makes only the
 plugin's `py_modules` directory importable. DS5Bridge's Python bootstrap and
 purge code therefore form the private `ds5bridge_backend` package there. The
-frontend follows Steam's CommonUI focus model through a Decky-only control
-adapter; the desktop shell keeps ordinary HTML controls while sharing the same
-state, validation and layout components.
+Decky frontend is a Steam-native vertical page stack: Overview does not capture
+B, each subpage returns with `Focusable.onCancelButton`, every interactive row
+is a full-width CommonUI target, and dropdowns/sliders keep left/right
+adjustment semantics. The desktop shell keeps its wider HTML layout. Both
+shells share the same core status, protocol, validation and bridge hook; only
+their navigation and control presentation differ.
 
 The desktop Tauri shell is unprivileged. Both front ends use the same
 newline-delimited, versioned Unix-socket protocol. The daemon performs every

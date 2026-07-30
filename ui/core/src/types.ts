@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 13;
 
 export type BridgeState =
   | "no_controller"
@@ -258,9 +258,13 @@ export const DEFAULT_INPUT_STATUS: InputStatus = {
 };
 
 export interface ControllerStatus {
-  /** Zero preserves the latest value requested by the game. */
-  trigger_feedback_reduction: number;
-  trigger_feedback_reduction_max: number;
+  /** Signed percent adjustments; zero preserves the game's feedback. */
+  rumble_intensity_adjustment: number;
+  haptics_intensity_adjustment: number;
+  trigger_intensity_adjustment: number;
+  intensity_adjustment_min: number;
+  intensity_adjustment_max: number;
+  intensity_adjustment_step: number;
   /** Zero disables idle disconnection. */
   idle_disconnect_minutes: number;
   idle_disconnect_min_minutes: number;
@@ -269,8 +273,12 @@ export interface ControllerStatus {
 }
 
 export const DEFAULT_CONTROLLER_STATUS: ControllerStatus = {
-  trigger_feedback_reduction: 0,
-  trigger_feedback_reduction_max: 10,
+  rumble_intensity_adjustment: 0,
+  haptics_intensity_adjustment: 0,
+  trigger_intensity_adjustment: 0,
+  intensity_adjustment_min: -100,
+  intensity_adjustment_max: 100,
+  intensity_adjustment_step: 5,
   idle_disconnect_minutes: 0,
   idle_disconnect_min_minutes: 0,
   idle_disconnect_max_minutes: 60,
@@ -293,10 +301,6 @@ export interface AudioStatus {
   output_route: AudioOutputRoute;
   output_route_choices: AudioOutputRoute[];
   haptics: boolean;
-  haptics_gain_percent: number;
-  haptics_gain_min_percent: number;
-  haptics_gain_max_percent: number;
-  haptics_gain_step_percent: number;
   mic: boolean;
   microphone_source: MicrophoneSource;
   microphone_source_choices: MicrophoneSource[];
@@ -336,10 +340,6 @@ export const DEFAULT_AUDIO_STATUS: AudioStatus = {
   output_route: "auto",
   output_route_choices: ["auto", "builtin", "headset", "off"],
   haptics: true,
-  haptics_gain_percent: 100,
-  haptics_gain_min_percent: 100,
-  haptics_gain_max_percent: 200,
-  haptics_gain_step_percent: 5,
   mic: false,
   microphone_source: "auto",
   microphone_source_choices: ["auto", "builtin", "headset", "off"],

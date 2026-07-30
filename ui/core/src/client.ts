@@ -189,13 +189,11 @@ export class BridgeClient {
     return this.request<Status>("audio.set", options);
   }
 
-  setHapticsGain(percent: number): Promise<Status> {
-    return this.request<Status>("audio.haptics_gain", { percent });
-  }
-
   setControllerTuning(options: {
     speaker_hardware_gain?: number;
-    trigger_feedback_reduction?: number;
+    rumble_intensity_adjustment?: number;
+    haptics_intensity_adjustment?: number;
+    trigger_intensity_adjustment?: number;
   }): Promise<Status> {
     return this.request<Status>("controller.tuning", options);
   }

@@ -1134,37 +1134,64 @@ export function InputSection({
 export function ControllerSection({
   controller,
   busy = false,
-  onTriggerFeedbackReduction,
+  onRumbleIntensityAdjustment,
+  onHapticsIntensityAdjustment,
+  onTriggerIntensityAdjustment,
   onIdleDisconnect,
   tokens = defaultTokens,
 }: Themed & {
   controller: ControllerStatus;
   busy?: boolean;
-  onTriggerFeedbackReduction?: (reduction: number) => void;
+  onRumbleIntensityAdjustment?: (adjustment: number) => void;
+  onHapticsIntensityAdjustment?: (adjustment: number) => void;
+  onTriggerIntensityAdjustment?: (adjustment: number) => void;
   onIdleDisconnect?: (minutes: number) => void;
 }) {
   return (
     <Section title={t("section.controller")} tokens={tokens}>
       <Subheading tokens={tokens}>{t("controller.response")}</Subheading>
-      {onTriggerFeedbackReduction ? (
+      {onRumbleIntensityAdjustment ? (
         <RangeSetting
-          label={t("controller.triggerReduction")}
-          hint={t("controller.triggerReductionHint")}
-          value={controller.trigger_feedback_reduction}
-          min={0}
-          max={controller.trigger_feedback_reduction_max}
-          step={1}
-          format={(value) =>
-            value === 0
-              ? t("value.automatic")
-              : t("controller.reductionLevel", {
-                  value,
-                  max: controller.trigger_feedback_reduction_max,
-                })
-          }
+          label={t("controller.rumbleIntensity")}
+          hint={t("controller.rumbleIntensityHint")}
+          value={controller.rumble_intensity_adjustment}
+          min={controller.intensity_adjustment_min}
+          max={controller.intensity_adjustment_max}
+          step={controller.intensity_adjustment_step}
+          format={formatSignedAdjustment}
           disabled={busy}
-          testId="controller-trigger-reduction"
-          onCommit={onTriggerFeedbackReduction}
+          testId="controller-rumble-intensity"
+          onCommit={onRumbleIntensityAdjustment}
+          tokens={tokens}
+        />
+      ) : null}
+      {onHapticsIntensityAdjustment ? (
+        <RangeSetting
+          label={t("controller.hapticsIntensity")}
+          hint={t("controller.hapticsIntensityHint")}
+          value={controller.haptics_intensity_adjustment}
+          min={controller.intensity_adjustment_min}
+          max={controller.intensity_adjustment_max}
+          step={controller.intensity_adjustment_step}
+          format={formatSignedAdjustment}
+          disabled={busy}
+          testId="controller-haptics-intensity"
+          onCommit={onHapticsIntensityAdjustment}
+          tokens={tokens}
+        />
+      ) : null}
+      {onTriggerIntensityAdjustment ? (
+        <RangeSetting
+          label={t("controller.triggerIntensity")}
+          hint={t("controller.triggerIntensityHint")}
+          value={controller.trigger_intensity_adjustment}
+          min={controller.intensity_adjustment_min}
+          max={controller.intensity_adjustment_max}
+          step={controller.intensity_adjustment_step}
+          format={formatSignedAdjustment}
+          disabled={busy}
+          testId="controller-trigger-intensity"
+          onCommit={onTriggerIntensityAdjustment}
           tokens={tokens}
         />
       ) : null}
@@ -1192,6 +1219,10 @@ export function ControllerSection({
   );
 }
 
+function formatSignedAdjustment(value: number): string {
+  return `${value > 0 ? "+" : ""}${value}%`;
+}
+
 /**
  * The speaker and microphone switches, and the microphone level meter.
  *
@@ -1206,7 +1237,6 @@ export function AudioSection({
   busy = false,
   onOutputRoute,
   onHaptics,
-  onHapticsGain,
   onMic,
   onMicrophoneSource,
   onSpeakerHardwareGain,
@@ -1224,7 +1254,6 @@ export function AudioSection({
   busy?: boolean;
   onOutputRoute: (route: AudioOutputRoute) => void;
   onHaptics: (on: boolean) => void;
-  onHapticsGain?: (percent: number) => void;
   onMic: (on: boolean) => void;
   onMicrophoneSource: (source: MicrophoneSource) => void;
   onSpeakerHardwareGain?: (gain: number) => void;
@@ -1261,21 +1290,6 @@ export function AudioSection({
         tokens={tokens}
         testId="audio-haptics"
       />
-      {onHapticsGain ? (
-        <RangeSetting
-          label={t("audio.hapticsGain")}
-          hint={t("audio.hapticsGainHint")}
-          value={audio.haptics_gain_percent}
-          min={audio.haptics_gain_min_percent}
-          max={audio.haptics_gain_max_percent}
-          step={audio.haptics_gain_step_percent}
-          format={(value) => `${value}%`}
-          disabled={busy || !audio.haptics}
-          testId="audio-haptics-gain"
-          onCommit={onHapticsGain}
-          tokens={tokens}
-        />
-      ) : null}
       <ToggleRow
         label={t("audio.mic")}
         hint={t("audio.micHint")}
@@ -1547,13 +1561,20 @@ export function Diagnostics({
     ],
     [t("diagnostics.outputRoute"), status.audio.output_route],
     [t("diagnostics.haptics"), String(status.audio.haptics)],
-    [t("diagnostics.hapticsGain"), `${status.audio.haptics_gain_percent}%`],
+    [
+      t("diagnostics.rumbleIntensity"),
+      formatSignedAdjustment(status.controller.rumble_intensity_adjustment),
+    ],
+    [
+      t("diagnostics.hapticsIntensity"),
+      formatSignedAdjustment(status.controller.haptics_intensity_adjustment),
+    ],
     [t("diagnostics.microphone"), String(status.audio.mic)],
     [t("diagnostics.microphoneSource"), status.audio.microphone_source],
     [t("diagnostics.speakerHardwareGain"), String(status.audio.speaker_hardware_gain)],
     [
-      t("diagnostics.triggerReduction"),
-      String(status.controller.trigger_feedback_reduction),
+      t("diagnostics.triggerIntensity"),
+      formatSignedAdjustment(status.controller.trigger_intensity_adjustment),
     ],
     [
       t("diagnostics.idleDisconnect"),

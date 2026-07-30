@@ -112,7 +112,7 @@ pub(crate) struct ChannelGains {
 
 impl From<AudioTrim> for ChannelGains {
     fn from(trim: AudioTrim) -> Self {
-        Self::new(trim, crate::MIN_HAPTICS_GAIN_PERCENT)
+        Self::new(trim, crate::DEFAULT_HAPTICS_GAIN_PERCENT)
     }
 }
 
@@ -205,12 +205,15 @@ mod tests {
     }
 
     #[test]
-    fn haptics_master_gain_scales_only_the_actuator_pair() {
-        let gains = ChannelGains::new(AudioTrim::UNITY, 150);
-        assert_eq!(gains.speaker_left(1_000), 1_000);
-        assert_eq!(gains.speaker_right(-1_000), -1_000);
-        assert_eq!(gains.haptics_left(1_000), 1_500);
-        assert_eq!(gains.haptics_right(-1_000), -1_500);
-        assert_eq!(gains.microphone(1_000), 1_000);
+    fn signed_haptics_intensity_scales_only_the_actuator_pair() {
+        let stronger = ChannelGains::new(AudioTrim::UNITY, 150);
+        let weaker = ChannelGains::new(AudioTrim::UNITY, 50);
+        assert_eq!(stronger.haptics_left(1_000), 1_500);
+        assert_eq!(stronger.haptics_right(-1_000), -1_500);
+        assert_eq!(weaker.haptics_left(1_000), 500);
+        assert_eq!(weaker.haptics_right(-1_000), -500);
+        assert_eq!(stronger.speaker_left(1_000), weaker.speaker_left(1_000));
+        assert_eq!(stronger.speaker_right(-1_000), weaker.speaker_right(-1_000));
+        assert_eq!(stronger.microphone(1_000), weaker.microphone(1_000));
     }
 }

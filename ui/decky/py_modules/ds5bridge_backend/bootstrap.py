@@ -884,7 +884,7 @@ class Bootstrap:
         runner: SystemRunner | None = None,
         require_root: bool = True,
     ) -> None:
-        self.layout = layout or Layout(Path(__file__).absolute().parent)
+        self.layout = layout or Layout(_plugin_root())
         self.owner = expected_owner
         self.architecture = _normal_architecture(architecture)
         self.runner = runner
@@ -1520,4 +1520,14 @@ class Bootstrap:
 def default_bootstrap() -> Bootstrap:
     """The only production layout exposed to the Decky backend."""
 
-    return Bootstrap(Layout(Path(__file__).absolute().parent))
+    return Bootstrap(Layout(_plugin_root()))
+
+
+def _plugin_root() -> Path:
+    """Locate the Decky root from its supported ``py_modules`` layout."""
+
+    backend_root = Path(__file__).absolute().parent
+    py_modules = backend_root.parent
+    if backend_root.name != "ds5bridge_backend" or py_modules.name != "py_modules":
+        raise BootstrapError("backend is outside the fixed Decky py_modules layout")
+    return py_modules.parent

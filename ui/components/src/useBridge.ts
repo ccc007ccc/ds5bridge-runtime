@@ -49,11 +49,12 @@ export interface Bridge {
   resetSettings: (scope: SettingsScope) => void;
   setOutputRoute: (route: AudioOutputRoute) => void;
   setHaptics: (on: boolean) => void;
-  setHapticsGain: (percent: number) => void;
+  setRumbleIntensityAdjustment: (adjustment: number) => void;
+  setHapticsIntensityAdjustment: (adjustment: number) => void;
   setMic: (on: boolean) => void;
   setMicrophoneSource: (source: MicrophoneSource) => void;
   setSpeakerHardwareGain: (gain: number) => void;
-  setTriggerFeedbackReduction: (reduction: number) => void;
+  setTriggerIntensityAdjustment: (adjustment: number) => void;
   setIdleDisconnect: (minutes: number) => void;
   /** Host-visible virtual USB HID input delivery policy. */
   setPollMode: (mode: HidPollMode) => void;
@@ -179,16 +180,28 @@ export function useBridge(
     [],
   );
 
-  const setHapticsGain = useCallback(
-    (percent: number) => {
+  const setRumbleIntensityAdjustment = useCallback(
+    (adjustment: number) => {
       const client = clientRef.current;
       if (!client) return;
-      updateAudioStatus(
-        { haptics_gain_percent: percent },
-        client.setHapticsGain(percent),
+      updateControllerStatus(
+        { rumble_intensity_adjustment: adjustment },
+        client.setControllerTuning({ rumble_intensity_adjustment: adjustment }),
       );
     },
-    [updateAudioStatus],
+    [updateControllerStatus],
+  );
+
+  const setHapticsIntensityAdjustment = useCallback(
+    (adjustment: number) => {
+      const client = clientRef.current;
+      if (!client) return;
+      updateControllerStatus(
+        { haptics_intensity_adjustment: adjustment },
+        client.setControllerTuning({ haptics_intensity_adjustment: adjustment }),
+      );
+    },
+    [updateControllerStatus],
   );
 
   const setSpeakerHardwareGain = useCallback(
@@ -203,13 +216,13 @@ export function useBridge(
     [updateAudioStatus],
   );
 
-  const setTriggerFeedbackReduction = useCallback(
-    (reduction: number) => {
+  const setTriggerIntensityAdjustment = useCallback(
+    (adjustment: number) => {
       const client = clientRef.current;
       if (!client) return;
       updateControllerStatus(
-        { trigger_feedback_reduction: reduction },
-        client.setControllerTuning({ trigger_feedback_reduction: reduction }),
+        { trigger_intensity_adjustment: adjustment },
+        client.setControllerTuning({ trigger_intensity_adjustment: adjustment }),
       );
     },
     [updateControllerStatus],
@@ -430,11 +443,12 @@ export function useBridge(
     resetSettings,
     setOutputRoute,
     setHaptics,
-    setHapticsGain,
+    setRumbleIntensityAdjustment,
+    setHapticsIntensityAdjustment,
     setMic,
     setMicrophoneSource,
     setSpeakerHardwareGain,
-    setTriggerFeedbackReduction,
+    setTriggerIntensityAdjustment,
     setIdleDisconnect,
   };
 }

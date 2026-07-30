@@ -51,8 +51,12 @@ const pages = [
 function inputUsesDefaults(status: Status): boolean {
   return (
     status.input.poll_mode === DEFAULT_INPUT_STATUS.poll_mode &&
-    status.controller.trigger_feedback_reduction ===
-      DEFAULT_CONTROLLER_STATUS.trigger_feedback_reduction &&
+    status.controller.rumble_intensity_adjustment ===
+      DEFAULT_CONTROLLER_STATUS.rumble_intensity_adjustment &&
+    status.controller.haptics_intensity_adjustment ===
+      DEFAULT_CONTROLLER_STATUS.haptics_intensity_adjustment &&
+    status.controller.trigger_intensity_adjustment ===
+      DEFAULT_CONTROLLER_STATUS.trigger_intensity_adjustment &&
     status.controller.idle_disconnect_minutes ===
       DEFAULT_CONTROLLER_STATUS.idle_disconnect_minutes
   );
@@ -64,7 +68,6 @@ function audioUsesDefaults(status: Status): boolean {
   return (
     audio.output_route === defaults.output_route &&
     audio.haptics === defaults.haptics &&
-    audio.haptics_gain_percent === defaults.haptics_gain_percent &&
     audio.mic === defaults.mic &&
     audio.microphone_source === defaults.microphone_source &&
     audio.speaker_hardware_gain === defaults.speaker_hardware_gain &&
@@ -316,7 +319,9 @@ export function BridgePanel({
             <ControllerSection
               controller={bridge.status.controller}
               busy={bridge.busy}
-              onTriggerFeedbackReduction={bridge.setTriggerFeedbackReduction}
+              onRumbleIntensityAdjustment={bridge.setRumbleIntensityAdjustment}
+              onHapticsIntensityAdjustment={bridge.setHapticsIntensityAdjustment}
+              onTriggerIntensityAdjustment={bridge.setTriggerIntensityAdjustment}
               onIdleDisconnect={bridge.setIdleDisconnect}
               tokens={tokens}
             />
@@ -352,7 +357,6 @@ export function BridgePanel({
             busy={bridge.busy}
             onOutputRoute={bridge.setOutputRoute}
             onHaptics={bridge.setHaptics}
-            onHapticsGain={bridge.setHapticsGain}
             onMic={bridge.setMic}
             onMicrophoneSource={bridge.setMicrophoneSource}
             onSpeakerHardwareGain={bridge.setSpeakerHardwareGain}

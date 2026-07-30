@@ -708,42 +708,6 @@ fn handle(
                 Err(error) => Response::failed(id.unwrap_or(0), "bad_request", error),
             }
         }
-        "audio.haptics_gain" => {
-            let Some(percent) = request
-                .params
-                .get("percent")
-                .and_then(|value| value.as_u64())
-                .and_then(|value| u16::try_from(value).ok())
-            else {
-                return id.map(|id| {
-                    encode(&Response::failed(
-                        id,
-                        "bad_request",
-                        "audio.haptics_gain requires an integer percent",
-                    ))
-                });
-            };
-            if !(ds5_bridge::MIN_HAPTICS_GAIN_PERCENT..=ds5_bridge::MAX_HAPTICS_GAIN_PERCENT)
-                .contains(&percent)
-            {
-                Response::failed(
-                    id.unwrap_or(0),
-                    "bad_request",
-                    format!(
-                        "percent must be {}..={}",
-                        ds5_bridge::MIN_HAPTICS_GAIN_PERCENT,
-                        ds5_bridge::MAX_HAPTICS_GAIN_PERCENT
-                    ),
-                )
-            } else {
-                supervisor.set_haptics_gain(percent);
-                serde_json::to_value(status_of(supervisor, lifecycle))
-                    .map(|value| Response::ok(id.unwrap_or(0), value))
-                    .unwrap_or_else(|error| {
-                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                    })
-            }
-        }
         "controller.tuning" => {
             let current = supervisor.audio_state();
             let speaker_gain = request
@@ -751,17 +715,50 @@ fn handle(
                 .get("speaker_hardware_gain")
                 .map(|value| value.as_u64().and_then(|value| u8::try_from(value).ok()))
                 .unwrap_or(Some(current.speaker_hardware_gain));
-            let trigger_reduction = request
+            let rumble_adjustment = request
                 .params
-                .get("trigger_feedback_reduction")
-                .map(|value| value.as_u64().and_then(|value| u8::try_from(value).ok()))
-                .unwrap_or(Some(current.trigger_feedback_reduction));
-            match (speaker_gain, trigger_reduction) {
-                (Some(speaker_gain), Some(trigger_reduction))
+                .get("rumble_intensity_adjustment")
+                .map(|value| value.as_i64().and_then(|value| i8::try_from(value).ok()))
+                .unwrap_or(Some(current.rumble_intensity_adjustment));
+            let haptics_adjustment = request
+                .params
+                .get("haptics_intensity_adjustment")
+                .map(|value| value.as_i64().and_then(|value| i8::try_from(value).ok()))
+                .unwrap_or(Some(current.haptics_intensity_adjustment));
+            let trigger_adjustment = request
+                .params
+                .get("trigger_intensity_adjustment")
+                .map(|value| value.as_i64().and_then(|value| i8::try_from(value).ok()))
+                .unwrap_or(Some(current.trigger_intensity_adjustment));
+            match (
+                speaker_gain,
+                rumble_adjustment,
+                haptics_adjustment,
+                trigger_adjustment,
+            ) {
+                (
+                    Some(speaker_gain),
+                    Some(rumble_adjustment),
+                    Some(haptics_adjustment),
+                    Some(trigger_adjustment),
+                )
                     if speaker_gain <= ds5_bridge::MAX_SPEAKER_HARDWARE_GAIN
-                        && trigger_reduction <= ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION =>
+                        && (ds5_bridge::MIN_FEEDBACK_INTENSITY_ADJUSTMENT
+                            ..=ds5_bridge::MAX_FEEDBACK_INTENSITY_ADJUSTMENT)
+                            .contains(&rumble_adjustment)
+                        && (ds5_bridge::MIN_FEEDBACK_INTENSITY_ADJUSTMENT
+                            ..=ds5_bridge::MAX_FEEDBACK_INTENSITY_ADJUSTMENT)
+                            .contains(&haptics_adjustment)
+                        && (ds5_bridge::MIN_FEEDBACK_INTENSITY_ADJUSTMENT
+                            ..=ds5_bridge::MAX_FEEDBACK_INTENSITY_ADJUSTMENT)
+                            .contains(&trigger_adjustment) =>
                 {
-                    supervisor.set_controller_tuning(speaker_gain, trigger_reduction);
+                    supervisor.set_controller_tuning(
+                        speaker_gain,
+                        rumble_adjustment,
+                        haptics_adjustment,
+                        trigger_adjustment,
+                    );
                     serde_json::to_value(status_of(supervisor, lifecycle))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
@@ -772,9 +769,10 @@ fn handle(
                     id.unwrap_or(0),
                     "bad_request",
                     format!(
-                        "speaker_hardware_gain must be 0..={} and trigger_feedback_reduction must be 0..={}",
+                        "speaker_hardware_gain must be 0..={} and feedback adjustments must be {}..={}",
                         ds5_bridge::MAX_SPEAKER_HARDWARE_GAIN,
-                        ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION
+                        ds5_bridge::MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+                        ds5_bridge::MAX_FEEDBACK_INTENSITY_ADJUSTMENT
                     ),
                 ),
             }
@@ -1256,18 +1254,20 @@ mod tests {
 
         let response = direct_request(
             &supervisor,
-            r#"{"id":2,"method":"audio.haptics_gain","params":{"percent":145}}"#,
-        );
-        assert_eq!(response["result"]["audio"]["haptics_gain_percent"], 145);
-
-        let response = direct_request(
-            &supervisor,
-            r#"{"id":3,"method":"controller.tuning","params":{"speaker_hardware_gain":6,"trigger_feedback_reduction":4}}"#,
+            r#"{"id":3,"method":"controller.tuning","params":{"speaker_hardware_gain":6,"rumble_intensity_adjustment":45,"haptics_intensity_adjustment":20,"trigger_intensity_adjustment":-40}}"#,
         );
         assert_eq!(response["result"]["audio"]["speaker_hardware_gain"], 6);
         assert_eq!(
-            response["result"]["controller"]["trigger_feedback_reduction"],
-            4
+            response["result"]["controller"]["rumble_intensity_adjustment"],
+            45
+        );
+        assert_eq!(
+            response["result"]["controller"]["haptics_intensity_adjustment"],
+            20
+        );
+        assert_eq!(
+            response["result"]["controller"]["trigger_intensity_adjustment"],
+            -40
         );
 
         let response = direct_request(
@@ -1307,7 +1307,7 @@ mod tests {
         supervisor
             .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed250)
             .unwrap();
-        supervisor.set_controller_tuning(5, 3);
+        supervisor.set_controller_tuning(5, 30, 20, -30);
         supervisor.set_idle_disconnect_minutes(9);
 
         let reset = direct_request(
@@ -1316,7 +1316,15 @@ mod tests {
         );
         assert_eq!(reset["result"]["input"]["poll_mode"], "realtime");
         assert_eq!(
-            reset["result"]["controller"]["trigger_feedback_reduction"],
+            reset["result"]["controller"]["rumble_intensity_adjustment"],
+            0
+        );
+        assert_eq!(
+            reset["result"]["controller"]["haptics_intensity_adjustment"],
+            0
+        );
+        assert_eq!(
+            reset["result"]["controller"]["trigger_intensity_adjustment"],
             0
         );
         assert_eq!(reset["result"]["controller"]["idle_disconnect_minutes"], 0);

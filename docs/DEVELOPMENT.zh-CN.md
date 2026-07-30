@@ -50,11 +50,12 @@ Decky Loader 按文件位置导入插件根目录的 `main.py`，Python module p
 仍是错误。Python 测试与 staged-payload verifier 会在禁止写 bytecode 的情况下
 复现这一 Loader 边界，ZIP 审计也拒绝 Python cache。
 
-浏览器焦点不等于 Steam 手柄焦点。共享交互组件必须走 platform-control
-adapter：桌面 fallback 使用 HTML 控件，Decky shell 则在纵向 flow 的 `Focusable` 树内使用
-CommonUI 的 `Field`、`ToggleField`、`DropdownItem` 和 `SliderField`。不得在共享
-路径直接增加 raw button/input/select 或浏览器确认弹窗而不提供 Decky adapter
-和激活测试。
+浏览器焦点不等于 Steam 手柄焦点。桌面保留共享 HTML panel；Decky 单独拥有只负责
+呈现的纵向页面栈，使用 CommonUI 的 `Field`、`ToggleField`、`DropdownItem`、
+`SliderField` 和 `ConfirmModal`，两边仍共享同一个 `Bridge` hook 与 core type。
+概览不得拦截 B，每个子页通过 `Focusable.onCancelButton` 返回父页。Decky 不得出现
+横排的独立焦点目标：应改用下拉、滑杆或纵向全宽 action。测试必须覆盖激活、B
+导航，以及有符号滑杆的左右边界。
 
 ## Tauri 与普通包
 

@@ -110,8 +110,11 @@ payload 上限，多一个字节就会进入更长的 baseband packet。
 player LED 和 lightbar RGB。字段和对应 validity bit 必须一起更新。
 
 rumble mode bit 始终透传；没有选择任何 rumble mode 时必须显式清零 motor，防止
-旧效果持续。扬声器硬件增益和扳机削减在序列化前应用到状态副本；自动值 0 保留
-游戏拥有的字段。
+旧效果持续。传统震动和自适应扳机在序列化前分别应用到状态副本，两项都是以中性
+值 `0%` 为中心的有符号百分比。传统震动只改两路 motor byte；扳机只改可识别的官方
+feedback、weapon、vibration mode 中已定义的力度字段，未知或畸形 mode 逐字节保持
+不变。HD 触觉力度是独立 PCM 增益，不修改 set-state；扬声器硬件增益也是独立的
+自动值 0 覆盖项。
 
 ## CRC
 

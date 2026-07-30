@@ -71,6 +71,7 @@ class FakeBootstrap:
 class BackendTests(unittest.IsolatedAsyncioTestCase):
     def test_loader_sandbox_imports_backend_only_through_py_modules(self) -> None:
         self.assertEqual(main.default_bootstrap.__module__, "ds5bridge_backend.bootstrap")
+        self.assertEqual(main.default_bootstrap().layout.package_root, DECKY_ROOT)
 
     async def test_bootstrap_verbs_accept_no_caller_selected_values(self) -> None:
         fixed = FakeBootstrap()

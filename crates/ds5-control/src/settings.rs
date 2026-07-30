@@ -9,24 +9,35 @@ use ds5_bridge::{AudioOutputRoute, AudioTrim, HidPollMode, MicrophoneSource, Sup
 use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/settings.json";
-const SETTINGS_VERSION: u32 = 1;
+const SETTINGS_VERSION: u32 = 2;
+const LEGACY_SETTINGS_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PersistedSettings {
+    #[serde(default = "legacy_settings_version")]
     pub version: u32,
     pub poll_mode: String,
     pub output_route: String,
     pub haptics: bool,
-    pub haptics_gain_percent: u16,
     pub microphone: bool,
     pub microphone_source: String,
     pub speaker_hardware_gain: u8,
-    pub trigger_feedback_reduction: u8,
+    pub rumble_intensity_adjustment: i8,
+    pub haptics_intensity_adjustment: i8,
+    pub trigger_intensity_adjustment: i8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    haptics_gain_percent: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trigger_feedback_reduction: Option<u8>,
     pub idle_disconnect_minutes: u16,
     pub buffer_len: u8,
     pub interval_us: u32,
     pub trim: PersistedTrim,
+}
+
+const fn legacy_settings_version() -> u32 {
+    LEGACY_SETTINGS_VERSION
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -46,11 +57,14 @@ impl Default for PersistedSettings {
             poll_mode: ds5_bridge::DEFAULT_HID_POLL_MODE.as_str().into(),
             output_route: AudioOutputRoute::Auto.as_str().into(),
             haptics: true,
-            haptics_gain_percent: ds5_bridge::MIN_HAPTICS_GAIN_PERCENT,
             microphone: false,
             microphone_source: MicrophoneSource::Auto.as_str().into(),
             speaker_hardware_gain: 0,
-            trigger_feedback_reduction: 0,
+            rumble_intensity_adjustment: 0,
+            haptics_intensity_adjustment: 0,
+            trigger_intensity_adjustment: 0,
+            haptics_gain_percent: None,
+            trigger_feedback_reduction: None,
             idle_disconnect_minutes: 0,
             buffer_len: ds5_bridge::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: ds5_bridge::DEFAULT_AUDIO_INTERVAL_US,
@@ -91,11 +105,14 @@ impl PersistedSettings {
             poll_mode: supervisor.hid_poll_mode().as_str().into(),
             output_route: audio.output_route.as_str().into(),
             haptics: audio.haptics,
-            haptics_gain_percent: audio.haptics_gain_percent,
             microphone: audio.mic,
             microphone_source: audio.microphone_source.as_str().into(),
             speaker_hardware_gain: audio.speaker_hardware_gain,
-            trigger_feedback_reduction: audio.trigger_feedback_reduction,
+            rumble_intensity_adjustment: audio.rumble_intensity_adjustment,
+            haptics_intensity_adjustment: audio.haptics_intensity_adjustment,
+            trigger_intensity_adjustment: audio.trigger_intensity_adjustment,
+            haptics_gain_percent: None,
+            trigger_feedback_reduction: None,
             idle_disconnect_minutes: supervisor.idle_disconnect_minutes(),
             buffer_len: audio.buffer_len,
             interval_us: audio.interval_us,
@@ -104,9 +121,9 @@ impl PersistedSettings {
     }
 
     pub fn apply(&self, supervisor: &Supervisor) -> Result<(), String> {
-        if self.version != SETTINGS_VERSION {
+        if ![LEGACY_SETTINGS_VERSION, SETTINGS_VERSION].contains(&self.version) {
             return Err(format!(
-                "settings version {} is not supported (expected {SETTINGS_VERSION})",
+                "settings version {} is not supported (expected {LEGACY_SETTINGS_VERSION} or {SETTINGS_VERSION})",
                 self.version
             ));
         }
@@ -130,14 +147,14 @@ impl PersistedSettings {
             self.trim.microphone_mb,
         ];
 
+        let (rumble_adjustment, haptics_adjustment, trigger_adjustment) =
+            self.feedback_adjustments()?;
+
         if !(ds5_bridge::MIN_AUDIO_BUFFER_LEN..=ds5_bridge::MAX_AUDIO_BUFFER_LEN)
             .contains(&self.buffer_len)
             || !(ds5_bridge::MIN_AUDIO_INTERVAL_US..=ds5_bridge::MAX_AUDIO_INTERVAL_US)
                 .contains(&self.interval_us)
-            || !(ds5_bridge::MIN_HAPTICS_GAIN_PERCENT..=ds5_bridge::MAX_HAPTICS_GAIN_PERCENT)
-                .contains(&self.haptics_gain_percent)
             || self.speaker_hardware_gain > ds5_bridge::MAX_SPEAKER_HARDWARE_GAIN
-            || self.trigger_feedback_reduction > ds5_bridge::MAX_TRIGGER_FEEDBACK_REDUCTION
             || self.idle_disconnect_minutes > ds5_bridge::MAX_IDLE_DISCONNECT_MINUTES
             || trim_values.iter().any(|value| {
                 !(ds5_bridge::MIN_TRIM_MILLIBELS..=ds5_bridge::MAX_TRIM_MILLIBELS).contains(value)
@@ -155,26 +172,60 @@ impl PersistedSettings {
             Some(self.microphone),
             Some(microphone_source),
         );
-        supervisor.set_haptics_gain(self.haptics_gain_percent);
-        supervisor
-            .set_controller_tuning(self.speaker_hardware_gain, self.trigger_feedback_reduction);
+        supervisor.set_controller_tuning(
+            self.speaker_hardware_gain,
+            rumble_adjustment,
+            haptics_adjustment,
+            trigger_adjustment,
+        );
         supervisor.set_idle_disconnect_minutes(self.idle_disconnect_minutes);
         supervisor.set_audio_buffer(self.buffer_len);
         supervisor.set_audio_interval(self.interval_us);
         supervisor.set_audio_trim(self.trim.into());
         Ok(())
     }
+
+    fn feedback_adjustments(&self) -> Result<(i8, i8, i8), String> {
+        if self.version == LEGACY_SETTINGS_VERSION {
+            let haptics_gain = self.haptics_gain_percent.unwrap_or(100);
+            let trigger_reduction = self.trigger_feedback_reduction.unwrap_or(0);
+            if !(100..=200).contains(&haptics_gain) || trigger_reduction > 10 {
+                return Err("one or more legacy feedback settings are out of range".into());
+            }
+            return Ok((
+                0,
+                (haptics_gain - 100) as i8,
+                -(trigger_reduction as i8 * 10),
+            ));
+        }
+        if self.haptics_gain_percent.is_some() || self.trigger_feedback_reduction.is_some() {
+            return Err("version 2 settings contain legacy feedback fields".into());
+        }
+        let range = ds5_bridge::MIN_FEEDBACK_INTENSITY_ADJUSTMENT
+            ..=ds5_bridge::MAX_FEEDBACK_INTENSITY_ADJUSTMENT;
+        if !range.contains(&self.rumble_intensity_adjustment)
+            || !range.contains(&self.haptics_intensity_adjustment)
+            || !range.contains(&self.trigger_intensity_adjustment)
+        {
+            return Err("one or more feedback settings are out of range".into());
+        }
+        Ok((
+            self.rumble_intensity_adjustment,
+            self.haptics_intensity_adjustment,
+            self.trigger_intensity_adjustment,
+        ))
+    }
 }
 
 /// Restore the settings shown on the Input page in one daemon request.
 ///
 /// The speaker gain belongs to the Audio page, so it is deliberately preserved
-/// while the input poll mode, trigger reduction and idle timeout return to the
-/// documented defaults.
+/// while input polling, all three feedback adjustments and idle timeout return
+/// to the documented defaults.
 pub fn reset_input(supervisor: &Supervisor) -> ds5_bridge::Result<()> {
     supervisor.set_hid_poll_mode(ds5_bridge::DEFAULT_HID_POLL_MODE)?;
     let audio = supervisor.audio_state();
-    supervisor.set_controller_tuning(audio.speaker_hardware_gain, 0);
+    supervisor.set_controller_tuning(audio.speaker_hardware_gain, 0, 0, 0);
     supervisor.set_idle_disconnect_minutes(0);
     Ok(())
 }
@@ -188,8 +239,12 @@ pub fn reset_audio(supervisor: &Supervisor) {
         Some(false),
         Some(MicrophoneSource::Auto),
     );
-    supervisor.set_haptics_gain(ds5_bridge::MIN_HAPTICS_GAIN_PERCENT);
-    supervisor.set_controller_tuning(0, audio.trigger_feedback_reduction);
+    supervisor.set_controller_tuning(
+        0,
+        audio.rumble_intensity_adjustment,
+        audio.haptics_intensity_adjustment,
+        audio.trigger_intensity_adjustment,
+    );
     supervisor.set_audio_buffer(ds5_bridge::DEFAULT_AUDIO_BUFFER_LEN);
     supervisor.set_audio_interval(ds5_bridge::DEFAULT_AUDIO_INTERVAL_US);
     supervisor.set_audio_trim(AudioTrim::UNITY);
@@ -264,8 +319,7 @@ mod tests {
             Some(true),
             Some(MicrophoneSource::BuiltIn),
         );
-        supervisor.set_haptics_gain(135);
-        supervisor.set_controller_tuning(6, 4);
+        supervisor.set_controller_tuning(6, 35, 20, -40);
         supervisor.set_idle_disconnect_minutes(17);
         supervisor.set_audio_buffer(123);
         supervisor.set_audio_interval(20_500);
@@ -304,12 +358,12 @@ mod tests {
     }
 
     #[test]
-    fn input_reset_is_scoped_and_preserves_audio_page_settings() {
+    fn input_reset_is_scoped_and_preserves_audio_only_settings() {
         let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
         supervisor
             .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed500)
             .unwrap();
-        supervisor.set_controller_tuning(6, 4);
+        supervisor.set_controller_tuning(6, 35, 20, -40);
         supervisor.set_idle_disconnect_minutes(17);
 
         reset_input(&supervisor).unwrap();
@@ -319,7 +373,9 @@ mod tests {
             ds5_bridge::DEFAULT_HID_POLL_MODE
         );
         assert_eq!(supervisor.audio_state().speaker_hardware_gain, 6);
-        assert_eq!(supervisor.audio_state().trigger_feedback_reduction, 0);
+        assert_eq!(supervisor.audio_state().rumble_intensity_adjustment, 0);
+        assert_eq!(supervisor.audio_state().haptics_intensity_adjustment, 0);
+        assert_eq!(supervisor.audio_state().trigger_intensity_adjustment, 0);
         assert_eq!(supervisor.idle_disconnect_minutes(), 0);
     }
 
@@ -329,11 +385,12 @@ mod tests {
         let changed = PersistedSettings {
             output_route: "headset".into(),
             haptics: false,
-            haptics_gain_percent: 145,
             microphone: true,
             microphone_source: "builtin".into(),
             speaker_hardware_gain: 6,
-            trigger_feedback_reduction: 4,
+            rumble_intensity_adjustment: 45,
+            haptics_intensity_adjustment: 20,
+            trigger_intensity_adjustment: -40,
             buffer_len: 123,
             interval_us: 20_500,
             trim: PersistedTrim {
@@ -351,7 +408,6 @@ mod tests {
         let defaults = PersistedSettings::default();
         assert_eq!(restored.output_route, defaults.output_route);
         assert_eq!(restored.haptics, defaults.haptics);
-        assert_eq!(restored.haptics_gain_percent, defaults.haptics_gain_percent);
         assert_eq!(restored.microphone, defaults.microphone);
         assert_eq!(restored.microphone_source, defaults.microphone_source);
         assert_eq!(
@@ -361,7 +417,9 @@ mod tests {
         assert_eq!(restored.buffer_len, defaults.buffer_len);
         assert_eq!(restored.interval_us, defaults.interval_us);
         assert_eq!(restored.trim, defaults.trim);
-        assert_eq!(restored.trigger_feedback_reduction, 4);
+        assert_eq!(restored.rumble_intensity_adjustment, 45);
+        assert_eq!(restored.haptics_intensity_adjustment, 20);
+        assert_eq!(restored.trigger_intensity_adjustment, -40);
     }
 
     #[test]
@@ -370,7 +428,7 @@ mod tests {
         let path = directory.path().join("settings.json");
         let settings = PersistedSettings {
             idle_disconnect_minutes: 11,
-            haptics_gain_percent: 145,
+            rumble_intensity_adjustment: 45,
             ..PersistedSettings::default()
         };
 
@@ -381,5 +439,29 @@ mod tests {
             0o600
         );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn version_one_feedback_settings_migrate_without_changing_their_effect() {
+        let legacy: PersistedSettings = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "haptics_gain_percent": 145,
+                "trigger_feedback_reduction": 4
+            }"#,
+        )
+        .unwrap();
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+
+        legacy.apply(&supervisor).unwrap();
+
+        let migrated = PersistedSettings::capture(&supervisor);
+        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.rumble_intensity_adjustment, 0);
+        assert_eq!(migrated.haptics_intensity_adjustment, 45);
+        assert_eq!(migrated.trigger_intensity_adjustment, -40);
+        let encoded = serde_json::to_value(migrated).unwrap();
+        assert!(encoded.get("haptics_gain_percent").is_none());
+        assert!(encoded.get("trigger_feedback_reduction").is_none());
     }
 }

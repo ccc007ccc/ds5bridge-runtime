@@ -27,11 +27,12 @@ kernel job      id=0 idle
 USB input mode  Realtime
 audio output routeauto
 HD haptics      true
-haptics gain    100%
+classic rumble intensity0%
+HD haptics intensity0%
 microphone      false
 microphone sourceauto
 speaker hardware gain0
-trigger feedback reduction0
+adaptive-trigger intensity0%
 idle disconnect 0 min
 audio buffer    96
 audio interval  21333 us
@@ -302,11 +303,12 @@ kernel job      id=0 idle
 USB input mode  Realtime
 audio output routeauto
 HD haptics      true
-haptics gain    100%
+classic rumble intensity0%
+HD haptics intensity0%
 microphone      false
 microphone sourceauto
 speaker hardware gain0
-trigger feedback reduction0
+adaptive-trigger intensity0%
 idle disconnect 0 min
 audio buffer    96
 audio interval  21333 us
@@ -787,11 +789,12 @@ exports[`translation > renders the whole panel in Simplified Chinese 1`] = `
 USB 输入模式        实时
 声音输出路由          auto
 HD 触觉           true
-触觉增益            100%
+传统震动强度          0%
+HD 触觉强度         0%
 麦克风开关           false
 麦克风来源           auto
 扬声器硬件增益         0
-扳机反馈削减          0
+自适应扳机强度         0%
 闲置断连            0 min
 音频缓冲            96
 音频间隔            21333 us

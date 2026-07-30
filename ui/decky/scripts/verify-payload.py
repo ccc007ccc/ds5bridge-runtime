@@ -25,11 +25,16 @@ def main() -> None:
     # Match Decky's SandboxedPlugin exactly: the plugin root is not importable;
     # only the packaged py_modules directory is appended to sys.path.
     sys.path.append(str(package / "py_modules"))
-    from ds5bridge_backend.bootstrap import Bootstrap, Layout
+    from ds5bridge_backend.bootstrap import Bootstrap, Layout, default_bootstrap
 
     backend_path = Path(sys.modules[Bootstrap.__module__].__file__).resolve()
     if package not in backend_path.parents:
         raise RuntimeError(f"backend resolved outside staged plugin: {backend_path}")
+    default = default_bootstrap()
+    if default.layout.package_root != package:
+        raise RuntimeError(
+            f"production bootstrap resolved {default.layout.package_root}, expected {package}"
+        )
 
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)

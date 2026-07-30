@@ -253,7 +253,9 @@ pub mod output {
     pub const SPEAKER_OPUS_LEN: usize = 200;
 
     pub const MAX_SPEAKER_HARDWARE_GAIN: u8 = 7;
-    pub const MAX_TRIGGER_FEEDBACK_REDUCTION: u8 = 10;
+    pub const MIN_FEEDBACK_INTENSITY_ADJUSTMENT: i8 = -100;
+    pub const MAX_FEEDBACK_INTENSITY_ADJUSTMENT: i8 = 100;
+    pub const FEEDBACK_INTENSITY_ADJUSTMENT_STEP: i8 = 5;
 
     /// Controller microphone routing encoded in `AudioControl.MicSelect`.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -306,11 +308,12 @@ pub mod output {
     }
 
     /// Overrides applied to a copy of the game-owned state immediately before
-    /// transmission. Zero gain/reduction means leave those game fields alone.
+    /// transmission. Zero adjustment leaves the game-owned feedback unchanged.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct ControllerTuning {
         pub speaker_hardware_gain: u8,
-        pub trigger_feedback_reduction: u8,
+        pub rumble_intensity_adjustment: i8,
+        pub trigger_intensity_adjustment: i8,
         pub microphone_source: MicrophoneSource,
     }
 
@@ -318,9 +321,14 @@ pub mod output {
         pub fn clamped(self) -> Self {
             Self {
                 speaker_hardware_gain: self.speaker_hardware_gain.min(MAX_SPEAKER_HARDWARE_GAIN),
-                trigger_feedback_reduction: self
-                    .trigger_feedback_reduction
-                    .min(MAX_TRIGGER_FEEDBACK_REDUCTION),
+                rumble_intensity_adjustment: self.rumble_intensity_adjustment.clamp(
+                    MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+                    MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+                ),
+                trigger_intensity_adjustment: self.trigger_intensity_adjustment.clamp(
+                    MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+                    MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+                ),
                 microphone_source: self.microphone_source,
             }
         }
@@ -406,16 +414,124 @@ pub mod output {
             state[FLAGS1] |= ALLOW_AUDIO_CONTROL2;
             state[AUDIO_CONTROL2] = (state[AUDIO_CONTROL2] & !0x07) | tuning.speaker_hardware_gain;
         }
-        if tuning.trigger_feedback_reduction != 0 {
-            state[FLAGS1] |= ALLOW_MOTOR_POWER_LEVEL;
-            state[MOTOR_POWER_LEVEL] =
-                (state[MOTOR_POWER_LEVEL] & 0x0F) | (tuning.trigger_feedback_reduction << 4);
+        if tuning.rumble_intensity_adjustment != 0 {
+            state[RUMBLE_RIGHT] = scale_u8(state[RUMBLE_RIGHT], tuning.rumble_intensity_adjustment);
+            state[RUMBLE_LEFT] = scale_u8(state[RUMBLE_LEFT], tuning.rumble_intensity_adjustment);
+        }
+        if tuning.trigger_intensity_adjustment != 0 {
+            scale_trigger_effect(
+                &mut state[RIGHT_TRIGGER_FFB..RIGHT_TRIGGER_FFB + 11],
+                tuning.trigger_intensity_adjustment,
+            );
+            scale_trigger_effect(
+                &mut state[LEFT_TRIGGER_FFB..LEFT_TRIGGER_FFB + 11],
+                tuning.trigger_intensity_adjustment,
+            );
         }
 
         if tuning.microphone_source != MicrophoneSource::Auto {
             state[FLAGS0] |= ALLOW_AUDIO_CONTROL;
             state[AUDIO_CONTROL] = (state[AUDIO_CONTROL] & !0x03) | tuning.microphone_source as u8;
         }
+    }
+
+    fn scale_u8(value: u8, adjustment: i8) -> u8 {
+        let factor = i32::from(100 + i16::from(adjustment));
+        ((i32::from(value) * factor + 50) / 100).clamp(0, i32::from(u8::MAX)) as u8
+    }
+
+    /// Scale only the documented strength fields of official DualSense modes.
+    /// Unknown, legacy, malformed and vendor-specific effects remain byte-exact.
+    fn scale_trigger_effect(effect: &mut [u8], adjustment: i8) {
+        const MODE_OFF: u8 = 0x05;
+        const MODE_FEEDBACK: u8 = 0x21;
+        const MODE_WEAPON: u8 = 0x25;
+        const MODE_VIBRATION: u8 = 0x26;
+
+        let Some((mode_byte, parameters)) = effect.split_first_mut() else {
+            return;
+        };
+        let mode = *mode_byte;
+        if parameters.len() != 10 {
+            return;
+        }
+
+        match mode {
+            MODE_FEEDBACK | MODE_VIBRATION => {
+                let active = u16::from_le_bytes([parameters[0], parameters[1]]);
+                let packed = u32::from_le_bytes([
+                    parameters[2],
+                    parameters[3],
+                    parameters[4],
+                    parameters[5],
+                ]);
+                let reserved_valid = active & !0x03ff == 0
+                    && packed >> 30 == 0
+                    && parameters[6] == 0
+                    && parameters[7] == 0
+                    && parameters[9] == 0
+                    && (mode != MODE_FEEDBACK || parameters[8] == 0);
+                if active == 0 || !reserved_valid {
+                    return;
+                }
+
+                let mut next_active = 0u16;
+                let mut next_packed = 0u32;
+                for zone in 0..10 {
+                    if active & (1 << zone) == 0 {
+                        if packed >> (zone * 3) & 0x07 != 0 {
+                            return;
+                        }
+                        continue;
+                    }
+                    let strength = ((packed >> (zone * 3)) & 0x07) as u8 + 1;
+                    let scaled = scale_strength(strength, adjustment);
+                    if scaled != 0 {
+                        next_active |= 1 << zone;
+                        next_packed |= u32::from(scaled - 1) << (zone * 3);
+                    }
+                }
+                if next_active == 0 {
+                    *mode_byte = MODE_OFF;
+                    parameters.fill(0);
+                    return;
+                }
+                parameters[0..2].copy_from_slice(&next_active.to_le_bytes());
+                parameters[2..6].copy_from_slice(&next_packed.to_le_bytes());
+            }
+            MODE_WEAPON => {
+                let active = u16::from_le_bytes([parameters[0], parameters[1]]);
+                let canonical = if active == 0 {
+                    false
+                } else {
+                    let start = active.trailing_zeros();
+                    let end = 15 - active.leading_zeros();
+                    active.count_ones() == 2
+                        && (2..=7).contains(&start)
+                        && end > start
+                        && end <= 8
+                        && parameters[2] <= 7
+                        && parameters[3..].iter().all(|value| *value == 0)
+                };
+                if !canonical {
+                    return;
+                }
+                let scaled = scale_strength(parameters[2] + 1, adjustment);
+                if scaled == 0 {
+                    *mode_byte = MODE_OFF;
+                    parameters.fill(0);
+                } else {
+                    parameters[2] = scaled - 1;
+                }
+            }
+            MODE_OFF => {}
+            _ => {}
+        }
+    }
+
+    fn scale_strength(value: u8, adjustment: i8) -> u8 {
+        let factor = i32::from(100 + i16::from(adjustment));
+        ((i32::from(value) * factor + 50) / 100).clamp(0, 8) as u8
     }
 
     /// Merge a wired output payload from the game into a persistent state
@@ -1032,25 +1148,34 @@ mod tests {
         let mut state = output::DEFAULT_SET_STATE;
         state[1] = 0x04;
         state[7] = 0xFC;
-        state[36] = 0x05;
         state[37] = 0xA8;
+        state[2] = 100;
+        state[3] = 200;
+        state[10] = 0x21;
+        state[11] = 0x01;
+        state[12] = 0x00;
+        state[13] = 0x03;
         let before = state;
 
         output::apply_controller_tuning(
             &mut state,
             output::ControllerTuning {
                 speaker_hardware_gain: 7,
-                trigger_feedback_reduction: 10,
+                rumble_intensity_adjustment: 50,
+                trigger_intensity_adjustment: 50,
                 microphone_source: output::MicrophoneSource::Headset,
             },
         );
 
         assert_eq!(state[0], before[0] | 0x80, "allow audio control");
-        assert_eq!(state[1], before[1] | 0xC0, "allow both override fields");
+        assert_eq!(state[1], before[1] | 0x80, "allow speaker override field");
         assert_eq!(state[7], 0xFE, "preserve every non-MicSelect bit");
-        assert_eq!(state[36], 0xA5, "preserve rumble reduction nibble");
+        assert_eq!(&state[2..4], &[150, 255], "scale classic rumble");
+        assert_eq!(&state[10..16], &[0x21, 0x01, 0x00, 0x05, 0, 0]);
         assert_eq!(state[37], 0xAF, "preserve upper AudioControl2 bits");
-        for index in (0..state.len()).filter(|index| ![0, 1, 7, 36, 37].contains(index)) {
+        for index in (0..state.len())
+            .filter(|index| ![0, 1, 2, 3, 7, 10, 11, 12, 13, 14, 15, 37].contains(index))
+        {
             assert_eq!(state[index], before[index], "unexpected byte {index}");
         }
     }
@@ -1066,11 +1191,91 @@ mod tests {
             &mut state,
             output::ControllerTuning {
                 speaker_hardware_gain: 0,
-                trigger_feedback_reduction: 0,
+                rumble_intensity_adjustment: 0,
+                trigger_intensity_adjustment: 0,
                 microphone_source: output::MicrophoneSource::Auto,
             },
         );
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn rumble_and_trigger_adjustments_do_not_cross_their_wire_fields() {
+        let mut rumble_only = output::DEFAULT_SET_STATE;
+        rumble_only[2] = 80;
+        rumble_only[3] = 120;
+        rumble_only[10..21].copy_from_slice(&[0x21, 0x02, 0, 0x38, 0, 0, 0, 0, 0, 0, 0]);
+        let trigger_before = rumble_only[10..21].to_vec();
+        output::apply_controller_tuning(
+            &mut rumble_only,
+            output::ControllerTuning {
+                rumble_intensity_adjustment: -50,
+                ..output::ControllerTuning::default()
+            },
+        );
+        assert_eq!(&rumble_only[2..4], &[40, 60]);
+        assert_eq!(&rumble_only[10..21], trigger_before);
+
+        let mut trigger_only = output::DEFAULT_SET_STATE;
+        trigger_only[2] = 80;
+        trigger_only[3] = 120;
+        trigger_only[10..21].copy_from_slice(&[0x21, 0x02, 0, 0x38, 0, 0, 0, 0, 0, 0, 0]);
+        output::apply_controller_tuning(
+            &mut trigger_only,
+            output::ControllerTuning {
+                trigger_intensity_adjustment: -50,
+                ..output::ControllerTuning::default()
+            },
+        );
+        assert_eq!(&trigger_only[2..4], &[80, 120]);
+        assert_ne!(&trigger_only[10..21], &trigger_before[..]);
+    }
+
+    #[test]
+    fn signed_feedback_adjustment_scales_official_modes_and_preserves_shape() {
+        let mut state = output::DEFAULT_SET_STATE;
+        state[10..21].copy_from_slice(&[0x21, 0x02, 0x00, 0x38, 0, 0, 0, 0, 0, 0, 0]);
+        state[21..32].copy_from_slice(&[0x25, 0x40, 0x01, 0x07, 0, 0, 0, 0, 0, 0, 0]);
+
+        output::apply_controller_tuning(
+            &mut state,
+            output::ControllerTuning {
+                trigger_intensity_adjustment: -50,
+                ..output::ControllerTuning::default()
+            },
+        );
+
+        assert_eq!(&state[10..21], &[0x21, 0x02, 0, 0x18, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            &state[21..32],
+            &[0x25, 0x40, 0x01, 0x03, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn zero_strength_becomes_off_and_unknown_or_malformed_modes_pass_through() {
+        let tuning = output::ControllerTuning {
+            trigger_intensity_adjustment: -100,
+            ..output::ControllerTuning::default()
+        };
+        let mut state = output::DEFAULT_SET_STATE;
+        state[10..21].copy_from_slice(&[0x26, 0x01, 0, 0, 0, 0, 0, 0, 0, 42, 0]);
+        state[21..32].copy_from_slice(&[0x22, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        output::apply_controller_tuning(&mut state, tuning);
+        assert_eq!(&state[10..21], &[0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&state[21..32], &[0x22, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        let mut malformed = output::DEFAULT_SET_STATE;
+        malformed[10..21].copy_from_slice(&[0x21, 0x01, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        let before = malformed;
+        output::apply_controller_tuning(&mut malformed, tuning);
+        assert_eq!(&malformed[10..21], &before[10..21]);
+
+        let mut malformed_weapon = output::DEFAULT_SET_STATE;
+        malformed_weapon[10..21].copy_from_slice(&[0x25, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+        let before = malformed_weapon;
+        output::apply_controller_tuning(&mut malformed_weapon, tuning);
+        assert_eq!(&malformed_weapon[10..21], &before[10..21]);
     }
 
     #[test]

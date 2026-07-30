@@ -24,7 +24,10 @@ use ds5_transport::{AudioPair, Message};
 use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
 use crate::gain::ChannelGains;
 use crate::ring::{ByteRing, MicRing, Waker};
-use crate::{AudioOutputRoute, AudioTrim, MAX_HAPTICS_GAIN_PERCENT, MIN_HAPTICS_GAIN_PERCENT};
+use crate::{
+    AudioOutputRoute, AudioTrim, DEFAULT_HAPTICS_GAIN_PERCENT, MAX_HAPTICS_GAIN_PERCENT,
+    MIN_HAPTICS_GAIN_PERCENT,
+};
 
 /// The sink's frame layout: four channels of S16 at 48 kHz.
 ///
@@ -398,7 +401,7 @@ impl Engine {
             // with the kernel's initial UAC snapshot before USB connects.
             host_playback_active: true,
             trim: AudioTrim::UNITY,
-            haptics_gain_percent: MIN_HAPTICS_GAIN_PERCENT,
+            haptics_gain_percent: DEFAULT_HAPTICS_GAIN_PERCENT,
             gains: ChannelGains::default(),
             tone_frames: 0,
             tone_phase: 0.0,

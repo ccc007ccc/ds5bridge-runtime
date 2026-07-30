@@ -176,6 +176,23 @@ class PurgeTests(unittest.TestCase):
         self.assertEqual(set(removed), set(plan.categories))
         self.assertFalse(self.root.exists())
 
+    def test_signed_feedback_settings_schema_is_supported(self) -> None:
+        write_json(
+            self.root / "settings.json",
+            {
+                "version": 2,
+                "rumble_intensity_adjustment": 45,
+                "haptics_intensity_adjustment": -15,
+                "trigger_intensity_adjustment": -40,
+            },
+        )
+
+        plan = purge.inspect_state(self.root, self.owner)
+
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan.categories, ("settings",))
+
     def test_unknown_schema_extra_link_hardlink_and_mode_all_fail_closed(self) -> None:
         mutations = ("schema", "extra", "symlink", "hardlink", "mode")
         for mutation in mutations:
@@ -187,7 +204,7 @@ class PurgeTests(unittest.TestCase):
                 settings = self.root / "settings.json"
                 write_json(settings, {"version": 1})
                 if mutation == "schema":
-                    write_json(settings, {"version": 2})
+                    write_json(settings, {"version": 3})
                 elif mutation == "extra":
                     write_file(self.root / "foreign", b"no")
                 elif mutation == "symlink":

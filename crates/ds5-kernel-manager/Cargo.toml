@@ -1,6 +1,6 @@
 [package]
 name = "ds5-kernel-manager"
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

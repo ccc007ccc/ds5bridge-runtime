@@ -40,7 +40,8 @@ use ds5_telemetry::Metrics;
 use ds5_transport::{Message, ReportSink, Transmitter};
 
 pub use ds5_protocol::output::{
-    MicrophoneSource, MAX_SPEAKER_HARDWARE_GAIN, MAX_TRIGGER_FEEDBACK_REDUCTION,
+    MicrophoneSource, FEEDBACK_INTENSITY_ADJUSTMENT_STEP, MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+    MAX_SPEAKER_HARDWARE_GAIN, MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
 };
 
 pub use ds5_transport::{
@@ -54,9 +55,20 @@ pub use ring::{ByteRing, MicRing, Waker};
 use engine::{Command, Engine};
 use ring::ByteRing as Ring;
 
-pub const MIN_HAPTICS_GAIN_PERCENT: u16 = 100;
+pub const MIN_HAPTICS_GAIN_PERCENT: u16 = 0;
 pub const MAX_HAPTICS_GAIN_PERCENT: u16 = 200;
 pub const HAPTICS_GAIN_STEP_PERCENT: u16 = 5;
+pub const DEFAULT_HAPTICS_GAIN_PERCENT: u16 = 100;
+
+pub fn feedback_adjustment_gain_percent(adjustment: i8) -> u16 {
+    u16::try_from(
+        100 + i16::from(adjustment.clamp(
+            MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
+            MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
+        )),
+    )
+    .expect("the clamped feedback gain is non-negative")
+}
 
 /// Destination for the audible Opus block in each controller audio report.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -391,10 +403,11 @@ impl Audio {
         let _ = self.outbox.send(Message::SetSpeakerHardwareGain(gain));
     }
 
-    pub fn set_trigger_feedback_reduction(&self, reduction: u8) {
-        let _ = self
-            .outbox
-            .send(Message::SetTriggerFeedbackReduction(reduction));
+    pub fn set_feedback_intensity(&self, rumble_adjustment: i8, trigger_adjustment: i8) {
+        let _ = self.outbox.send(Message::SetFeedbackIntensity {
+            rumble_adjustment,
+            trigger_adjustment,
+        });
     }
 
     /// Set the optional bridge-side calibration. Unity is bit-exact and is the
@@ -518,10 +531,11 @@ impl AudioHandle {
         let _ = self.outbox.send(Message::SetSpeakerHardwareGain(gain));
     }
 
-    pub fn set_trigger_feedback_reduction(&self, reduction: u8) {
-        let _ = self
-            .outbox
-            .send(Message::SetTriggerFeedbackReduction(reduction));
+    pub fn set_feedback_intensity(&self, rumble_adjustment: i8, trigger_adjustment: i8) {
+        let _ = self.outbox.send(Message::SetFeedbackIntensity {
+            rumble_adjustment,
+            trigger_adjustment,
+        });
     }
 
     pub fn set_trim(&self, trim: AudioTrim) {
