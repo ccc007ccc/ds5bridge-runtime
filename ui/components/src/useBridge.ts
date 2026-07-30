@@ -25,6 +25,7 @@ import {
   type HidPollMode,
   type LoadPolicy,
   type MicrophoneSource,
+  type SettingsScope,
 } from "@ds5bridge/core";
 
 export interface Bridge {
@@ -45,6 +46,7 @@ export interface Bridge {
   loadKernel: () => void;
   unloadKernel: () => void;
   removeKernel: () => void;
+  resetSettings: (scope: SettingsScope) => void;
   setOutputRoute: (route: AudioOutputRoute) => void;
   setHaptics: (on: boolean) => void;
   setHapticsGain: (percent: number) => void;
@@ -379,6 +381,9 @@ export function useBridge(
     (policy: LoadPolicy) => runSystem((client) => client.setLoadPolicy(policy)),
     [runSystem],
   );
+  const resetSettings = useCallback((scope: SettingsScope) => {
+    runSystem((client) => client.resetSettings(scope));
+  }, [runSystem]);
   const installKernel = useCallback(
     () => runSystem((client) => client.installKernel()),
     [runSystem],
@@ -422,6 +427,7 @@ export function useBridge(
     loadKernel,
     unloadKernel,
     removeKernel,
+    resetSettings,
     setOutputRoute,
     setHaptics,
     setHapticsGain,

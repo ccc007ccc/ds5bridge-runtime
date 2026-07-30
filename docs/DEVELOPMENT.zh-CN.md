@@ -44,6 +44,18 @@ manifest、mode 和 hash，并递归拒绝链接与 `.ko`。
 桌面与 Decky 必须共享 `@ds5bridge/core` 和 `@ds5bridge/components`，不得
 在某个 shell 内再实现第二套协议或设置模型。
 
+Decky Loader 按文件位置导入插件根目录的 `main.py`，Python module path 只增加
+`DECKY_PLUGIN_DIR/py_modules`。因此 backend helper 必须位于该目录下的
+`ds5bridge_backend` package；即使根目录导入在开发 shell 中可用，对 Loader
+仍是错误。Python 测试与 staged-payload verifier 会在禁止写 bytecode 的情况下
+复现这一 Loader 边界，ZIP 审计也拒绝 Python cache。
+
+浏览器焦点不等于 Steam 手柄焦点。共享交互组件必须走 platform-control
+adapter：桌面 fallback 使用 HTML 控件，Decky shell 则在纵向 flow 的 `Focusable` 树内使用
+CommonUI 的 `Field`、`ToggleField`、`DropdownItem` 和 `SliderField`。不得在共享
+路径直接增加 raw button/input/select 或浏览器确认弹窗而不提供 Decky adapter
+和激活测试。
+
 ## Tauri 与普通包
 
 ```sh

@@ -71,7 +71,9 @@ class PackageContractTests(unittest.TestCase):
     def test_all_script_formats_share_the_exact_purge_source_and_safe_service_verbs(
         self,
     ) -> None:
-        purge_source = (REPOSITORY / "ui/decky/purge.py").read_bytes()
+        purge_source = (
+            REPOSITORY / "ui/decky/py_modules/ds5bridge_backend/purge.py"
+        ).read_bytes()
         digest = build_packages.hashlib.sha256(purge_source).hexdigest()
         providers = build_packages._read_providers(REPOSITORY)["providers"]
         deb = build_packages._deb_scripts(purge_source)
@@ -110,7 +112,9 @@ class PackageContractTests(unittest.TestCase):
             build_packages._validate_elf(Path("future"), elf(b"GLIBC_2.40\0"))
 
     def test_package_builds_are_deterministic_and_have_identical_payloads(self) -> None:
-        purge_source = (REPOSITORY / "ui/decky/purge.py").read_bytes()
+        purge_source = (
+            REPOSITORY / "ui/decky/py_modules/ds5bridge_backend/purge.py"
+        ).read_bytes()
         payload = fixture_payload(purge_source)
         providers = build_packages._read_providers(REPOSITORY)["providers"]
         with tempfile.TemporaryDirectory() as temporary:

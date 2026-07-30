@@ -49,6 +49,20 @@ The desktop and Decky shells share `@ds5bridge/core` and
 `@ds5bridge/components`; do not implement a second protocol or settings model
 inside a shell.
 
+Decky Loader imports the plugin-root `main.py` by file location and adds only
+`DECKY_PLUGIN_DIR/py_modules` to Python's module path. Backend helpers therefore
+live in the `ds5bridge_backend` package under that directory; a root-level
+helper import is invalid even if it works from a developer shell. The Python
+tests and staged-payload verifier reproduce this Loader import boundary with
+bytecode writes disabled, and the ZIP audit rejects Python caches.
+
+Browser focus is not Steam gamepad focus. Shared interactive components must
+use the platform-control adapter: the desktop fallback renders HTML controls,
+while the Decky shell renders CommonUI `Field`, `ToggleField`, `DropdownItem`
+and `SliderField` controls inside a column-flow `Focusable` tree. Do not add raw buttons,
+inputs, selects or browser confirmation dialogs to a shared path without a
+Decky adapter and activation test.
+
 ## Tauri and ordinary packages
 
 ```sh

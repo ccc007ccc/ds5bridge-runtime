@@ -33,6 +33,7 @@ use crate::message::{
     AudioStatus, ControllerStatus, Event, InputStatus, Request, Response, Status, Telemetry,
     DEFAULT_SUBSCRIBE_HZ, MAX_SUBSCRIBE_HZ,
 };
+use crate::settings;
 use ds5_kernel_manager::transaction::CandidateSource;
 
 /// Where the socket lives.
@@ -606,6 +607,52 @@ fn handle(
             .unwrap_or_else(|error| {
                 Response::failed(id.unwrap_or(0), "internal", error.to_string())
             }),
+        "settings.reset" => {
+            let Some(scope) = request.params.get("scope").and_then(|value| value.as_str()) else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "settings.reset requires scope input, audio or system",
+                    ))
+                });
+            };
+            match scope {
+                "input" => match settings::reset_input(supervisor) {
+                    Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                        .map(|value| Response::ok(id.unwrap_or(0), value))
+                        .unwrap_or_else(|error| {
+                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                        }),
+                    Err(error) => {
+                        Response::failed(id.unwrap_or(0), code_for(&error), error.to_string())
+                    }
+                },
+                "audio" => {
+                    settings::reset_audio(supervisor);
+                    serde_json::to_value(status_of(supervisor, lifecycle))
+                        .map(|value| Response::ok(id.unwrap_or(0), value))
+                        .unwrap_or_else(|error| {
+                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                        })
+                }
+                "system" => match lifecycle.set_load_policy(LoadPolicy::Startup) {
+                    Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                        .map(|value| Response::ok(id.unwrap_or(0), value))
+                        .unwrap_or_else(|error| {
+                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                        }),
+                    Err(error) => {
+                        Response::failed(id.unwrap_or(0), error.code(), error.to_string())
+                    }
+                },
+                _ => Response::failed(
+                    id.unwrap_or(0),
+                    "bad_request",
+                    "settings.reset scope must be input, audio or system",
+                ),
+            }
+        }
         "input.poll" => {
             let Some(mode) = request
                 .params
@@ -1252,6 +1299,56 @@ mod tests {
         );
         assert_eq!(response["error"]["code"], "bad_request");
         assert_eq!(supervisor.idle_disconnect_minutes(), 0);
+    }
+
+    #[test]
+    fn scoped_reset_is_atomic_and_rejects_unknown_scopes() {
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        supervisor
+            .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed250)
+            .unwrap();
+        supervisor.set_controller_tuning(5, 3);
+        supervisor.set_idle_disconnect_minutes(9);
+
+        let reset = direct_request(
+            &supervisor,
+            r#"{"id":10,"method":"settings.reset","params":{"scope":"input"}}"#,
+        );
+        assert_eq!(reset["result"]["input"]["poll_mode"], "realtime");
+        assert_eq!(
+            reset["result"]["controller"]["trigger_feedback_reduction"],
+            0
+        );
+        assert_eq!(reset["result"]["controller"]["idle_disconnect_minutes"], 0);
+        assert_eq!(reset["result"]["audio"]["speaker_hardware_gain"], 5);
+
+        let rejected = direct_request(
+            &supervisor,
+            r#"{"id":11,"method":"settings.reset","params":{"scope":"everything"}}"#,
+        );
+        assert_eq!(rejected["error"]["code"], "bad_request");
+    }
+
+    #[test]
+    fn system_reset_persists_the_default_load_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("state/lifecycle.json");
+        let lifecycle = Lifecycle::open_unconfigured_for_test(&settings_path).unwrap();
+        lifecycle.set_load_policy(LoadPolicy::Manual).unwrap();
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+
+        let response = handle(
+            r#"{"id":12,"method":"settings.reset","params":{"scope":"system"}}"#,
+            &supervisor,
+            &lifecycle,
+            &AtomicU32::new(0),
+        )
+        .expect("request has an id");
+        let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response["result"]["system"]["load_policy"], "startup");
+
+        let restored = Lifecycle::open_unconfigured_for_test(&settings_path).unwrap();
+        assert_eq!(restored.load_policy(), LoadPolicy::Startup);
     }
 
     #[test]

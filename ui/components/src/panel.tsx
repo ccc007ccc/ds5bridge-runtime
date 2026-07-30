@@ -49,6 +49,7 @@ import {
 } from "@ds5bridge/core";
 
 import { defaultTokens, qualityColour, type Tokens } from "./tokens.js";
+import { ActionButton, Disclosure, useControls } from "./controls.js";
 
 export interface Themed {
   tokens?: Tokens;
@@ -181,6 +182,7 @@ export function SystemSection({
   onUnload: () => void;
   onRemove: () => void;
 }) {
+  const [confirming, setConfirming] = useState<"build" | "remove" | null>(null);
   const platform = system.platform;
   const operationBusy = busy || system.job.state === "running";
   const bundleOwned = system.bundle.ownership.state === "owned";
@@ -202,9 +204,7 @@ export function SystemSection({
       label: t("system.action.build"),
       icon: FaTools,
       capability: system.actions.build_local,
-      run: () => {
-        if (window.confirm(t("system.confirm.build"))) onBuild();
-      },
+      run: () => setConfirming("build"),
     },
     {
       id: "system-load",
@@ -218,9 +218,7 @@ export function SystemSection({
       label: t("system.action.remove"),
       icon: FaTrashAlt,
       capability: system.actions.remove,
-      run: () => {
-        if (window.confirm(t("system.confirm.remove"))) onRemove();
-      },
+      run: () => setConfirming("remove"),
     },
   ] as const;
   const blockedReasons = Array.from(
@@ -425,11 +423,10 @@ export function SystemSection({
           {system.load_policy_choices.map((policy) => {
             const selected = system.load_policy === policy;
             return (
-              <button
+              <ActionButton
                 key={policy}
-                type="button"
                 role="radio"
-                aria-checked={selected}
+                ariaChecked={selected}
                 disabled={operationBusy || !system.actions.set_load_policy.available}
                 onClick={() => onLoadPolicy(policy)}
                 style={{
@@ -444,7 +441,7 @@ export function SystemSection({
                 }}
               >
                 {t(`system.policy.${policy}`)}
-              </button>
+              </ActionButton>
             );
           })}
         </div>
@@ -456,9 +453,8 @@ export function SystemSection({
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: tokens.gap / 2 }}>
-        <button
-          type="button"
-          data-testid="system-refresh"
+        <ActionButton
+          testId="system-refresh"
           disabled={operationBusy || !system.actions.refresh_platform.available}
           onClick={onRefresh}
           style={{
@@ -472,12 +468,11 @@ export function SystemSection({
         >
           <FaSyncAlt aria-hidden="true" style={{ marginRight: tokens.gap / 2 }} />
           {t("system.action.refresh")}
-        </button>
+        </ActionButton>
         {actions.map(({ id, label, icon: Icon, capability, run }) => (
-          <button
+          <ActionButton
             key={id}
-            type="button"
-            data-testid={id}
+            testId={id}
             disabled={operationBusy || !capability.available}
             onClick={run}
             style={{
@@ -492,9 +487,51 @@ export function SystemSection({
           >
             <Icon aria-hidden="true" style={{ marginRight: tokens.gap / 2 }} />
             {label}
-          </button>
+          </ActionButton>
         ))}
       </div>
+
+      {confirming ? (
+        <div
+          data-testid={`system-confirm-${confirming}`}
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: tokens.gap,
+            padding: tokens.gap,
+            border: `1px solid ${tokens.fair}`,
+            borderRadius: tokens.radius,
+            background: tokens.surfaceRaised,
+          }}
+        >
+          <span>{t(`system.confirm.${confirming}`)}</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: tokens.gap / 2 }}>
+            <ActionButton
+              testId={`system-confirm-${confirming}-accept`}
+              disabled={
+                operationBusy ||
+                !(confirming === "build"
+                  ? system.actions.build_local.available
+                  : system.actions.remove.available)
+              }
+              onClick={() => {
+                if (confirming === "build") onBuild();
+                else onRemove();
+                setConfirming(null);
+              }}
+            >
+              {t("system.confirmAction")}
+            </ActionButton>
+            <ActionButton
+              testId={`system-confirm-${confirming}-cancel`}
+              disabled={operationBusy}
+              onClick={() => setConfirming(null)}
+            >
+              {t("system.cancelAction")}
+            </ActionButton>
+          </div>
+        </div>
+      ) : null}
 
       {blockedReasons.map((reason) => (
         <span key={reason} style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.82 }}>
@@ -542,11 +579,10 @@ export function StatusHeader({
       }
     >
       <div style={{ display: "flex", alignItems: "center", gap: tokens.gap }}>
-        <button
-          type="button"
+        <ActionButton
           role="switch"
-          aria-checked={on}
-          aria-label={t("switch.label")}
+          ariaChecked={on}
+          ariaLabel={t("switch.label")}
           disabled={!canToggle || busy}
           onClick={() => onToggle(!on)}
           style={{
@@ -574,7 +610,7 @@ export function StatusHeader({
               transition: "left 120ms ease",
             }}
           />
-        </button>
+        </ActionButton>
         <strong style={{ fontSize: tokens.fontSize * 1.15 }}>
           {stateLabel(status.state)}
         </strong>
@@ -768,6 +804,21 @@ function ToggleRow({
   tokens: Tokens;
   testId?: string | undefined;
 }) {
+  const controls = useControls();
+  if (controls) {
+    const Component = controls.Toggle;
+    return (
+      <Component
+        label={label}
+        hint={hint}
+        on={on}
+        disabled={disabled}
+        onToggle={onToggle}
+        testId={testId}
+        tokens={tokens}
+      />
+    );
+  }
   return (
     <div style={{ display: "flex", alignItems: "center", gap: tokens.gap }}>
       <button
@@ -852,6 +903,23 @@ function ChoiceSetting<T extends string>({
   onChange: (choice: T) => void;
   tokens: Tokens;
 }) {
+  const controls = useControls();
+  if (controls) {
+    const Component = controls.Choice;
+    return (
+      <Component
+        label={label}
+        hint={hint}
+        value={value}
+        choices={choices}
+        choiceLabel={(choice) => choiceLabel(choice as T)}
+        disabled={disabled}
+        testId={testId}
+        onChange={(choice) => onChange(choice as T)}
+        tokens={tokens}
+      />
+    );
+  }
   return (
     <label
       style={{
@@ -920,6 +988,7 @@ function RangeSetting({
   onCommit: (value: number) => void;
   tokens: Tokens;
 }) {
+  const controls = useControls();
   const [draft, setDraft] = useState(value);
   const dirty = useRef(false);
   const commit = useRef(onCommit);
@@ -937,6 +1006,25 @@ function RangeSetting({
     }, 150);
     return () => window.clearTimeout(timer);
   }, [draft]);
+
+  if (controls) {
+    const Component = controls.Range;
+    return (
+      <Component
+        label={label}
+        hint={hint}
+        value={value}
+        min={min}
+        max={max}
+        step={step}
+        format={format}
+        disabled={disabled}
+        testId={testId}
+        onCommit={onCommit}
+        tokens={tokens}
+      />
+    );
+  }
 
   return (
     <label
@@ -1003,12 +1091,11 @@ export function InputSection({
           const selected = input.poll_mode === mode;
           const realtime = mode === "realtime";
           return (
-            <button
+            <ActionButton
               key={mode}
-              type="button"
               role="radio"
-              aria-checked={selected}
-              data-testid={`input-poll-${mode}`}
+              ariaChecked={selected}
+              testId={`input-poll-${mode}`}
               disabled={busy}
               onClick={() => onPollMode(mode)}
               style={{
@@ -1033,7 +1120,7 @@ export function InputSection({
                   ? t("input.freshOnly")
                   : t("input.fixedInterval", { milliseconds: (1000 / Number(mode)).toFixed(0) })}
               </span>
-            </button>
+            </ActionButton>
           );
         })}
       </div>
@@ -1290,8 +1377,7 @@ export function AudioSection({
         />
       ) : null}
       {onTrim ? (
-        <details data-testid="audio-trim">
-          <summary style={{ cursor: "pointer" }}>{t("audio.trim")}</summary>
+        <Disclosure testId="audio-trim" summary={t("audio.trim")} tokens={tokens}>
           <div
             style={{
               display: "flex",
@@ -1339,9 +1425,8 @@ export function AudioSection({
               );
             })}
             {onResetTrim ? (
-              <button
-                type="button"
-                data-testid="audio-trim-reset"
+              <ActionButton
+                testId="audio-trim-reset"
                 disabled={
                   busy ||
                   (audio.trim.speaker_left_mb === 0 &&
@@ -1360,10 +1445,10 @@ export function AudioSection({
                 }}
               >
                 {t("audio.trimReset")}
-              </button>
+              </ActionButton>
             ) : null}
           </div>
-        </details>
+        </Disclosure>
       ) : null}
       {onSelfTest ? (
         <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
@@ -1379,10 +1464,9 @@ export function AudioSection({
                 ["audio-test-both", "audio.testBoth", { tone: true, rumble: true }],
               ] as const
             ).map(([testId, key, what]) => (
-              <button
+              <ActionButton
                 key={testId}
-                type="button"
-                data-testid={testId}
+                testId={testId}
                 disabled={busy || !bridged || testing}
                 onClick={() => onSelfTest({ ...what })}
                 style={{
@@ -1398,7 +1482,7 @@ export function AudioSection({
                 }}
               >
                 {testing ? t("audio.testRunning") : t(key)}
-              </button>
+              </ActionButton>
             ))}
           </div>
         </div>
@@ -1549,10 +1633,13 @@ export function Diagnostics({
   }
 
   return (
-    <details open={expanded} style={{ ...base(tokens) }}>
-      <summary style={{ cursor: "pointer", color: tokens.textDim }}>
-        {t("section.diagnostics")}
-      </summary>
+    <Disclosure
+      defaultOpen={expanded}
+      summary={t("section.diagnostics")}
+      style={{ ...base(tokens) }}
+      summaryStyle={{ color: tokens.textDim }}
+      tokens={tokens}
+    >
       <pre
         data-testid="diagnostics"
         style={{
@@ -1568,7 +1655,7 @@ export function Diagnostics({
       >
         {rows.map(([key, value]) => `${key.padEnd(16)}${value}`).join("\n")}
       </pre>
-    </details>
+    </Disclosure>
   );
 }
 

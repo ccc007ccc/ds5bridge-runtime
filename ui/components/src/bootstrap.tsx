@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "@ds5bridge/core";
 
 import { defaultTokens, type Tokens } from "./tokens.js";
+import { ActionButton } from "./controls.js";
 
 export interface BootstrapStatus {
   schema: 1;
@@ -333,9 +334,9 @@ export function BootstrapNotice({
         <>
           <span>{t("bootstrap.error")}</span>
           {bootstrap.error ? <code style={{ overflowWrap: "anywhere" }}>{bootstrap.error}</code> : null}
-          <button type="button" data-testid="bootstrap-retry" onClick={bootstrap.refresh}>
+          <ActionButton testId="bootstrap-retry" onClick={bootstrap.refresh}>
             {t("bootstrap.retry")}
-          </button>
+          </ActionButton>
         </>
       ) : null}
 
@@ -360,37 +361,34 @@ export function BootstrapNotice({
                   <li>{t("bootstrap.activationChange.module")}</li>
                 </ul>
                 <div style={{ display: "flex", gap: tokens.gap }}>
-                  <button
-                    type="button"
-                    data-testid="bootstrap-confirm-activate"
+                  <ActionButton
+                    testId="bootstrap-confirm-activate"
                     disabled={busy}
                     onClick={bootstrap.activate}
                   >
                     {bootstrap.phase === "activating"
                       ? t("bootstrap.workingActivate")
                       : t("bootstrap.action.confirm.activate")}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="bootstrap-cancel"
+                  </ActionButton>
+                  <ActionButton
+                    testId="bootstrap-cancel"
                     disabled={busy}
                     onClick={() => setConfirming(null)}
                   >
                     {t("bootstrap.action.cancel")}
-                  </button>
+                  </ActionButton>
                 </div>
               </>
             ) : (
               <>
                 <span>{t("bootstrap.activation")}</span>
-                <button
-                  type="button"
-                  data-testid="bootstrap-activate"
+                <ActionButton
+                  testId="bootstrap-activate"
                   disabled={busy}
                   onClick={() => setConfirming("activate")}
                 >
                   {t("bootstrap.action.activate")}
-                </button>
+                </ActionButton>
               </>
             )
           ) : confirming === "install" ? (
@@ -403,35 +401,32 @@ export function BootstrapNotice({
                 <li>{t("bootstrap.change.noStart")}</li>
               </ul>
               <div style={{ display: "flex", gap: tokens.gap }}>
-                <button
-                  type="button"
-                  data-testid="bootstrap-confirm"
+                <ActionButton
+                  testId="bootstrap-confirm"
                   disabled={busy}
                   onClick={bootstrap.install}
                 >
                   {bootstrap.phase === "installing"
                     ? t("bootstrap.working")
                     : t(`bootstrap.action.confirm.${action}`)}
-                </button>
-                <button
-                  type="button"
-                  data-testid="bootstrap-cancel"
+                </ActionButton>
+                <ActionButton
+                  testId="bootstrap-cancel"
                   disabled={busy}
                   onClick={() => setConfirming(null)}
                 >
                   {t("bootstrap.action.cancel")}
-                </button>
+                </ActionButton>
               </div>
             </>
           ) : (
-            <button
-              type="button"
-              data-testid="bootstrap-install"
+            <ActionButton
+              testId="bootstrap-install"
               disabled={busy}
               onClick={() => setConfirming("install")}
             >
               {t(`bootstrap.action.${action}`)}
-            </button>
+            </ActionButton>
           )}
         </>
       ) : null}
@@ -490,9 +485,9 @@ export function BootstrapMaintenance({
           {bootstrap.error ? (
             <code style={{ overflowWrap: "anywhere" }}>{bootstrap.error}</code>
           ) : null}
-          <button type="button" data-testid="bootstrap-maintenance-retry" onClick={bootstrap.refresh}>
+          <ActionButton testId="bootstrap-maintenance-retry" onClick={bootstrap.refresh}>
             {t("bootstrap.retry")}
-          </button>
+          </ActionButton>
         </>
       ) : null}
 
@@ -521,45 +516,41 @@ export function BootstrapMaintenance({
                   <li>{t("bootstrap.maintenance.change.retain")}</li>
                 </ul>
                 <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    data-testid="bootstrap-confirm-remove"
+                  <ActionButton
+                    testId="bootstrap-confirm-remove"
                     disabled={busy || !status.remove_available}
                     onClick={bootstrap.remove}
                   >
                     {bootstrap.phase === "removing"
                       ? t("bootstrap.workingRemove")
                       : t("bootstrap.action.confirm.remove")}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="bootstrap-cancel-remove"
+                  </ActionButton>
+                  <ActionButton
+                    testId="bootstrap-cancel-remove"
                     disabled={busy}
                     onClick={() => setConfirming(null)}
                   >
                     {t("bootstrap.action.cancel")}
-                  </button>
+                  </ActionButton>
                 </div>
               </>
             ) : (
               <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  data-testid="bootstrap-remove"
+                <ActionButton
+                  testId="bootstrap-remove"
                   disabled={busy || !status.remove_available}
                   onClick={() => setConfirming("remove")}
                   style={{ opacity: status.remove_available ? 1 : 0.45 }}
                 >
                   {t("bootstrap.action.remove")}
-                </button>
-                <button
-                  type="button"
-                  data-testid="bootstrap-maintenance-refresh"
+                </ActionButton>
+                <ActionButton
+                  testId="bootstrap-maintenance-refresh"
                   disabled={busy}
                   onClick={bootstrap.refresh}
                 >
                   {t("bootstrap.maintenance.refresh")}
-                </button>
+                </ActionButton>
               </div>
             )
           ) : null}
@@ -575,36 +566,33 @@ export function BootstrapMaintenance({
                   <li>{t("bootstrap.maintenance.purgeChange.safety")}</li>
                 </ul>
                 <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    data-testid="bootstrap-confirm-purge"
+                  <ActionButton
+                    testId="bootstrap-confirm-purge"
                     disabled={busy || !status.purge_available}
                     onClick={bootstrap.purge}
                   >
                     {bootstrap.phase === "purging"
                       ? t("bootstrap.workingPurge")
                       : t("bootstrap.action.confirm.purge")}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="bootstrap-cancel-purge"
+                  </ActionButton>
+                  <ActionButton
+                    testId="bootstrap-cancel-purge"
                     disabled={busy}
                     onClick={() => setConfirming(null)}
                   >
                     {t("bootstrap.action.cancel")}
-                  </button>
+                  </ActionButton>
                 </div>
               </>
             ) : (
-              <button
-                type="button"
-                data-testid="bootstrap-purge"
+              <ActionButton
+                testId="bootstrap-purge"
                 disabled={busy || !status.purge_available}
                 onClick={() => setConfirming("purge")}
                 style={{ opacity: status.purge_available ? 1 : 0.45 }}
               >
                 {t("bootstrap.action.purge")}
-              </button>
+              </ActionButton>
             )
           ) : null}
 

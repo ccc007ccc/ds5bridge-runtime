@@ -47,10 +47,16 @@ rmSync(join(root, "build"), { recursive: true, force: true });
 rmSync(join(root, `${name}.zip`), { force: true });
 mkdirSync(staging, { recursive: true });
 
-// Exactly what Decky loads, and nothing else: the bundle, the backend, the
-// manifest. Sources are not shipped because the bundle already inlines them.
+// Exactly what Decky loads, and nothing else: the bundle, the backend entry
+// point, its package under Loader's supported py_modules path, and manifests.
+// Decky deliberately does not put the plugin root on sys.path.
 cpSync(join(root, "dist"), join(staging, "dist"), { recursive: true });
-for (const file of ["bootstrap.py", "purge.py", "main.py", "plugin.json", "package.json"]) {
+const backendPackage = join(staging, "py_modules", "ds5bridge_backend");
+mkdirSync(backendPackage, { recursive: true });
+for (const file of ["__init__.py", "bootstrap.py", "purge.py"]) {
+  cpSync(join(root, "py_modules", "ds5bridge_backend", file), join(backendPackage, file));
+}
+for (const file of ["main.py", "plugin.json", "package.json"]) {
   cpSync(join(root, file), join(staging, file));
 }
 
@@ -185,6 +191,8 @@ function auditPackage(directory) {
     const entryPath = join(directory, entry.name);
     if (entry.isSymbolicLink()) {
       throw new Error(`Decky packages must never contain symlinks: ${entryPath}`);
+    } else if (entry.name === "__pycache__" || entry.name.endsWith(".pyc")) {
+      throw new Error(`Decky packages must never contain Python caches: ${entryPath}`);
     } else if (entry.isDirectory()) {
       auditPackage(entryPath);
     } else if (/\.ko(?:\.|$)/.test(entry.name)) {
@@ -196,7 +204,10 @@ function auditPackage(directory) {
 }
 
 auditPackage(staging);
-execFileSync("python3", [join(here, "verify-payload.py"), staging], { stdio: "inherit" });
+execFileSync("python3", ["-I", "-B", join(here, "verify-payload.py"), staging], {
+  stdio: "inherit",
+});
+auditPackage(staging);
 
 execFileSync("zip", ["-qr", `../${name}.zip`, name], { cwd: join(root, "build") });
 console.log(`built ${name}.zip (${manifest.release_id})`);

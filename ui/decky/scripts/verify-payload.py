@@ -8,12 +8,6 @@ import tempfile
 from pathlib import Path
 
 
-DECKY_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(DECKY_ROOT))
-
-from bootstrap import Bootstrap, Layout  # noqa: E402
-
-
 class NoopRunner:
     """Exercise publication without talking to the host systemd instance."""
 
@@ -28,6 +22,15 @@ def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: verify-payload.py STAGED_PLUGIN")
     package = Path(sys.argv[1]).absolute()
+    # Match Decky's SandboxedPlugin exactly: the plugin root is not importable;
+    # only the packaged py_modules directory is appended to sys.path.
+    sys.path.append(str(package / "py_modules"))
+    from ds5bridge_backend.bootstrap import Bootstrap, Layout
+
+    backend_path = Path(sys.modules[Bootstrap.__module__].__file__).resolve()
+    if package not in backend_path.parents:
+        raise RuntimeError(f"backend resolved outside staged plugin: {backend_path}")
+
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         state_parent = root / "var/lib"

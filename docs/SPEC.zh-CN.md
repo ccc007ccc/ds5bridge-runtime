@@ -106,6 +106,8 @@ USB 父设备，也不得丢弃无关的 host output state。
   重连。
 - `/var/lib/ds5bridge/settings.json` 是唯一持久运行偏好文件，必须版本化、
   私有、原子替换，畸形内容整体拒绝。
+- 恢复默认由 daemon 按页面 scope 执行。输入页和音频页各用一次控制请求恢复该页
+  显示的全部设置并保留其他页面；系统页只恢复内核加载策略。
 
 ## SteamOS 与 Linux 打包
 

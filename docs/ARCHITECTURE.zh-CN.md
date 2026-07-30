@@ -84,7 +84,10 @@ ALSA 和 worker。阻塞启动/停止不在 phase lock 内执行。
 
 意外断连或必需 worker 失败会拆除 USB，但为自然重连保留 standing claim；
 显式停止先拆 USB 再归还手柄。运行对象只在 ConfigFS/`/run`。持久偏好只有
-`/var/lib/ds5bridge/settings.json`，版本化、私有并原子替换。
+`/var/lib/ds5bridge/settings.json`，版本化、私有并原子替换。输入页和音频页各由
+一次 scope-aware daemon 请求恢复默认值，因此前端不会把某一页恢复一半，也不会
+覆盖其他页面拥有的设置。系统页通过同一版本化控制协议恢复单独持久化的内核加载
+策略。
 
 teardown 若不能证明 USB/ALSA 对象消失，就进入 `blocked` 并停止自动 attach。
 显式 retry 必须先通过 ownership-aware recovery，绝不在不确定对象上再创建第二
@@ -114,6 +117,12 @@ teardown 若不能证明 USB/ALSA 对象消失，就进入 `blocked` 并停止�
 `ds5bridged` 是长期 root 服务，拥有 hook、USB 拓扑和内核生命周期。Decky
 backend 因 manifest 的 `root` flag 也以 root 运行，但只作为控制/bootstrap
 客户端。Decky 更新和卸载都会停止插件进程，所以长期服务不能依赖插件进程存活。
+
+Decky Loader 按文件位置执行根目录 `main.py`，且只把插件的 `py_modules` 目录
+加入 Python module path。因此 DS5Bridge 的 Python bootstrap/purge 代码组成其中
+私有的 `ds5bridge_backend` package。前端通过 Decky 专用 control adapter 遵循
+Steam CommonUI 焦点模型；桌面 shell 仍使用普通 HTML 控件，同时共享同一套状态、
+校验和布局组件。
 
 桌面 Tauri shell 是非特权进程。两个前端使用同一个版本化、逐行 Unix socket
 协议；所有授权、所有权和状态校验都在 daemon 内，UI 按钮不是信任边界。

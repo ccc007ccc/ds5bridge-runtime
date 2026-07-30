@@ -11,9 +11,9 @@ from pathlib import Path
 
 
 DECKY_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(DECKY_ROOT))
+sys.path.insert(0, str(DECKY_ROOT / "py_modules"))
 
-import purge  # noqa: E402
+from ds5bridge_backend import purge  # noqa: E402
 
 
 def write_file(path: Path, contents: bytes, mode: int = 0o600) -> None:

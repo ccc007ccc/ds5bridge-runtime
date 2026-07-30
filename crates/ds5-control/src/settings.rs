@@ -166,6 +166,35 @@ impl PersistedSettings {
     }
 }
 
+/// Restore the settings shown on the Input page in one daemon request.
+///
+/// The speaker gain belongs to the Audio page, so it is deliberately preserved
+/// while the input poll mode, trigger reduction and idle timeout return to the
+/// documented defaults.
+pub fn reset_input(supervisor: &Supervisor) -> ds5_bridge::Result<()> {
+    supervisor.set_hid_poll_mode(ds5_bridge::DEFAULT_HID_POLL_MODE)?;
+    let audio = supervisor.audio_state();
+    supervisor.set_controller_tuning(audio.speaker_hardware_gain, 0);
+    supervisor.set_idle_disconnect_minutes(0);
+    Ok(())
+}
+
+/// Restore every Audio-page setting without changing controller-page tuning.
+pub fn reset_audio(supervisor: &Supervisor) {
+    let audio = supervisor.audio_state();
+    supervisor.set_audio(
+        Some(AudioOutputRoute::Auto),
+        Some(true),
+        Some(false),
+        Some(MicrophoneSource::Auto),
+    );
+    supervisor.set_haptics_gain(ds5_bridge::MIN_HAPTICS_GAIN_PERCENT);
+    supervisor.set_controller_tuning(0, audio.trigger_feedback_reduction);
+    supervisor.set_audio_buffer(ds5_bridge::DEFAULT_AUDIO_BUFFER_LEN);
+    supervisor.set_audio_interval(ds5_bridge::DEFAULT_AUDIO_INTERVAL_US);
+    supervisor.set_audio_trim(AudioTrim::UNITY);
+}
+
 pub fn load(path: &Path) -> Result<Option<PersistedSettings>, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -272,6 +301,67 @@ mod tests {
         };
         assert!(settings.apply(&supervisor).is_err());
         assert!(!supervisor.audio_state().mic);
+    }
+
+    #[test]
+    fn input_reset_is_scoped_and_preserves_audio_page_settings() {
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        supervisor
+            .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed500)
+            .unwrap();
+        supervisor.set_controller_tuning(6, 4);
+        supervisor.set_idle_disconnect_minutes(17);
+
+        reset_input(&supervisor).unwrap();
+
+        assert_eq!(
+            supervisor.hid_poll_mode(),
+            ds5_bridge::DEFAULT_HID_POLL_MODE
+        );
+        assert_eq!(supervisor.audio_state().speaker_hardware_gain, 6);
+        assert_eq!(supervisor.audio_state().trigger_feedback_reduction, 0);
+        assert_eq!(supervisor.idle_disconnect_minutes(), 0);
+    }
+
+    #[test]
+    fn audio_reset_is_scoped_and_restores_every_audio_default() {
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let changed = PersistedSettings {
+            output_route: "headset".into(),
+            haptics: false,
+            haptics_gain_percent: 145,
+            microphone: true,
+            microphone_source: "builtin".into(),
+            speaker_hardware_gain: 6,
+            trigger_feedback_reduction: 4,
+            buffer_len: 123,
+            interval_us: 20_500,
+            trim: PersistedTrim {
+                speaker_left_mb: 300,
+                microphone_mb: -600,
+                ..PersistedTrim::default()
+            },
+            ..PersistedSettings::default()
+        };
+        changed.apply(&supervisor).unwrap();
+
+        reset_audio(&supervisor);
+
+        let restored = PersistedSettings::capture(&supervisor);
+        let defaults = PersistedSettings::default();
+        assert_eq!(restored.output_route, defaults.output_route);
+        assert_eq!(restored.haptics, defaults.haptics);
+        assert_eq!(restored.haptics_gain_percent, defaults.haptics_gain_percent);
+        assert_eq!(restored.microphone, defaults.microphone);
+        assert_eq!(restored.microphone_source, defaults.microphone_source);
+        assert_eq!(
+            restored.speaker_hardware_gain,
+            defaults.speaker_hardware_gain
+        );
+        assert_eq!(restored.buffer_len, defaults.buffer_len);
+        assert_eq!(restored.interval_us, defaults.interval_us);
+        assert_eq!(restored.trim, defaults.trim);
+        assert_eq!(restored.trigger_feedback_reduction, 4);
     }
 
     #[test]

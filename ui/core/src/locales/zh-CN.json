@@ -40,6 +40,21 @@
     "system": "系统",
     "diagnostics": "诊断"
   },
+  "defaults": {
+    "action": "恢复默认设置",
+    "confirmAction": "确认恢复",
+    "cancelAction": "取消",
+    "hint": {
+      "input": "恢复 USB 轮询、扳机反馈削减和闲置断连设置。",
+      "audio": "恢复所有音频路由、增益、时序和分声道调校设置。",
+      "system": "把内核模块加载策略恢复为开机后加载。"
+    },
+    "confirm": {
+      "input": "要把输入页的所有设置恢复为默认值吗？",
+      "audio": "要把音频页的所有设置恢复为默认值吗？",
+      "system": "要把系统页的加载策略恢复为默认值吗？"
+    }
+  },
   "system": {
     "state": {
       "probe_failed": "探测失败",
@@ -145,6 +160,8 @@
       "build": "要为当前这个精确内核版本本地构建模块吗？",
       "remove": "要移除缓存的 DS5Bridge 内核模块吗？"
     },
+    "confirmAction": "确认",
+    "cancelAction": "取消",
     "reason": {
       "status_not_probed": "正在等待系统服务状态。",
       "not_implemented": "当前开发版本尚未开放此操作。",

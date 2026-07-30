@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import os
 import sys
 import types
 import unittest
@@ -9,7 +11,15 @@ from unittest.mock import patch
 
 
 DECKY_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(DECKY_ROOT))
+PY_MODULES = DECKY_ROOT / "py_modules"
+# Match Loader rather than `python -m unittest` from the plugin directory: the
+# plugin root must not make helper imports succeed accidentally.
+sys.path[:] = [
+    entry
+    for entry in sys.path
+    if Path(entry or os.getcwd()).resolve() != DECKY_ROOT
+]
+sys.path.insert(0, str(PY_MODULES))
 
 
 class Logger:
@@ -23,7 +33,10 @@ async def emit(*_arguments: object) -> None:
 
 sys.modules.setdefault("decky", types.SimpleNamespace(logger=Logger(), emit=emit))
 
-import main  # noqa: E402
+spec = importlib.util.spec_from_file_location("_ds5bridge_decky_backend", DECKY_ROOT / "main.py")
+assert spec is not None and spec.loader is not None
+main = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(main)
 
 
 class FakeBootstrap:
@@ -56,6 +69,9 @@ class FakeBootstrap:
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
+    def test_loader_sandbox_imports_backend_only_through_py_modules(self) -> None:
+        self.assertEqual(main.default_bootstrap.__module__, "ds5bridge_backend.bootstrap")
+
     async def test_bootstrap_verbs_accept_no_caller_selected_values(self) -> None:
         fixed = FakeBootstrap()
         plugin = main.Plugin()

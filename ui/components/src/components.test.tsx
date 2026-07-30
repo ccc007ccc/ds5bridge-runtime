@@ -102,6 +102,7 @@ function bridgeFixture(): Bridge {
     loadKernel: vi.fn(),
     unloadKernel: vi.fn(),
     removeKernel: vi.fn(),
+    resetSettings: vi.fn(),
     setOutputRoute: vi.fn(),
     setHaptics: vi.fn(),
     setHapticsGain: vi.fn(),
@@ -176,6 +177,7 @@ describe("the shared operational panel", () => {
       expect(bridge.setPollMode).toHaveBeenCalledWith("500");
       expect(screen.getByTestId("controller-trigger-reduction")).toBeTruthy();
       expect(screen.getByTestId("controller-idle-disconnect")).toBeTruthy();
+      expect(screen.getByTestId("input-reset-defaults")).toBeTruthy();
 
       fireEvent.click(screen.getByTestId("page-audio"));
       for (const control of [
@@ -191,9 +193,13 @@ describe("the shared operational panel", () => {
         "audio-test-tone",
         "audio-test-rumble",
         "audio-test-both",
+        "audio-reset-defaults",
       ]) {
         expect(screen.getByTestId(control)).toBeTruthy();
       }
+
+      fireEvent.click(screen.getByTestId("page-system"));
+      expect(screen.getByTestId("system-reset-defaults")).toBeTruthy();
 
       fireEvent.click(screen.getByTestId("page-diagnostics"));
       const diagnostics = screen.getByTestId("diagnostics").textContent ?? "";
@@ -201,6 +207,41 @@ describe("the shared operational panel", () => {
       expect(diagnostics).toContain("21333 us");
     });
   }
+
+  it("confirms and restores only the current configuration page", () => {
+    const bridge = bridgeFixture();
+    bridge.status = {
+      ...bridge.status,
+      input: { ...bridge.status.input, poll_mode: "500" },
+      audio: { ...bridge.status.audio, output_route: "headset" },
+      system: {
+        ...bridge.status.system,
+        load_policy: "manual",
+        actions: {
+          ...bridge.status.system.actions,
+          set_load_policy: { available: true },
+        },
+      },
+    };
+    render(<BridgePanel bridge={bridge} />);
+
+    fireEvent.click(screen.getByTestId("page-input"));
+    fireEvent.click(screen.getByTestId("input-reset-defaults"));
+    expect(bridge.resetSettings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("input-reset-defaults-confirm"));
+    expect(bridge.resetSettings).toHaveBeenCalledWith("input");
+
+    fireEvent.click(screen.getByTestId("page-audio"));
+    fireEvent.click(screen.getByTestId("audio-reset-defaults"));
+    fireEvent.click(screen.getByTestId("audio-reset-defaults-confirm"));
+    expect(bridge.resetSettings).toHaveBeenCalledWith("audio");
+
+    fireEvent.click(screen.getByTestId("page-system"));
+    fireEvent.click(screen.getByTestId("system-reset-defaults"));
+    fireEvent.click(screen.getByTestId("system-reset-defaults-confirm"));
+    expect(bridge.resetSettings).toHaveBeenCalledWith("system");
+    expect(bridge.resetSettings).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe("the input section", () => {
@@ -480,7 +521,6 @@ describe("kernel lifecycle controls", () => {
 
   it("requires confirmation before starting an available exact local build", () => {
     const build = vi.fn();
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const available = {
       ...system,
       release_trust_configured: true,
@@ -505,11 +545,12 @@ describe("kernel lifecycle controls", () => {
     const button = screen.getByTestId("system-build");
     expect(button).toHaveProperty("disabled", false);
     fireEvent.click(button);
-    expect(confirm).toHaveBeenCalledWith(
+    expect(build).not.toHaveBeenCalled();
+    expect(screen.getByTestId("system-confirm-build").textContent).toContain(
       "Build a kernel module bundle for this exact running kernel?",
     );
+    fireEvent.click(screen.getByTestId("system-confirm-build-accept"));
     expect(build).toHaveBeenCalledOnce();
-    confirm.mockRestore();
   });
 
   it("shows exact candidate provenance and disables actions during a kernel job", () => {

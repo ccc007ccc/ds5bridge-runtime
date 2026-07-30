@@ -153,6 +153,26 @@ describe("client", () => {
     await expect(asked).resolves.toMatchObject({ state: "available" });
   });
 
+  it("restores one settings page with one scoped protocol request", async () => {
+    const { client, transport } = await started();
+    const asked = client.resetSettings("audio");
+    await Promise.resolve();
+    const request = JSON.parse(transport.sent[2] ?? "{}") as {
+      method?: string;
+      params?: Record<string, string>;
+    };
+    expect(request).toMatchObject({
+      method: "settings.reset",
+      params: { scope: "audio" },
+    });
+    transport.deliver({
+      version: PROTOCOL_VERSION,
+      id: transport.idOf(2),
+      result: { state: "available" },
+    });
+    await expect(asked).resolves.toMatchObject({ state: "available" });
+  });
+
   it("routes events by whether they carry an id", async () => {
     const rates: number[] = [];
     const statuses: Status[] = [];

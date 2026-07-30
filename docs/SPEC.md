@@ -141,6 +141,9 @@ host output state.
 - `/var/lib/ds5bridge/settings.json` is the only persistent runtime preference
   file. It is versioned, private and atomically replaced; malformed settings are
   rejected as a whole.
+- Restoring defaults is page-scoped and daemon-owned. Input and Audio each use
+  one control request that restores every setting displayed on that page while
+  preserving other pages; System restores only the kernel load policy.
 
 ## SteamOS and Linux packaging
 

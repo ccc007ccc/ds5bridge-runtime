@@ -40,6 +40,21 @@
     "system": "System",
     "diagnostics": "Diagnostics"
   },
+  "defaults": {
+    "action": "Restore defaults",
+    "confirmAction": "Restore defaults",
+    "cancelAction": "Cancel",
+    "hint": {
+      "input": "Restore USB polling, trigger feedback reduction, and idle disconnect.",
+      "audio": "Restore all audio routing, gain, timing, and channel calibration settings.",
+      "system": "Restore the kernel module loading policy to its startup default."
+    },
+    "confirm": {
+      "input": "Restore every setting on the Input page to its default?",
+      "audio": "Restore every setting on the Audio page to its default?",
+      "system": "Restore the System page loading policy to its default?"
+    }
+  },
   "system": {
     "state": {
       "probe_failed": "Probe failed",
@@ -145,6 +160,8 @@
       "build": "Build a kernel module bundle for this exact running kernel?",
       "remove": "Remove the cached DS5Bridge kernel bundle?"
     },
+    "confirmAction": "Confirm",
+    "cancelAction": "Cancel",
     "reason": {
       "status_not_probed": "Waiting for the system service status.",
       "not_implemented": "This action is not available in the current development build.",

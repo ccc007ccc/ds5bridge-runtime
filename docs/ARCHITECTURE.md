@@ -144,7 +144,11 @@ configuration is written.
 The only persistent application state is the user's global tuning file at
 `/var/lib/ds5bridge/settings.json`. It is private, versioned and replaced
 atomically; it contains preferences, never claimed nodes or kernel/session
-state. Both front ends operate on the same daemon settings.
+state. Both front ends operate on the same daemon settings. Input and Audio
+page defaults are restored by one scope-aware daemon request, so a front end
+cannot leave a page half reset or overwrite settings owned by another page.
+The System page resets its separately persisted kernel load policy through the
+same versioned control protocol.
 
 Optional idle disconnect observes only meaningful controls (buttons, sticks,
 triggers and active touch contacts), not sensor or sequence noise. On expiry the
@@ -184,6 +188,13 @@ Decky Loader starts entries with the reviewed `root` flag without dropping
 privileges, but it is only a control/bootstrap client. Decky update and removal
 both stop the plugin process, so persistent service ownership must never depend
 on that process staying alive.
+
+Decky Loader executes the root `main.py` by file location and makes only the
+plugin's `py_modules` directory importable. DS5Bridge's Python bootstrap and
+purge code therefore form the private `ds5bridge_backend` package there. The
+frontend follows Steam's CommonUI focus model through a Decky-only control
+adapter; the desktop shell keeps ordinary HTML controls while sharing the same
+state, validation and layout components.
 
 The desktop Tauri shell is unprivileged. Both front ends use the same
 newline-delimited, versioned Unix-socket protocol. The daemon performs every

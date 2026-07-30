@@ -19,7 +19,7 @@ import os
 
 import decky
 
-from bootstrap import BootstrapError, default_bootstrap
+from ds5bridge_backend.bootstrap import BootstrapError, default_bootstrap
 
 # The daemon has taken a --socket argument since it was written; this is the
 # other half of it, so a developer can point a shell at a daemon from their

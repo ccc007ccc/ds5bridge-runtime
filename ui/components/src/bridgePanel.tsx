@@ -7,7 +7,16 @@ import {
   FaVolumeUp,
 } from "react-icons/fa";
 
-import { PROTOCOL_VERSION, stateLabel, t } from "@ds5bridge/core";
+import {
+  DEFAULT_AUDIO_STATUS,
+  DEFAULT_CONTROLLER_STATUS,
+  DEFAULT_INPUT_STATUS,
+  PROTOCOL_VERSION,
+  stateLabel,
+  t,
+  type SettingsScope,
+  type Status,
+} from "@ds5bridge/core";
 
 import {
   AudioSection,
@@ -27,6 +36,7 @@ import {
 } from "./bootstrap.js";
 import { defaultTokens, type Tokens } from "./tokens.js";
 import type { Bridge } from "./useBridge.js";
+import { ActionButton } from "./controls.js";
 
 type Page = "overview" | "input" | "audio" | "system" | "diagnostics";
 
@@ -37,6 +47,106 @@ const pages = [
   ["system", "nav.system", FaCogs],
   ["diagnostics", "nav.diagnostics", FaChartLine],
 ] as const;
+
+function inputUsesDefaults(status: Status): boolean {
+  return (
+    status.input.poll_mode === DEFAULT_INPUT_STATUS.poll_mode &&
+    status.controller.trigger_feedback_reduction ===
+      DEFAULT_CONTROLLER_STATUS.trigger_feedback_reduction &&
+    status.controller.idle_disconnect_minutes ===
+      DEFAULT_CONTROLLER_STATUS.idle_disconnect_minutes
+  );
+}
+
+function audioUsesDefaults(status: Status): boolean {
+  const audio = status.audio;
+  const defaults = DEFAULT_AUDIO_STATUS;
+  return (
+    audio.output_route === defaults.output_route &&
+    audio.haptics === defaults.haptics &&
+    audio.haptics_gain_percent === defaults.haptics_gain_percent &&
+    audio.mic === defaults.mic &&
+    audio.microphone_source === defaults.microphone_source &&
+    audio.speaker_hardware_gain === defaults.speaker_hardware_gain &&
+    audio.buffer_len === defaults.buffer_len &&
+    audio.interval_us === defaults.interval_us &&
+    audio.trim.speaker_left_mb === defaults.trim.speaker_left_mb &&
+    audio.trim.speaker_right_mb === defaults.trim.speaker_right_mb &&
+    audio.trim.haptics_left_mb === defaults.trim.haptics_left_mb &&
+    audio.trim.haptics_right_mb === defaults.trim.haptics_right_mb &&
+    audio.trim.microphone_mb === defaults.trim.microphone_mb
+  );
+}
+
+function RestoreDefaults({
+  scope,
+  disabled,
+  onReset,
+  tokens,
+}: {
+  scope: SettingsScope;
+  disabled: boolean;
+  onReset: () => void;
+  tokens: Tokens;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  return (
+    <section
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: tokens.gap / 2,
+        padding: tokens.gap,
+        border: `1px solid ${tokens.border}`,
+        borderRadius: tokens.radius,
+        background: tokens.surface,
+      }}
+    >
+      <span style={{ color: tokens.textDim, fontSize: tokens.fontSize * 0.84 }}>
+        {t(`defaults.hint.${scope}`)}
+      </span>
+      {confirming ? (
+        <>
+          <span>{t(`defaults.confirm.${scope}`)}</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: tokens.gap / 2 }}>
+            <ActionButton
+              testId={`${scope}-reset-defaults-confirm`}
+              disabled={disabled}
+              onClick={() => {
+                onReset();
+                setConfirming(false);
+              }}
+            >
+              {t("defaults.confirmAction")}
+            </ActionButton>
+            <ActionButton
+              testId={`${scope}-reset-defaults-cancel`}
+              onClick={() => setConfirming(false)}
+            >
+              {t("defaults.cancelAction")}
+            </ActionButton>
+          </div>
+        </>
+      ) : (
+        <ActionButton
+          testId={`${scope}-reset-defaults`}
+          disabled={disabled}
+          onClick={() => setConfirming(true)}
+          style={{
+            minHeight: 38,
+            padding: `${tokens.gap / 2}px ${tokens.gap}px`,
+            borderRadius: tokens.radius,
+            border: `1px solid ${tokens.border}`,
+            background: tokens.surfaceRaised,
+            color: tokens.text,
+          }}
+        >
+          {t("defaults.action")}
+        </ActionButton>
+      )}
+    </section>
+  );
+}
 
 export function BridgePanel({
   bridge,
@@ -147,12 +257,11 @@ export function BridgePanel({
         {pages.map(([id, label, Icon]) => {
           const selected = page === id;
           return (
-            <button
+            <ActionButton
               key={id}
-              type="button"
               role="tab"
-              aria-selected={selected}
-              data-testid={`page-${id}`}
+              ariaSelected={selected}
+              testId={`page-${id}`}
               onClick={() => setPage(id)}
               style={{
                 minWidth: 0,
@@ -174,7 +283,7 @@ export function BridgePanel({
             >
               <Icon aria-hidden="true" size={14} />
               <span style={{ maxWidth: "100%", overflowWrap: "anywhere" }}>{t(label)}</span>
-            </button>
+            </ActionButton>
           );
         })}
       </nav>
@@ -218,11 +327,24 @@ export function BridgePanel({
             />
           </div>
           <Distribution telemetry={bridge.telemetry} tokens={tokens} />
+          <RestoreDefaults
+            scope="input"
+            disabled={
+              bridge.busy ||
+              bridge.connection.kind !== "connected" ||
+              inputUsesDefaults(bridge.status)
+            }
+            onReset={() => bridge.resetSettings("input")}
+            tokens={tokens}
+          />
         </div>
       ) : null}
 
       {page === "audio" ? (
-        <div role="tabpanel">
+        <div
+          role="tabpanel"
+          style={{ display: "flex", flexDirection: "column", gap: tokens.gap }}
+        >
           <AudioSection
             audio={bridge.status.audio}
             bridged={bridge.status.state === "bridged"}
@@ -240,6 +362,16 @@ export function BridgePanel({
             onResetTrim={bridge.resetTrim}
             onSelfTest={bridge.selfTest}
             testing={bridge.testing}
+            tokens={tokens}
+          />
+          <RestoreDefaults
+            scope="audio"
+            disabled={
+              bridge.busy ||
+              bridge.connection.kind !== "connected" ||
+              audioUsesDefaults(bridge.status)
+            }
+            onReset={() => bridge.resetSettings("audio")}
             tokens={tokens}
           />
         </div>
@@ -260,6 +392,17 @@ export function BridgePanel({
             onLoad={bridge.loadKernel}
             onUnload={bridge.unloadKernel}
             onRemove={bridge.removeKernel}
+            tokens={tokens}
+          />
+          <RestoreDefaults
+            scope="system"
+            disabled={
+              bridge.busy ||
+              bridge.connection.kind !== "connected" ||
+              !bridge.status.system.actions.set_load_policy.available ||
+              bridge.status.system.load_policy === "startup"
+            }
+            onReset={() => bridge.resetSettings("system")}
             tokens={tokens}
           />
           {bootstrap ? (

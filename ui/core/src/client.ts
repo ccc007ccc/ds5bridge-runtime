@@ -22,6 +22,7 @@ import {
   type AudioOutputRoute,
   type HidPollMode,
   type LoadPolicy,
+  type SettingsScope,
   type MicrophoneSource,
 } from "./types.js";
 
@@ -148,6 +149,11 @@ export class BridgeClient {
 
   setLoadPolicy(policy: LoadPolicy): Promise<Status> {
     return this.request<Status>("system.load_policy", { policy });
+  }
+
+  /** Restore one complete configuration page in a single daemon transaction. */
+  resetSettings(scope: SettingsScope): Promise<Status> {
+    return this.request<Status>("settings.reset", { scope });
   }
 
   installKernel(): Promise<Status> {

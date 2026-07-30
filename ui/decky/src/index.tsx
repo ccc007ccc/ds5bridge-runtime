@@ -7,11 +7,12 @@
  * so this panel and the desktop window cannot disagree.
  */
 
-import { definePlugin, staticClasses } from "@decky/ui";
+import { Focusable, definePlugin, staticClasses } from "@decky/ui";
 import { FaGamepad } from "react-icons/fa";
 
 import {
   BridgePanel,
+  ControlsProvider,
   defaultTokens,
   useBootstrap,
   useBridge,
@@ -19,6 +20,7 @@ import {
 } from "@ds5bridge/components";
 
 import { bootstrapAdapter, connect } from "./transport.js";
+import { deckyControls } from "./controls.js";
 
 /**
  * Steam supplies its own theme, so the surfaces are transparent and the panel
@@ -43,12 +45,16 @@ function Panel() {
   const bootstrap = useBootstrap(bootstrapAdapter, true);
 
   return (
-    <BridgePanel
-      bridge={bridge}
-      bootstrap={bootstrap}
-      layout="compact"
-      tokens={tokens}
-    />
+    <Focusable flow-children="column" style={{ width: "100%" }}>
+      <ControlsProvider controls={deckyControls}>
+        <BridgePanel
+          bridge={bridge}
+          bootstrap={bootstrap}
+          layout="compact"
+          tokens={tokens}
+        />
+      </ControlsProvider>
+    </Focusable>
   );
 }
 

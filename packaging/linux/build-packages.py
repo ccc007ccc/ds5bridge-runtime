@@ -140,7 +140,11 @@ def _payload_files(
     return (
         PayloadFile(release_dir / "ds5bridged", "/usr/bin/ds5bridged", 0o755, True),
         PayloadFile(desktop_binary, "/usr/bin/ds5bridge", 0o755, True),
-        PayloadFile(root / "ui/decky/purge.py", "/usr/bin/ds5bridge-purge", 0o755),
+        PayloadFile(
+            root / "ui/decky/py_modules/ds5bridge_backend/purge.py",
+            "/usr/bin/ds5bridge-purge",
+            0o755,
+        ),
         PayloadFile(
             release_dir / "libds5_uhid_hook.so",
             "/usr/lib/ds5bridge/libds5_uhid_hook.so",
@@ -773,7 +777,9 @@ def build(arguments: list[str] | None = None) -> list[Path]:
             root, options.release_dir.resolve(), options.desktop_binary.resolve()
         )
     )
-    purge_source = (root / "ui/decky/purge.py").read_bytes()
+    purge_source = (
+        root / "ui/decky/py_modules/ds5bridge_backend/purge.py"
+    ).read_bytes()
     options.output_dir.mkdir(parents=True, exist_ok=True)
     outputs: list[tuple[str, str, Path]] = []
     if "deb" in formats:

@@ -664,7 +664,9 @@ def _verify_index(
 
 def verify(directory: Path) -> None:
     root = repository_root()
-    purge_source = (root / "ui/decky/purge.py").read_bytes()
+    purge_source = (
+        root / "ui/decky/py_modules/ds5bridge_backend/purge.py"
+    ).read_bytes()
     providers = _providers(root)
     debs = sorted(directory.glob("ds5bridge_*_amd64.deb"))
     rpms = sorted(directory.glob("ds5bridge-*.x86_64.rpm"))

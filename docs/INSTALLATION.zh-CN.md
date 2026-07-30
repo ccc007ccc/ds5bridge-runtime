@@ -8,7 +8,7 @@
 Debian/Ubuntu、Fedora/RPM 和 Arch 包只通过了可复现构建、结构与 maintainer
 script 测试；没有在这些发行版上安装或运行，不能据此宣称支持。
 
-当前公开 `v0.1.1` 是安装器预览版。可以测试安装，但在产品 Stage 8 内核
+当前公开 `v0.1.2` 是安装器预览版。可以测试安装，但在产品 Stage 8 内核
 bundle 发布前，桥接激活会按设计保持阻止。
 
 ## SteamOS 与 Decky

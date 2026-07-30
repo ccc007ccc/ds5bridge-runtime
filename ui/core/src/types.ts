@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 11;
+export const PROTOCOL_VERSION = 12;
 
 export type BridgeState =
   | "no_controller"
@@ -33,6 +33,7 @@ export interface Status {
 }
 
 export type LoadPolicy = "startup" | "controller" | "manual";
+export type SettingsScope = "input" | "audio" | "system";
 export type LifecycleState =
   | "probe_failed"
   | "module_missing"

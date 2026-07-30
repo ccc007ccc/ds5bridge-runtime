@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-import purge as state_purge
+from . import purge as state_purge
 
 
 MANIFEST_SCHEMA = 1
