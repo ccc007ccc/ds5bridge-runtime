@@ -59,7 +59,7 @@ jobs:
           cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo build --workspace --locked --release
 
-      - name: Upload Decky userspace payload
+      - name: Upload userspace payload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ds5bridge-userspace-x86_64
@@ -94,6 +94,14 @@ jobs:
       - name: Build, type-check and test UI
         working-directory: ui
         run: pnpm verify
+
+      - name: Upload desktop frontend
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ds5bridge-desktop-frontend
+          path: ui/desktop/dist
+          if-no-files-found: error
+          retention-days: 1
 
   decky:
     needs: [rust, ui]
@@ -133,5 +141,88 @@ jobs:
         with:
           name: ds5bridge-decky
           path: ui/decky/ds5bridge.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  ordinary-packages:
+    needs: [rust, ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install desktop and package build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            libarchive-tools \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            pkg-config \
+            rpm \
+            rpm2cpio \
+            zstd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.88.0
+
+      - name: Download userspace payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ds5bridge-userspace-x86_64
+          path: target/release
+
+      - name: Download desktop frontend
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ds5bridge-desktop-frontend
+          path: ui/desktop/dist
+
+      - name: Build desktop executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build \
+            --manifest-path ui/desktop/src-tauri/Cargo.toml \
+            --locked \
+            --release
+
+      - name: Build and verify ordinary Linux packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover \
+            -s packaging/linux/tests \
+            -p 'test_*.py'
+          package_epoch="$(git show -s --format=%ct HEAD)"
+          python3 packaging/linux/build-packages.py \
+            --source-date-epoch "${package_epoch}"
+          python3 packaging/linux/build-packages.py \
+            --output-dir dist/packages-repro \
+            --source-date-epoch "${package_epoch}"
+          diff --no-dereference --recursive \
+            dist/packages \
+            dist/packages-repro
+          python3 packaging/linux/verify-packages.py dist/packages
+
+      - name: Upload ordinary Linux packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ds5bridge-linux-x86_64
+          path: |
+            dist/packages/*.deb
+            dist/packages/*.rpm
+            dist/packages/*.pkg.tar.zst
+            dist/packages/packages.json
+            dist/packages/SHA256SUMS
           if-no-files-found: error
           retention-days: 14

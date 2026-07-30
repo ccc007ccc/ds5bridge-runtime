@@ -29,7 +29,8 @@ have also been confirmed on hardware.
 
 Still open are broader game, Steam Input, Proton and community-tool
 compatibility; headset insertion/routing; subjective microphone quality and
-latency; release signing; and installer/update integration. See
+latency; main userspace release signing; fresh SteamOS installation acceptance;
+and real non-SteamOS package qualification. See
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for the current gates.
 
 The installation, update, privilege and cross-distribution design, including
@@ -64,10 +65,12 @@ distrobox enter dev -- cargo build --workspace --locked --release
 UI verification and Decky packaging use the workspace under `ui/`:
 
 ```sh
-cd ui
-pnpm install --frozen-lockfile
-pnpm verify
-pnpm package
+distrobox enter dev -- bash -lc \
+  'cd /home/deck/Code/Steam/ds5bridge/ui && pnpm install --frozen-lockfile'
+distrobox enter dev -- bash -lc \
+  'cd /home/deck/Code/Steam/ds5bridge/ui && pnpm verify'
+distrobox enter dev -- bash -lc \
+  'cd /home/deck/Code/Steam/ds5bridge/ui && pnpm package'
 ```
 
 `pnpm package` consumes the release `ds5bridged` and
@@ -77,6 +80,23 @@ modules. The staged payload uses Decky Loader's real root-plugin `0755` mode;
 the manifest separately binds the stricter final modes restored under
 `/var/lib/ds5bridge`. CI transfers those two userspace outputs from the Rust
 job into the Decky packaging job.
+
+Ordinary x86_64 Linux package builds produce byte-identical deb, RPM and Arch
+payloads and verify their package-manager scripts without installing them on
+the host:
+
+```sh
+distrobox enter dev -- cargo build \
+  --manifest-path ui/desktop/src-tauri/Cargo.toml --locked --release
+distrobox enter dev -- python3 packaging/linux/build-packages.py \
+  --source-date-epoch "$(git show -s --format=%ct HEAD)"
+distrobox enter dev -- python3 packaging/linux/verify-packages.py dist/packages
+```
+
+See [`packaging/linux/README.md`](packaging/linux/README.md) for the package,
+activation, removal and schema-aware purge contracts. This is package-level
+evidence and theoretical cross-distribution compatibility, not a declaration
+that Debian, Fedora or Arch has passed hardware qualification.
 
 Kernel compilation must use the pinned, network-isolated builder in the kernel
 repository. Do not install host headers or DKMS into SteamOS for this project.

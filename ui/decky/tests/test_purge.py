@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -214,6 +215,38 @@ class PurgeTests(unittest.TestCase):
             purge.execute_plan(plan)
         self.assertTrue(settings.is_file())
         self.assertTrue(self.root.is_dir())
+
+    def test_package_purge_request_is_private_idempotent_and_part_of_the_plan(self) -> None:
+        purge.request_purge(self.root, self.owner)
+        purge.request_purge(self.root, self.owner)
+        marker = self.root / purge.PURGE_REQUEST_FILE
+
+        self.assertEqual(marker.read_bytes(), b"")
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        plan = purge.inspect_state(self.root, self.owner)
+        assert plan is not None
+        purge.execute_plan(plan)
+        self.assertFalse(self.root.exists())
+
+    def test_package_purge_request_respects_the_shared_bootstrap_lock(self) -> None:
+        lock_path = self.root / ".bootstrap.lock"
+        write_file(lock_path, b"")
+        descriptor = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(purge.PurgeError, "another DS5Bridge"):
+                purge.request_purge(self.root, self.owner)
+            self.assertFalse((self.root / purge.PURGE_REQUEST_FILE).exists())
+        finally:
+            os.close(descriptor)
+
+    def test_package_purge_request_rejects_unknown_state_before_marking(self) -> None:
+        write_file(self.root / "unknown", b"content")
+
+        with self.assertRaisesRegex(purge.PurgeError, "unexpected entries"):
+            purge.request_purge(self.root, self.owner)
+
+        self.assertFalse((self.root / purge.PURGE_REQUEST_FILE).exists())
 
     def test_opaque_storage_requires_a_matching_workspace_receipt(self) -> None:
         private_directory(self.root / "kernel/builds")

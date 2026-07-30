@@ -16,9 +16,12 @@ key verifies the immutable schema-2 stable index published as
 `kernel-stable-index-0001`. That bootstrap index intentionally has no artifacts:
 the current Stage 7 kernel bundle remains below the Stage 8 product contract and
 is not installable. Protected local-build orchestration and schema-aware purge
-now exist; ordinary Linux packages and fresh-host acceptance still remain. The
-progress table at the end of this document is part of the architecture: an item
-is not treated as implemented until its acceptance test passes.
+now exist. Byte-identical deb/rpm/Arch userspace packages, their lifecycle
+scripts and CI artifact verification also exist, but they have only package-level
+evidence; fresh-host SteamOS acceptance and real non-SteamOS qualification still
+remain. The progress table at the end of this document is part of the
+architecture: an item is not treated as implemented until its acceptance test
+passes.
 
 SteamOS is the first supported platform. The core must remain
 distribution-neutral so other Linux providers can be added without weakening
@@ -134,9 +137,9 @@ Initial providers are:
 | Provider | Prebuilt bundles | Local build | Service integration | Status |
 | --- | --- | --- | --- | --- |
 | SteamOS/Neptune | exact reviewed target matrix | pinned Valve headers in the canonical container | systemd, writable `/etc` and `/var` only | first target |
-| Arch-family | exact published target when qualified | installed exact headers or a locked package archive | systemd package | planned |
-| Debian/Ubuntu | exact published target when qualified | exact `/lib/modules/<release>/build` headers, validated result | deb/systemd package | planned |
-| Fedora-family | exact published target when qualified | exact kernel-devel tree, validated result | rpm/systemd package | planned |
+| Arch-family | exact published target when qualified | installed exact headers or a locked package archive | verified package fixture; runtime unqualified | package-level only |
+| Debian/Ubuntu | exact published target when qualified | exact `/lib/modules/<release>/build` headers, validated result | verified deb fixture; runtime unqualified | package-level only |
+| Fedora-family | exact published target when qualified | exact kernel-devel tree, validated result | verified rpm fixture; runtime unqualified | package-level only |
 | Generic Linux | none by assumption | only when an adapter proves exact headers and a supported toolchain | explicit init adapter | planned |
 
 Unsupported providers return a reason and required facts; they never claim that
@@ -357,10 +360,31 @@ applied at the next safe stop. The UI reports `applies when idle` when needed.
 ## Packaging and bootstrap
 
 Normal Linux packages install userspace binaries, udev/WirePlumber rules, the
-daemon service, desktop UI and authorization policy. Package scripts may enable
-the daemon, but do not load a module during package
-installation. Package-manager removal stops owned services and removes rules;
-verified cache/state deletion is a separate explicit purge.
+daemon service and desktop UI. Installation authorization remains the package
+manager's responsibility; lifecycle requests after installation still use the
+daemon's active-seat authorization contract. The deb, RPM and Arch formats are
+built from one exact x86_64 payload, declare a glibc 2.39 baseline and reject
+source ELFs requiring a newer symbol version. Their first-install scripts reload
+systemd metadata and enable the daemon for a later boot, while upgrades preserve
+an administrator-disabled service. They do not start or restart a service,
+restart Bluetooth, or load/unload a module. Final package-manager removal stops
+and disables only `ds5bridge.service`, removes package-owned integration and
+retains `/var/lib/ds5bridge` by default.
+
+Debian's native purge transition embeds and invokes the canonical schema-aware
+helper from `postrm purge`. RPM and Arch require an explicit root-owned
+mode-`0600` `/var/lib/ds5bridge/.purge-request` marker before final removal;
+the request takes the shared bootstrap lock and validates retained state before
+creating the marker. Their final-removal scripts embed the identical helper and
+invoke it only when that marker exists. The helper still refuses fixed
+integration, an accepting daemon, project modules/runtime, unknown schemas,
+extra paths, links, special files and unsafe ownership or modes before any
+retained-state deletion begins.
+CI parses all three real package formats, validates exact payload metadata,
+dependencies, scripts, checksums and index fields, proves their payload bytes
+are identical, requires reproducible package bytes for fixed inputs and rejects
+`.ko` files. This is package-level logic evidence, not cross-distribution
+runtime qualification.
 
 The Decky zip contains the same architecture-specific userspace binaries and
 shared UI, never kernel modules. On SteamOS, its first-run Install button uses a
@@ -508,10 +532,13 @@ The kernel repository has four separate workflows:
    index with the protected key, then publishes immutable release assets. Pull
    request artifacts are never promoted by a signing job.
 
-The main repository CI tests Rust and both shared front ends on every change.
-Release jobs build Decky, portable userspace archives and distribution packages
-from a clean tag, generate checksums/SBOM/provenance and publish them only after
-tests. Kernel objects are rejected from every main-repository package.
+The main repository CI tests Rust and both shared front ends on every change. It
+also builds the Tauri executable, constructs deb/RPM/Arch artifacts, verifies
+their common contract and uploads them with `packages.json` and `SHA256SUMS`.
+Future release jobs build Decky, portable userspace archives and distribution
+packages from a clean tag, generate checksums/SBOM/provenance and publish them
+only after tests. Kernel objects are rejected from every main-repository
+package.
 
 Actions are pinned by commit SHA and have minimum permissions. Signing secrets
 exist only in a protected release environment; fork/PR workflows cannot read
@@ -584,12 +611,12 @@ They describe tested code in the repositories, not intent.
 | D12 | Explicit canonical local-build job | done | protected signed source/plan release, exact SteamOS target selection, bounded safe extraction, rootless Podman acquisition plus offline dual build, reproducibility comparison and normal Stage/ABI/vermagic/cache validation tests; the currently published Stage 7 source is deliberately rejected by the Stage 8 consumer |
 | D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-11 component tree; local build and shared Chinese/English two-step first-run actions are wired, while final viewport acceptance remains pending |
 | D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation, transactional Remove and schema-aware Purge with rootless-workspace UID receipts pass backend/UI/ZIP tests; fresh SteamOS acceptance remains |
-| D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
+| D15 | Ordinary Linux packages and authorization | partial | reproducible x86_64 deb/rpm/Arch packages with byte-identical payloads, first-install/upgrade/remove and schema-aware purge scripts, dependency fixtures, checksums/index and `.ko` rejection pass package-level tests; clean distribution installs/removes and authorization UX remain unqualified |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | done | separate protected sign/publish environments, qualification-gated candidate path and immutable signed `kernel-stable-index-0001` bootstrap release |
 | D18 | Main userspace/package releases | not started | tagged Decky and Linux artifacts without `.ko` |
 | D19 | Secure Boot/lockdown behavior | partial | typed detection and blocked status exist; signed-load and fail-closed acceptance pending |
-| D20 | Cross-distribution provider contract | partial | shared probe and provider classification exist; build adapters and second qualified provider pending |
+| D20 | Cross-distribution provider contract | partial | shared probe/provider classification plus explicit Debian/Fedora/Arch package and dependency fixtures pass logic tests; build adapters and a second runtime-qualified provider remain pending |
 
 Implementation proceeds by these IDs. A commit that changes a status must add
 or update the corresponding automated evidence; otherwise the status stays

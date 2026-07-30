@@ -146,7 +146,9 @@ modules come from the separate `ds5bridge-kernel` artifact matrix or are built
 locally from the same source and container recipe. Artifact selection requires
 an exact kernel release, architecture, contract and cryptographic verification.
 Failure leaves the system unchanged except for recoverable project-owned
-runtime state.
+runtime state. deb, RPM and Arch package structure and lifecycle logic are
+verified in CI; that package-level evidence does not by itself qualify another
+distribution as supported.
 
 ## Acceptance criteria
 

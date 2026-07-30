@@ -1,3 +1,4 @@
+#!/usr/bin/python3
 """Schema-aware deletion of DS5Bridge-owned persistent state.
 
 The validator builds a complete post-order deletion plan before it mutates
@@ -101,6 +102,7 @@ FIXED_RUNTIME_PATHS = (
     Path("/run/udev/rules.d/61-ds5bridge-internal-audio.rules"),
 )
 FIXED_RUNTIME_SOCKET = Path("/run/ds5bridge/control.sock")
+PURGE_REQUEST_FILE = ".purge-request"
 
 
 class PurgeError(RuntimeError):
@@ -858,6 +860,7 @@ def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
     entries = planner.entries(root)
     allowed = {
         ".bootstrap.lock",
+        PURGE_REQUEST_FILE,
         "current",
         "versions",
         "settings.json",
@@ -870,6 +873,8 @@ def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
 
     if ".bootstrap.lock" in entries:
         planner.empty_lock(entries[".bootstrap.lock"])
+    if PURGE_REQUEST_FILE in entries:
+        planner.empty_lock(entries[PURGE_REQUEST_FILE])
 
     releases: set[str] = set()
     if "versions" in entries:
@@ -1064,6 +1069,90 @@ def _format_categories(categories: Iterable[str]) -> str:
     return ",".join(values) if values else "empty"
 
 
+def _write_purge_request(root: Path, owner: int) -> None:
+    path = root / PURGE_REQUEST_FILE
+    created = False
+    try:
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        created = True
+    except FileExistsError:
+        try:
+            descriptor = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise PurgeError(f"cannot open purge request {path}: {error}") from error
+    except OSError as error:
+        raise PurgeError(f"cannot create purge request {path}: {error}") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != owner
+            or metadata.st_nlink != 1
+            or metadata.st_size != 0
+        ):
+            raise PurgeError(f"unsafe purge request at {path}")
+        os.fchmod(descriptor, 0o600)
+        os.fsync(descriptor)
+    except Exception:
+        os.close(descriptor)
+        if created:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    os.close(descriptor)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def request_purge(root: Path = Path("/var/lib/ds5bridge"), owner: int = 0) -> None:
+    """Record an explicit purge request for package formats without purge."""
+
+    parent = root.parent
+    try:
+        parent_metadata = parent.lstat()
+    except OSError as error:
+        raise PurgeError(f"cannot inspect purge-request parent {parent}: {error}") from error
+    if (
+        not stat.S_ISDIR(parent_metadata.st_mode)
+        or stat.S_ISLNK(parent_metadata.st_mode)
+        or parent_metadata.st_uid != owner
+        or parent_metadata.st_mode & 0o022
+    ):
+        raise PurgeError(f"unsafe purge-request parent at {parent}")
+    try:
+        root.mkdir(mode=0o755)
+    except FileExistsError:
+        pass
+    except OSError as error:
+        raise PurgeError(f"cannot create retained-state root {root}: {error}") from error
+    root_metadata = root.lstat()
+    if (
+        not stat.S_ISDIR(root_metadata.st_mode)
+        or stat.S_ISLNK(root_metadata.st_mode)
+        or root_metadata.st_uid != owner
+        or _mode(root_metadata) not in {0o700, 0o755}
+    ):
+        raise PurgeError(f"unsafe retained-state root at {root}")
+
+    lock = _acquire_fixed_lock(root, owner)
+    if lock is None:
+        raise PurgeError("retained-state root disappeared before purge request")
+    try:
+        inspect_state(root, owner)
+        _write_purge_request(root, owner)
+    finally:
+        os.close(lock)
+
+
 def _path_present(path: Path) -> bool:
     try:
         path.lstat()
@@ -1090,13 +1179,7 @@ def _daemon_accepting(path: Path) -> bool:
         client.close()
 
 
-def _require_fixed_purge_idle() -> None:
-    integration = tuple(path for path in FIXED_INTEGRATION_PATHS if _path_present(path))
-    if integration:
-        raise PurgeError(
-            "fixed system integration is still installed: "
-            + ", ".join(str(path) for path in integration)
-        )
+def _require_fixed_runtime_idle() -> None:
     if _daemon_accepting(FIXED_RUNTIME_SOCKET):
         raise PurgeError("the DS5Bridge daemon is still accepting connections")
     runtime = tuple(path for path in FIXED_RUNTIME_PATHS if _path_present(path))
@@ -1104,6 +1187,16 @@ def _require_fixed_purge_idle() -> None:
         raise PurgeError(
             "project runtime is not empty: " + ", ".join(str(path) for path in runtime)
         )
+
+
+def _require_fixed_purge_idle() -> None:
+    integration = tuple(path for path in FIXED_INTEGRATION_PATHS if _path_present(path))
+    if integration:
+        raise PurgeError(
+            "fixed system integration is still installed: "
+            + ", ".join(str(path) for path in integration)
+        )
+    _require_fixed_runtime_idle()
 
 
 def _acquire_fixed_lock(root: Path, owner: int) -> int | None:
@@ -1152,10 +1245,21 @@ def main(arguments: list[str] | None = None) -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--purge", action="store_true")
+    action.add_argument("--request", action="store_true")
     options = parser.parse_args(arguments)
     root = Path("/var/lib/ds5bridge")
     lock: int | None = None
     try:
+        if options.request:
+            if os.geteuid() != 0:
+                raise PurgeError("recording a package purge request requires root")
+            _require_fixed_runtime_idle()
+            request_purge(root, 0)
+            print(
+                "recorded DS5Bridge purge request; remove the package after unloading "
+                "the project kernel bundle"
+            )
+            return 0
         if options.purge:
             _require_fixed_purge_idle()
             lock = _acquire_fixed_lock(root, 0)

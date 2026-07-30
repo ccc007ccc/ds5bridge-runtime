@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DS5 Bridge
+Comment=DualSense Bluetooth-to-USB bridge controls
+Exec=ds5bridge
+Icon=org.ds5bridge.desktop
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=true

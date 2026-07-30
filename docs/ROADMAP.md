@@ -41,7 +41,9 @@ modules are never forced into a different kernel.
   unbound under load without Oops, KASAN, lockdep or leaked project topology.
 - Main-repository formatting, all Rust tests, clippy with warnings denied,
   release builds, the Tauri release executable, all UI tests and Decky
-  packaging pass. AppImage publication remains part of the packaging gate.
+  packaging pass. CI also builds and structurally verifies byte-identical deb,
+  RPM and Arch userspace payloads with no kernel modules. AppImage publication
+  remains part of the packaging gate.
 - The kernel bundle validates and two network-isolated builds are byte-identical
   for both modules, both compressed artifacts, the manifest and checksums.
 - The offline `release-2026-07` signing key is isolated from publication,
@@ -110,10 +112,14 @@ integration, restarts Bluetooth to unload the hook and retains versioned
 userspace, settings and kernel cache. A separate confirmed schema-aware Purge
 now validates every supported retained-state layout before deleting individual
 entries and refuses unknown schemas, paths, links, owners or modes. Ordinary
-Linux packages and a fresh SteamOS acceptance run remain before this gate can
-close.
+Real ordinary-Linux install qualification and a fresh SteamOS acceptance run
+remain before this gate can close. The ordinary package formats and lifecycle
+scripts now pass package-level contract tests, but no Debian/Fedora/Arch
+hardware host has been qualified; they remain theoretically compatible rather
+than advertised as supported.
 
-- Main-repository CI publishes Decky and ordinary Linux packages.
+- Main-repository CI builds and uploads Decky and ordinary Linux package
+  artifacts without `.ko` files.
 - Kernel CI publishes signed per-kernel artifacts and machine-readable index
   metadata.
 - Installer verifies signature, checksum, architecture, kernel release,
