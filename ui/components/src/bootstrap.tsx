@@ -15,8 +15,13 @@ export interface BootstrapStatus {
   service_enabled: boolean;
   daemon_running: boolean;
   activation_required: boolean;
+  remove_available: boolean;
+  remove_blocked_reason: "runtime_not_empty" | "not_installed" | null;
+  runtime_residue: string[];
   changed?: boolean;
   activated?: boolean;
+  removed?: boolean;
+  retained_state?: boolean;
   previous_release?: string | null;
   activation_reason?: string;
 }
@@ -29,22 +34,31 @@ export interface BootstrapAdapter {
   status(): Promise<BootstrapResponse>;
   install(): Promise<BootstrapResponse>;
   activate(): Promise<BootstrapResponse>;
+  remove(): Promise<BootstrapResponse>;
 }
 
 export interface BootstrapController {
-  phase: "idle" | "checking" | "ready" | "installing" | "activating" | "error";
+  phase:
+    | "idle"
+    | "checking"
+    | "ready"
+    | "installing"
+    | "activating"
+    | "removing"
+    | "error";
   status: BootstrapStatus | null;
   error: string | null;
   refresh(): void;
   install(): void;
   activate(): void;
+  remove(): void;
 }
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Run only while a shell cannot reach the independently installed daemon. */
+/** Keep Decky's fixed system operations available independently of daemon reachability. */
 export function useBootstrap(
   adapter: BootstrapAdapter | undefined,
   enabled: boolean,
@@ -96,7 +110,8 @@ export function useBootstrap(
       !enabled ||
       phase === "checking" ||
       phase === "installing" ||
-      phase === "activating"
+      phase === "activating" ||
+      phase === "removing"
     ) {
       return;
     }
@@ -128,7 +143,8 @@ export function useBootstrap(
       !enabled ||
       phase === "checking" ||
       phase === "installing" ||
-      phase === "activating"
+      phase === "activating" ||
+      phase === "removing"
     ) {
       return;
     }
@@ -154,6 +170,39 @@ export function useBootstrap(
       });
   }, [adapter, enabled, phase]);
 
+  const remove = useCallback(() => {
+    if (
+      !adapter ||
+      !enabled ||
+      phase === "checking" ||
+      phase === "installing" ||
+      phase === "activating" ||
+      phase === "removing"
+    ) {
+      return;
+    }
+    const request = ++generation.current;
+    setPhase("removing");
+    setError(null);
+    void adapter
+      .remove()
+      .then((response) => {
+        if (request !== generation.current) return;
+        if (response.ok) {
+          setStatus(response.status);
+          setPhase("ready");
+        } else {
+          setError(response.error);
+          setPhase("error");
+        }
+      })
+      .catch((reason: unknown) => {
+        if (request !== generation.current) return;
+        setError(describe(reason));
+        setPhase("error");
+      });
+  }, [adapter, enabled, phase]);
+
   if (!adapter) return undefined;
   return {
     phase,
@@ -162,6 +211,7 @@ export function useBootstrap(
     refresh: () => void refresh(),
     install,
     activate,
+    remove,
   };
 }
 
@@ -181,17 +231,27 @@ export function BootstrapNotice({
   const busy =
     bootstrap.phase === "checking" ||
     bootstrap.phase === "installing" ||
-    bootstrap.phase === "activating";
+    bootstrap.phase === "activating" ||
+    bootstrap.phase === "removing";
   const action = status?.installed && status.update_available ? "update" : "install";
 
   useEffect(() => {
     if (
       bootstrap.phase === "ready" &&
-      (status?.changed || status?.activated || status?.activation_required === false)
+      (status?.changed ||
+        status?.activated ||
+        status?.removed ||
+        status?.activation_required === false)
     ) {
       setConfirming(null);
     }
-  }, [bootstrap.phase, status?.activated, status?.activation_required, status?.changed]);
+  }, [
+    bootstrap.phase,
+    status?.activated,
+    status?.activation_required,
+    status?.changed,
+    status?.removed,
+  ]);
 
   return (
     <section
@@ -318,6 +378,144 @@ export function BootstrapNotice({
               {t(`bootstrap.action.${action}`)}
             </button>
           )}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+export function BootstrapMaintenance({
+  bootstrap,
+  tokens = defaultTokens,
+}: {
+  bootstrap: BootstrapController;
+  tokens?: Tokens;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const status = bootstrap.status;
+  const busy =
+    bootstrap.phase === "checking" ||
+    bootstrap.phase === "installing" ||
+    bootstrap.phase === "activating" ||
+    bootstrap.phase === "removing";
+
+  useEffect(() => {
+    if (
+      bootstrap.phase === "error" ||
+      (bootstrap.phase === "ready" && (status?.removed || !status?.installed))
+    ) {
+      setConfirming(false);
+    }
+  }, [bootstrap.phase, status?.installed, status?.removed]);
+
+  return (
+    <section
+      data-testid="bootstrap-maintenance"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: tokens.gap,
+        padding: tokens.gap * 1.5,
+        background: tokens.surface,
+        border: `1px solid ${bootstrap.phase === "error" ? tokens.poor : tokens.border}`,
+        borderRadius: tokens.radius,
+        color: tokens.textDim,
+      }}
+    >
+      <strong style={{ color: tokens.text }}>{t("bootstrap.maintenance.title")}</strong>
+
+      {bootstrap.phase === "checking" || bootstrap.phase === "idle" ? (
+        <span>{t("bootstrap.checking")}</span>
+      ) : null}
+
+      {bootstrap.phase === "error" ? (
+        <>
+          <span>{t("bootstrap.error")}</span>
+          {bootstrap.error ? (
+            <code style={{ overflowWrap: "anywhere" }}>{bootstrap.error}</code>
+          ) : null}
+          <button type="button" data-testid="bootstrap-maintenance-retry" onClick={bootstrap.refresh}>
+            {t("bootstrap.retry")}
+          </button>
+        </>
+      ) : null}
+
+      {status && bootstrap.phase !== "error" ? (
+        <>
+          <span>
+            {status.installed
+              ? t("bootstrap.maintenance.installed", {
+                  release: shortRelease(status.current_release),
+                })
+              : status.removed && status.retained_state
+                ? t("bootstrap.maintenance.removed")
+                : t("bootstrap.maintenance.notInstalled")}
+          </span>
+
+          {status.installed ? (
+            confirming ? (
+              <>
+                <span>{t("bootstrap.maintenance.confirm")}</span>
+                <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
+                  <li>{t("bootstrap.maintenance.change.daemon")}</li>
+                  <li>{t("bootstrap.maintenance.change.files")}</li>
+                  <li>{t("bootstrap.maintenance.change.bluetooth")}</li>
+                  <li>{t("bootstrap.maintenance.change.retain")}</li>
+                </ul>
+                <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    data-testid="bootstrap-confirm-remove"
+                    disabled={busy || !status.remove_available}
+                    onClick={bootstrap.remove}
+                  >
+                    {bootstrap.phase === "removing"
+                      ? t("bootstrap.workingRemove")
+                      : t("bootstrap.action.confirm.remove")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bootstrap-cancel-remove"
+                    disabled={busy}
+                    onClick={() => setConfirming(false)}
+                  >
+                    {t("bootstrap.action.cancel")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  data-testid="bootstrap-remove"
+                  disabled={busy || !status.remove_available}
+                  onClick={() => setConfirming(true)}
+                  style={{ opacity: status.remove_available ? 1 : 0.45 }}
+                >
+                  {t("bootstrap.action.remove")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="bootstrap-maintenance-refresh"
+                  disabled={busy}
+                  onClick={bootstrap.refresh}
+                >
+                  {t("bootstrap.maintenance.refresh")}
+                </button>
+              </div>
+            )
+          ) : null}
+
+          {status.installed && !status.remove_available && status.remove_blocked_reason ? (
+            <span data-testid="bootstrap-remove-blocked">
+              {t(`bootstrap.maintenance.blocked.${status.remove_blocked_reason}`)}
+            </span>
+          ) : null}
+          {status.runtime_residue.map((path) => (
+            <code key={path} style={{ overflowWrap: "anywhere", fontSize: tokens.fontSize * 0.82 }}>
+              {path}
+            </code>
+          ))}
         </>
       ) : null}
     </section>

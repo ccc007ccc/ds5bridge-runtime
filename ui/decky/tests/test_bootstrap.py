@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,21 +113,55 @@ class Runner:
         fail_calls: set[int] | None = None,
         *,
         fail_activation: bool = False,
+        fail_stop: bool = False,
+        fail_start: bool = False,
+        fail_bluetooth_calls: set[int] | None = None,
+        on_stop: Callable[[], None] | None = None,
     ) -> None:
         self.calls = 0
         self.activate_calls = 0
+        self.stop_calls = 0
+        self.start_calls = 0
+        self.bluetooth_calls = 0
+        self.events: list[str] = []
         self.fail_calls = fail_calls or set()
         self.fail_activation = fail_activation
+        self.fail_stop = fail_stop
+        self.fail_start = fail_start
+        self.fail_bluetooth_calls = fail_bluetooth_calls or set()
+        self.on_stop = on_stop
 
     def daemon_reload(self) -> None:
         self.calls += 1
+        self.events.append("daemon-reload")
         if self.calls in self.fail_calls:
             raise bootstrap.BootstrapError("injected daemon-reload failure")
 
     def activate(self) -> None:
         self.activate_calls += 1
+        self.events.append("activate")
         if self.fail_activation:
             raise bootstrap.BootstrapError("injected activation failure")
+
+    def stop_daemon(self) -> None:
+        self.stop_calls += 1
+        self.events.append("stop-daemon")
+        if self.fail_stop:
+            raise bootstrap.BootstrapError("injected daemon stop failure")
+        if self.on_stop is not None:
+            self.on_stop()
+
+    def start_daemon(self) -> None:
+        self.start_calls += 1
+        self.events.append("start-daemon")
+        if self.fail_start:
+            raise bootstrap.BootstrapError("injected daemon start failure")
+
+    def restart_bluetooth(self) -> None:
+        self.bluetooth_calls += 1
+        self.events.append("restart-bluetooth")
+        if self.bluetooth_calls in self.fail_bluetooth_calls:
+            raise bootstrap.BootstrapError("injected Bluetooth restart failure")
 
 
 class Fixture:
@@ -139,7 +174,25 @@ class Fixture:
         self.systemd = self.root / "etc/systemd/system"
         self.xdg = self.root / "etc/xdg"
         self.runtime_socket = self.root / "run/ds5bridge/control.sock"
-        for directory in (self.state_parent, self.systemd, self.xdg):
+        self.module_root = self.root / "sys/module"
+        self.project_udc = self.root / "sys/class/udc/ds5bridge-vhci-udc.0"
+        self.project_uac_state = self.root / "sys/class/misc/ds5bridge-uac-state"
+        self.project_uac_device = self.root / "dev/ds5bridge-uac-state"
+        self.project_gadget = (
+            self.root / "sys/kernel/config/usb_gadget/ds5bridge_native"
+        )
+        self.project_host = (
+            self.root / "sys/devices/platform/ds5bridge-vhci-hcd.0"
+        )
+        self.internal_audio_rule = (
+            self.root / "run/udev/rules.d/61-ds5bridge-internal-audio.rules"
+        )
+        for directory in (
+            self.state_parent,
+            self.systemd,
+            self.xdg,
+            self.runtime_socket.parents[1],
+        ):
             directory.mkdir(parents=True, mode=0o755)
             directory.chmod(0o755)
         self.layout = bootstrap.Layout(
@@ -148,6 +201,13 @@ class Fixture:
             systemd_root=self.systemd,
             xdg_root=self.xdg,
             runtime_socket=self.runtime_socket,
+            module_root=self.module_root,
+            project_udc=self.project_udc,
+            project_uac_state=self.project_uac_state,
+            project_uac_device=self.project_uac_device,
+            project_gadget=self.project_gadget,
+            project_host=self.project_host,
+            internal_audio_rule=self.internal_audio_rule,
         )
 
     def close(self) -> None:
@@ -381,24 +441,33 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(runner.calls, 1)
         self.assertEqual(runner.activate_calls, 1)
 
-    def test_production_activation_has_no_caller_selected_systemd_target(self) -> None:
+    def test_production_systemctl_verbs_have_no_caller_selected_target(self) -> None:
         runner = object.__new__(bootstrap.SystemctlRunner)
         runner.systemctl = Path("/usr/bin/systemctl")
         with patch.object(bootstrap.subprocess, "run") as execute:
             execute.return_value.returncode = 0
             execute.return_value.stderr = b""
             runner.activate()
+            runner.stop_daemon()
+            runner.start_daemon()
+            runner.restart_bluetooth()
 
         self.assertEqual(
-            execute.call_args.args[0],
+            [call.args[0] for call in execute.call_args_list],
             [
-                "/usr/bin/systemctl",
-                "restart",
-                "bluetooth.service",
-                "ds5bridge.service",
+                [
+                    "/usr/bin/systemctl",
+                    "restart",
+                    "bluetooth.service",
+                    "ds5bridge.service",
+                ],
+                ["/usr/bin/systemctl", "stop", "ds5bridge.service"],
+                ["/usr/bin/systemctl", "start", "ds5bridge.service"],
+                ["/usr/bin/systemctl", "restart", "bluetooth.service"],
             ],
         )
-        self.assertNotIn("shell", execute.call_args.kwargs)
+        for call in execute.call_args_list:
+            self.assertNotIn("shell", call.kwargs)
 
     def test_activation_refuses_an_incomplete_installation(self) -> None:
         build_package(self.fixture.package, "0.1.0")
@@ -418,6 +487,214 @@ class BootstrapTests(unittest.TestCase):
             os.readlink(self.fixture.layout.current), f"versions/{release}"
         )
         self.assertEqual(runner.activate_calls, 1)
+
+    def test_remove_deletes_only_system_integration_and_retains_state(self) -> None:
+        release = build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        settings = self.fixture.layout.state_root / "settings.json"
+        cache = self.fixture.layout.state_root / "kernel/cache/retained"
+        write_file(settings, b"{}\n", 0o600)
+        write_file(cache, b"cache\n", 0o600)
+        probe = self.fixture.module_root / "ds5bridge_probe"
+        probe.mkdir(parents=True)
+        runner = Runner()
+        manager = self.fixture.manager(runner)
+
+        status = manager.status()
+        self.assertTrue(status["remove_available"])
+        self.assertEqual(status["runtime_residue"], [])
+        result = manager.remove()
+
+        self.assertTrue(result["removed"])
+        self.assertTrue(result["retained_state"])
+        self.assertFalse(result["installed"])
+        self.assertEqual(result["current_release"], release)
+        self.assertEqual(result["remove_blocked_reason"], "not_installed")
+        self.assertEqual(
+            runner.events,
+            ["stop-daemon", "daemon-reload", "restart-bluetooth"],
+        )
+        for path in (
+            self.fixture.layout.service,
+            self.fixture.layout.bluetooth_dropin,
+            self.fixture.layout.wireplumber_rule,
+        ):
+            self.assertFalse(path.exists(), str(path))
+        self.assertFalse(self.fixture.layout.service_wants_link.is_symlink())
+        self.assertEqual(
+            os.readlink(self.fixture.layout.current), f"versions/{release}"
+        )
+        self.assertTrue((self.fixture.layout.versions_root / release).is_dir())
+        self.assertEqual(settings.read_bytes(), b"{}\n")
+        self.assertEqual(cache.read_bytes(), b"cache\n")
+        self.assertTrue(probe.is_dir())
+
+    def test_remove_refuses_runtime_residue_before_systemctl(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        residue = self.fixture.module_root / "ds5bridge_vhci"
+        residue.mkdir(parents=True)
+        runner = Runner()
+        manager = self.fixture.manager(runner)
+
+        status = manager.status()
+        self.assertFalse(status["remove_available"])
+        self.assertEqual(status["remove_blocked_reason"], "runtime_not_empty")
+        self.assertEqual(status["runtime_residue"], [str(residue)])
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "unload"):
+            manager.remove()
+
+        self.assertEqual(runner.events, [])
+        self.assertTrue(self.fixture.layout.service.is_file())
+        self.assertTrue(self.fixture.layout.service_wants_link.is_symlink())
+
+    def test_remove_refuses_residue_created_while_stopping(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+
+        def leave_runtime() -> None:
+            self.fixture.project_gadget.mkdir(parents=True)
+
+        runner = Runner(on_stop=leave_runtime)
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "remained after stopping"):
+            self.fixture.manager(runner).remove()
+
+        self.assertEqual(runner.events, ["stop-daemon"])
+        self.assertTrue(self.fixture.layout.service.is_file())
+        self.assertTrue(self.fixture.layout.bluetooth_dropin.is_file())
+        self.assertTrue(self.fixture.layout.service_wants_link.is_symlink())
+
+    def test_remove_stop_failure_does_not_mutate_or_start_the_daemon(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        runner = Runner(fail_stop=True)
+
+        with (
+            patch.object(bootstrap, "_daemon_accepting", return_value=True),
+            self.assertRaisesRegex(bootstrap.BootstrapError, "stop failure"),
+        ):
+            self.fixture.manager(runner).remove()
+
+        self.assertEqual(runner.events, ["stop-daemon"])
+        self.assertEqual(runner.start_calls, 0)
+        self.assertTrue(self.fixture.layout.service.is_file())
+        self.assertTrue(self.fixture.layout.service_wants_link.is_symlink())
+
+    def test_remove_bluetooth_failure_rolls_back_every_system_entry(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        expected = {
+            path: path.read_bytes()
+            for path in (
+                self.fixture.layout.service,
+                self.fixture.layout.bluetooth_dropin,
+                self.fixture.layout.wireplumber_rule,
+            )
+        }
+        runner = Runner(fail_bluetooth_calls={1})
+
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "Bluetooth restart"):
+            self.fixture.manager(runner).remove()
+
+        self.assertEqual(
+            runner.events,
+            [
+                "stop-daemon",
+                "daemon-reload",
+                "restart-bluetooth",
+                "daemon-reload",
+                "restart-bluetooth",
+            ],
+        )
+        self.assertEqual(runner.start_calls, 0)
+        for path, contents in expected.items():
+            self.assertEqual(path.read_bytes(), contents)
+        self.assertEqual(
+            os.readlink(self.fixture.layout.service_wants_link),
+            "../ds5bridge.service",
+        )
+        self.assertTrue(self.fixture.manager().status()["installed"])
+
+    def test_failed_remove_restarts_only_a_previously_accepting_daemon(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        runner = Runner(fail_bluetooth_calls={1})
+
+        with (
+            patch.object(bootstrap, "_daemon_accepting", side_effect=[True, False]),
+            self.assertRaisesRegex(bootstrap.BootstrapError, "Bluetooth restart"),
+        ):
+            self.fixture.manager(runner).remove()
+
+        self.assertEqual(runner.start_calls, 1)
+        self.assertEqual(runner.events[-1], "start-daemon")
+
+    def test_remove_cleans_a_stale_socket_and_its_empty_runtime_directory(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        self.fixture.runtime_socket.parent.mkdir(mode=0o755)
+        endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        endpoint.bind(str(self.fixture.runtime_socket))
+        endpoint.close()
+
+        self.fixture.manager().remove()
+
+        self.assertFalse(self.fixture.runtime_socket.parent.exists())
+
+    def test_remove_preserves_foreign_runtime_entries_and_system_files(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        self.fixture.runtime_socket.parent.mkdir(mode=0o755)
+        endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        endpoint.bind(str(self.fixture.runtime_socket))
+        endpoint.close()
+        foreign = self.fixture.runtime_socket.parent / "foreign"
+        write_file(foreign, b"foreign\n", 0o600)
+        runner = Runner()
+
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "non-empty runtime"):
+            self.fixture.manager(runner).remove()
+
+        self.assertTrue(bootstrap._socket_exists(self.fixture.runtime_socket))
+        self.assertEqual(foreign.read_bytes(), b"foreign\n")
+        self.assertEqual(runner.events, ["stop-daemon"])
+        self.assertTrue(self.fixture.layout.service.is_file())
+        self.assertTrue(self.fixture.layout.service_wants_link.is_symlink())
+
+    def test_remove_refuses_a_non_socket_control_object(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        self.fixture.runtime_socket.parent.mkdir(mode=0o755)
+        foreign = self.fixture.runtime_socket.parents[1] / "foreign"
+        write_file(foreign, b"foreign\n", 0o600)
+        self.fixture.runtime_socket.symlink_to("../foreign")
+        runner = Runner()
+
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "non-socket runtime"):
+            self.fixture.manager(runner).remove()
+
+        self.assertTrue(self.fixture.runtime_socket.is_symlink())
+        self.assertEqual(foreign.read_bytes(), b"foreign\n")
+        self.assertEqual(runner.events, ["stop-daemon"])
+        self.assertTrue(self.fixture.layout.service.is_file())
+
+    def test_remove_rollback_never_overwrites_a_changed_managed_file(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        self.fixture.manager().install()
+        snapshot = bootstrap._snapshot_managed_file(
+            self.fixture.layout.service,
+            os.geteuid(),
+            0o644,
+        )
+        bootstrap._remove_managed_snapshot(snapshot, os.geteuid())
+        changed = bootstrap.MANAGED_MARKER + b"changed concurrently\n"
+        write_file(self.fixture.layout.service, changed, 0o644)
+
+        failures = bootstrap._restore_removed_files([snapshot], os.geteuid())
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("refusing to overwrite changed file", failures[0])
+        self.assertEqual(self.fixture.layout.service.read_bytes(), changed)
 
     def test_tampered_installed_release_fails_closed(self) -> None:
         release = build_package(self.fixture.package, "0.1.0")

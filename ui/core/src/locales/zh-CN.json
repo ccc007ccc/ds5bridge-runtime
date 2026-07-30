@@ -232,6 +232,7 @@
     "confirm": "请确认以下固定的 root 系统改动：",
     "working": "正在安装…",
     "workingActivate": "正在激活…",
+    "workingRemove": "正在移除系统集成…",
     "activationChange": {
       "bluetooth": "重启 bluetooth.service，让 BlueZ 加载已验证的 DS5Bridge hook；所有已连接的蓝牙设备（包括手柄）都会断开。",
       "service": "在蓝牙之后重启 ds5bridge.service；当前 DS5Bridge 会话会先停止，随后重新启动控制守护进程。",
@@ -243,15 +244,35 @@
       "audio": "写入 /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf。",
       "noStart": "安装时不启动或重启服务，也不加载内核模块。"
     },
+    "maintenance": {
+      "title": "Decky 系统集成",
+      "installed": "Decky 管理的系统集成已从版本 {release} 安装。",
+      "notInstalled": "没有已验证的 Decky 系统集成。",
+      "removed": "系统集成已移除；/var/lib/ds5bridge 下的版本化用户态文件、设置、管理器状态与已验证内核缓存均已保留。",
+      "refresh": "重新检查移除条件",
+      "confirm": "移除系统集成会停止守护进程并中断蓝牙。请确认以下固定动作：",
+      "blocked": {
+        "runtime_not_empty": "请先停止桥接并卸载由管理器拥有的项目内核模块包，再移除系统集成。",
+        "not_installed": "没有可移除的已验证系统集成。"
+      },
+      "change": {
+        "daemon": "停止 ds5bridge.service；只有桥接已停止且项目内核/运行时对象均已清空时才能移除。",
+        "files": "只移除已验证的 ds5bridge.service 单元、蓝牙 hook drop-in、multi-user.target.wants 链接与 WirePlumber 规则。",
+        "bluetooth": "重新加载 systemd 后重启 bluetooth.service，让 BlueZ 卸载 hook；所有已连接的蓝牙设备都会断开。",
+        "retain": "保留 /var/lib/ds5bridge，包括版本化用户态文件、设置、管理器状态与已验证内核缓存；Purge 是独立操作，本次不会执行。"
+      }
+    },
     "action": {
       "install": "查看安装内容",
       "update": "查看更新内容",
       "activate": "查看激活影响",
+      "remove": "查看系统移除影响",
       "cancel": "取消",
       "confirm": {
         "install": "确认安装",
         "update": "确认更新",
-        "activate": "重启蓝牙并激活"
+        "activate": "重启蓝牙并激活",
+        "remove": "停止服务并移除系统集成"
       }
     }
   },

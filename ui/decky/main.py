@@ -3,12 +3,14 @@
 After installation this file parses no product messages and knows no daemon
 method names. The desktop shell's native half does the same job in Rust for the
 same reason: if either side understood the protocol there would be two
-implementations of it, and they would drift. Before the daemon exists, Decky
-also exposes fixed argument-free verbs for the bundled, manifest-verified
-bootstrap: status, install and explicit activation.
+implementations of it, and they would drift. Independently of the daemon socket,
+Decky also exposes fixed argument-free verbs for the bundled, manifest-verified
+bootstrap: status, install, explicit activation and confirmed system removal.
+Decky's Loader unload callback still never impersonates removal.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
-itself is not started from here -- see `docs/modules/ui.md` for why.
+is never started implicitly on panel load; only the separately confirmed fixed
+activation verb may restart it -- see `docs/modules/ui.md` for why.
 """
 
 import asyncio
@@ -69,6 +71,19 @@ class Plugin:
                 return {
                     "ok": False,
                     "error_code": "bootstrap_activation_failed",
+                    "error": str(error),
+                }
+        return {"ok": True, "status": status}
+
+    async def bootstrap_remove(self) -> dict:
+        """Remove fixed system integration while retaining verified state."""
+        async with self._bootstrap_lock:
+            try:
+                status = await asyncio.to_thread(default_bootstrap().remove)
+            except (BootstrapError, OSError, ValueError) as error:
+                return {
+                    "ok": False,
+                    "error_code": "bootstrap_remove_failed",
                     "error": str(error),
                 }
         return {"ok": True, "status": status}

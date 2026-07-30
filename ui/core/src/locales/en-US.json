@@ -232,6 +232,7 @@
     "confirm": "Confirm these fixed root-owned changes:",
     "working": "Installing…",
     "workingActivate": "Activating…",
+    "workingRemove": "Removing system integration…",
     "activationChange": {
       "bluetooth": "Restart bluetooth.service so BlueZ loads the verified DS5Bridge hook. Every connected Bluetooth device, including controllers, will disconnect.",
       "service": "Restart ds5bridge.service after Bluetooth; any active DS5Bridge session is stopped first and the control daemon starts again.",
@@ -243,15 +244,35 @@
       "audio": "Write /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf.",
       "noStart": "Do not start or restart services and do not load a kernel module during installation."
     },
+    "maintenance": {
+      "title": "Decky system integration",
+      "installed": "Decky-managed system integration is installed from release {release}.",
+      "notInstalled": "No verified Decky-managed system integration is installed.",
+      "removed": "System integration was removed. Versioned userspace, settings, manager state and verified kernel cache remain under /var/lib/ds5bridge.",
+      "refresh": "Recheck removal readiness",
+      "confirm": "System removal stops the daemon and interrupts Bluetooth. Confirm these fixed actions:",
+      "blocked": {
+        "runtime_not_empty": "Stop the bridge and unload the manager-owned project kernel bundle before removing system integration.",
+        "not_installed": "There is no verified system integration to remove."
+      },
+      "change": {
+        "daemon": "Stop ds5bridge.service. Removal is available only after the bridge is stopped and project kernel/runtime objects are gone.",
+        "files": "Remove only the verified ds5bridge.service unit, Bluetooth hook drop-in, multi-user.target.wants link and WirePlumber rule.",
+        "bluetooth": "Reload systemd, then restart bluetooth.service so BlueZ unloads the hook. Every connected Bluetooth device will disconnect.",
+        "retain": "Keep /var/lib/ds5bridge, including versioned userspace, settings, manager state and verified kernel cache. Purge is separate and is not performed here."
+      }
+    },
     "action": {
       "install": "Review installation",
       "update": "Review update",
       "activate": "Review activation",
+      "remove": "Review system removal",
       "cancel": "Cancel",
       "confirm": {
         "install": "Confirm installation",
         "update": "Confirm update",
-        "activate": "Restart Bluetooth and activate"
+        "activate": "Restart Bluetooth and activate",
+        "remove": "Stop services and remove integration"
       }
     }
   },

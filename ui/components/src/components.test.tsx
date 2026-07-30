@@ -25,7 +25,14 @@ import {
   SystemSection,
 } from "./panel.js";
 import { BridgePanel } from "./bridgePanel.js";
-import { BootstrapNotice, type BootstrapController } from "./bootstrap.js";
+import {
+  BootstrapMaintenance,
+  BootstrapNotice,
+  useBootstrap,
+  type BootstrapAdapter,
+  type BootstrapController,
+  type BootstrapResponse,
+} from "./bootstrap.js";
 import { useBridge } from "./useBridge.js";
 import type { Bridge } from "./useBridge.js";
 import { defaultTokens } from "./tokens.js";
@@ -602,11 +609,15 @@ describe("the fixed Decky bootstrap", () => {
         service_enabled: false,
         daemon_running: false,
         activation_required: false,
+        remove_available: false,
+        remove_blocked_reason: "not_installed",
+        runtime_residue: [],
       },
       error: null,
       refresh: vi.fn(),
       install: vi.fn(),
       activate: vi.fn(),
+      remove: vi.fn(),
       ...overrides,
     };
   }
@@ -666,12 +677,133 @@ describe("the fixed Decky bootstrap", () => {
     expect(bootstrap.activate).toHaveBeenCalledOnce();
   });
 
+  it("requires a second confirmation before removing fixed system integration", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        installed: true,
+        current_release: "b".repeat(64),
+        service_enabled: true,
+        daemon_running: true,
+        remove_available: true,
+        remove_blocked_reason: null,
+      },
+    });
+    render(<BootstrapMaintenance bootstrap={bootstrap} />);
+
+    fireEvent.click(screen.getByTestId("bootstrap-remove"));
+    expect(bootstrap.remove).not.toHaveBeenCalled();
+    expect(screen.getByText(/Stop ds5bridge\.service/i)).toBeTruthy();
+    expect(screen.getByText(/multi-user\.target\.wants/i)).toBeTruthy();
+    expect(screen.getByText(/Every connected Bluetooth device/i)).toBeTruthy();
+    expect(screen.getByText(/verified kernel cache/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("bootstrap-confirm-remove"));
+    expect(bootstrap.remove).toHaveBeenCalledOnce();
+  });
+
+  it("uses the backend removal capability and reports exact runtime residue", () => {
+    const residue = "/sys/module/ds5bridge_vhci";
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        installed: true,
+        current_release: "b".repeat(64),
+        service_enabled: true,
+        remove_available: false,
+        remove_blocked_reason: "runtime_not_empty",
+        runtime_residue: [residue],
+      },
+    });
+    render(<BootstrapMaintenance bootstrap={bootstrap} />);
+
+    expect((screen.getByTestId("bootstrap-remove") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("bootstrap-remove-blocked").textContent).toMatch(
+      /Stop the bridge/i,
+    );
+    expect(screen.getByText(residue)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("bootstrap-maintenance-refresh"));
+    expect(bootstrap.refresh).toHaveBeenCalledOnce();
+  });
+
   it("replaces the generic daemon hint only on Decky's unreachable path", () => {
     const bridge = bridgeFixture();
     bridge.connection = { kind: "unreachable", message: "ENOENT" };
     render(<BridgePanel bridge={bridge} bootstrap={controller()} />);
     expect(screen.getByTestId("bootstrap-notice")).toBeTruthy();
     expect(screen.queryByText(/Start ds5bridged/)).toBeNull();
+  });
+
+  it("keeps Decky system maintenance available while the daemon is connected", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        installed: true,
+        current_release: "b".repeat(64),
+        service_enabled: true,
+        daemon_running: true,
+        remove_available: true,
+        remove_blocked_reason: null,
+      },
+    });
+    render(<BridgePanel bridge={bridgeFixture()} bootstrap={bootstrap} />);
+
+    expect(screen.queryByTestId("bootstrap-notice")).toBeNull();
+    fireEvent.click(screen.getByTestId("page-system"));
+    expect(screen.getByTestId("bootstrap-maintenance")).toBeTruthy();
+  });
+
+  it("routes removal through the fixed adapter and exposes its busy phase", async () => {
+    const initial = controller().status!;
+    let finishRemoval: (response: BootstrapResponse) => void = () => {};
+    const removal = new Promise<BootstrapResponse>((resolve) => {
+      finishRemoval = resolve;
+    });
+    const adapter: BootstrapAdapter = {
+      status: vi.fn().mockResolvedValue({ ok: true, status: initial }),
+      install: vi.fn(),
+      activate: vi.fn(),
+      remove: vi.fn(() => removal),
+    };
+
+    function Probe() {
+      const bootstrap = useBootstrap(adapter, true)!;
+      return (
+        <div>
+          <span data-testid="bootstrap-hook-phase">{bootstrap.phase}</span>
+          <span data-testid="bootstrap-hook-installed">
+            {String(bootstrap.status?.installed)}
+          </span>
+          <button type="button" data-testid="bootstrap-hook-remove" onClick={bootstrap.remove}>
+            remove
+          </button>
+        </div>
+      );
+    }
+
+    render(<Probe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("bootstrap-hook-phase").textContent).toBe("ready"),
+    );
+    fireEvent.click(screen.getByTestId("bootstrap-hook-remove"));
+    expect(adapter.remove).toHaveBeenCalledOnce();
+    expect(screen.getByTestId("bootstrap-hook-phase").textContent).toBe("removing");
+
+    await act(async () => {
+      finishRemoval({
+        ok: true,
+        status: {
+          ...initial,
+          installed: false,
+          remove_available: false,
+          remove_blocked_reason: "not_installed",
+          removed: true,
+          retained_state: true,
+        },
+      });
+    });
+    expect(screen.getByTestId("bootstrap-hook-phase").textContent).toBe("ready");
+    expect(screen.getByTestId("bootstrap-hook-installed").textContent).toBe("false");
   });
 });
 

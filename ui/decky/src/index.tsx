@@ -40,10 +40,7 @@ function Panel() {
   // Slower than the desktop window: the Quick Access panel is drawn over a
   // running game, and the daemon caps this anyway.
   const bridge = useBridge(connect, { hz: 8 });
-  const bootstrap = useBootstrap(
-    bootstrapAdapter,
-    bridge.connection.kind === "unreachable",
-  );
+  const bootstrap = useBootstrap(bootstrapAdapter, true);
 
   return (
     <BridgePanel

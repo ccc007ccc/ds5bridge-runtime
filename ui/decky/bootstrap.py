@@ -4,7 +4,9 @@ The panel cannot choose a command, URL or path.  This module knows one packaged
 payload and one system layout, validates every byte before mutation, installs a
 root-owned immutable version, then publishes fixed systemd/WirePlumber files.
 It deliberately enables the service for the next boot without starting or
-restarting Bluetooth, the bridge daemon, or any kernel module.
+restarting Bluetooth, the bridge daemon, or any kernel module. A separate
+confirmed removal transaction deletes only those fixed system files and retains
+the versioned userspace, settings and kernel manager state.
 """
 
 from __future__ import annotations
@@ -93,6 +95,15 @@ class Layout:
     systemd_root: Path = Path("/etc/systemd/system")
     xdg_root: Path = Path("/etc/xdg")
     runtime_socket: Path = Path("/run/ds5bridge/control.sock")
+    module_root: Path = Path("/sys/module")
+    project_udc: Path = Path("/sys/class/udc/ds5bridge-vhci-udc.0")
+    project_uac_state: Path = Path("/sys/class/misc/ds5bridge-uac-state")
+    project_uac_device: Path = Path("/dev/ds5bridge-uac-state")
+    project_gadget: Path = Path("/sys/kernel/config/usb_gadget/ds5bridge_native")
+    project_host: Path = Path("/sys/devices/platform/ds5bridge-vhci-hcd.0")
+    internal_audio_rule: Path = Path(
+        "/run/udev/rules.d/61-ds5bridge-internal-audio.rules"
+    )
 
     @property
     def state_root(self) -> Path:
@@ -139,6 +150,12 @@ class SystemRunner(Protocol):
     def daemon_reload(self) -> None: ...
 
     def activate(self) -> None: ...
+
+    def stop_daemon(self) -> None: ...
+
+    def start_daemon(self) -> None: ...
+
+    def restart_bluetooth(self) -> None: ...
 
 
 class SystemctlRunner:
@@ -196,6 +213,15 @@ class SystemctlRunner:
             "restart bluetooth.service ds5bridge.service",
             60,
         )
+
+    def stop_daemon(self) -> None:
+        self._run(["stop", "ds5bridge.service"], "stop ds5bridge.service", 60)
+
+    def start_daemon(self) -> None:
+        self._run(["start", "ds5bridge.service"], "start ds5bridge.service", 60)
+
+    def restart_bluetooth(self) -> None:
+        self._run(["restart", "bluetooth.service"], "restart bluetooth.service", 60)
 
 
 @dataclass
@@ -695,6 +721,67 @@ def _atomic_symlink(path: Path, target: str) -> None:
             pass
 
 
+def _remove_managed_snapshot(snapshot: _FileSnapshot, owner: int) -> None:
+    if not snapshot.existed:
+        return
+    current = _read_regular_file(
+        snapshot.path,
+        owner,
+        snapshot.mode,
+        MAX_MANAGED_FILE_SIZE,
+    )
+    if current != snapshot.contents or not current.startswith(MANAGED_MARKER):
+        raise BootstrapError(f"refusing to remove changed file {snapshot.path}")
+    snapshot.path.unlink()
+    _fsync_directory(snapshot.path.parent)
+
+
+def _remove_link_snapshot(snapshot: _LinkSnapshot, allowed: str, owner: int) -> None:
+    if not snapshot.existed:
+        return
+    current = _snapshot_link(snapshot.path, allowed, owner)
+    if current.target != snapshot.target:
+        raise BootstrapError(f"refusing to remove changed link {snapshot.path}")
+    snapshot.path.unlink()
+    _fsync_directory(snapshot.path.parent)
+
+
+def _restore_link_snapshot(snapshot: _LinkSnapshot, allowed: str, owner: int) -> None:
+    current = _snapshot_link(snapshot.path, allowed, owner)
+    if snapshot.existed and snapshot.target is not None:
+        if current.existed and current.target != snapshot.target:
+            raise BootstrapError(f"refusing to replace changed link {snapshot.path}")
+        if current.target != snapshot.target:
+            _atomic_symlink(snapshot.path, snapshot.target)
+    elif current.existed:
+        raise BootstrapError(f"refusing to remove concurrently created link {snapshot.path}")
+
+
+def _restore_removed_files(snapshots: list[_FileSnapshot], owner: int) -> list[str]:
+    failures: list[str] = []
+    for snapshot in reversed(snapshots):
+        try:
+            try:
+                snapshot.path.lstat()
+            except FileNotFoundError:
+                if snapshot.existed:
+                    _atomic_write(snapshot.path, snapshot.contents, snapshot.mode)
+                continue
+            current = _read_regular_file(
+                snapshot.path,
+                owner,
+                snapshot.mode,
+                MAX_MANAGED_FILE_SIZE,
+            )
+            if not snapshot.existed or current != snapshot.contents:
+                raise BootstrapError(
+                    f"refusing to overwrite changed file {snapshot.path}"
+                )
+        except Exception as error:  # rollback must report every failed restoration
+            failures.append(f"restore {snapshot.path}: {error}")
+    return failures
+
+
 def _socket_exists(path: Path) -> bool:
     try:
         return stat.S_ISSOCK(path.lstat().st_mode)
@@ -716,6 +803,61 @@ def _daemon_accepting(path: Path) -> bool:
         return False
     finally:
         client.close()
+
+
+def _path_present(path: Path) -> bool:
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _runtime_residue(layout: Layout) -> tuple[str, ...]:
+    paths = (
+        layout.module_root / "ds5bridge_gadget",
+        layout.module_root / "ds5bridge_vhci",
+        layout.project_udc,
+        layout.project_uac_state,
+        layout.project_uac_device,
+        layout.project_gadget,
+        layout.project_host,
+        layout.internal_audio_rule,
+    )
+    return tuple(str(path) for path in paths if _path_present(path))
+
+
+def _remove_stale_runtime(layout: Layout, owner: int) -> None:
+    directory = layout.runtime_socket.parent
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return
+    _validate_safe_directory(directory, owner, 0o755)
+
+    entries = sorted(os.listdir(directory))
+    unexpected = [entry for entry in entries if entry != layout.runtime_socket.name]
+    if unexpected:
+        raise BootstrapError(
+            f"refusing to remove non-empty runtime directory {directory}: {unexpected}"
+        )
+
+    if layout.runtime_socket.name in entries:
+        metadata = layout.runtime_socket.lstat()
+        if not stat.S_ISSOCK(metadata.st_mode):
+            raise BootstrapError(
+                f"refusing non-socket runtime object at {layout.runtime_socket}"
+            )
+        layout.runtime_socket.unlink()
+        _fsync_directory(directory)
+
+    entries = sorted(os.listdir(directory))
+    if entries:
+        raise BootstrapError(
+            f"refusing to remove non-empty runtime directory {directory}: {entries}"
+        )
+    directory.rmdir()
+    _fsync_directory(directory.parent)
 
 
 class Bootstrap:
@@ -815,6 +957,7 @@ class Bootstrap:
         current = self._current_release()
         configured = current is not None and self._stable_files_match(current)
         daemon_running = _daemon_accepting(self.layout.runtime_socket)
+        runtime_residue = _runtime_residue(self.layout)
         return {
             "schema": 1,
             "package_version": packaged.version,
@@ -826,6 +969,13 @@ class Bootstrap:
             "service_enabled": configured,
             "daemon_running": daemon_running,
             "activation_required": configured and not daemon_running,
+            "remove_available": configured and not runtime_residue,
+            "remove_blocked_reason": (
+                "runtime_not_empty"
+                if configured and runtime_residue
+                else ("not_installed" if not configured else None)
+            ),
+            "runtime_residue": list(runtime_residue),
         }
 
     def status(self) -> dict[str, object]:
@@ -868,6 +1018,126 @@ class Bootstrap:
                         "activated": True,
                         "activation_required": False,
                         "activation_reason": "services_restarted",
+                    }
+                )
+                return result
+            finally:
+                os.close(lock_fd)
+
+    def remove(self) -> dict[str, object]:
+        """Remove only fixed system integration after runtime is already empty."""
+
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        with _open_payload(self.layout, self.owner, self.architecture) as payload:
+            try:
+                self.layout.state_root.lstat()
+            except FileNotFoundError as error:
+                raise BootstrapError("the DS5Bridge system service is not installed") from error
+            _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
+            lock_fd = self._install_lock()
+            try:
+                current = self._current_release()
+                if current is None or not self._stable_files_match(current):
+                    raise BootstrapError(
+                        "the DS5Bridge system installation is incomplete or disabled"
+                    )
+                residue = _runtime_residue(self.layout)
+                if residue:
+                    raise BootstrapError(
+                        "stop the bridge and unload the owned kernel bundle before removal: "
+                        + ", ".join(residue)
+                    )
+
+                snapshots = [
+                    _snapshot_managed_file(target, self.owner, mode)
+                    for _source, target, mode in self._stable_sources(current)
+                ]
+                wants_snapshot = _snapshot_link(
+                    self.layout.service_wants_link,
+                    "../ds5bridge.service",
+                    self.owner,
+                )
+                runner = self._runner()
+                daemon_was_running = _daemon_accepting(self.layout.runtime_socket)
+                daemon_stopped = False
+                mutated = False
+                bluetooth_touched = False
+                try:
+                    runner.stop_daemon()
+                    deadline = time.monotonic() + ACTIVATION_TIMEOUT_SECONDS
+                    while _daemon_accepting(self.layout.runtime_socket):
+                        if time.monotonic() >= deadline:
+                            raise BootstrapError(
+                                "the daemon did not stop before the removal timeout"
+                            )
+                        time.sleep(ACTIVATION_POLL_SECONDS)
+                    daemon_stopped = True
+
+                    residue = _runtime_residue(self.layout)
+                    if residue:
+                        raise BootstrapError(
+                            "project runtime objects remained after stopping the daemon: "
+                            + ", ".join(residue)
+                        )
+                    _remove_stale_runtime(self.layout, self.owner)
+
+                    mutated = True
+                    _remove_link_snapshot(
+                        wants_snapshot,
+                        "../ds5bridge.service",
+                        self.owner,
+                    )
+                    for snapshot in snapshots:
+                        _remove_managed_snapshot(snapshot, self.owner)
+                    runner.daemon_reload()
+                    bluetooth_touched = True
+                    runner.restart_bluetooth()
+                except Exception as primary:
+                    failures: list[str] = []
+                    if mutated:
+                        failures.extend(
+                            _restore_removed_files(snapshots, self.owner)
+                        )
+                        try:
+                            _restore_link_snapshot(
+                                wants_snapshot,
+                                "../ds5bridge.service",
+                                self.owner,
+                            )
+                        except Exception as error:
+                            failures.append(f"restore service enablement: {error}")
+                        try:
+                            runner.daemon_reload()
+                        except Exception as error:
+                            failures.append(f"reload restored systemd state: {error}")
+                    if bluetooth_touched:
+                        try:
+                            runner.restart_bluetooth()
+                        except Exception as error:
+                            failures.append(f"restart restored Bluetooth service: {error}")
+                    if daemon_stopped and daemon_was_running:
+                        try:
+                            runner.start_daemon()
+                        except Exception as error:
+                            failures.append(f"restart restored daemon service: {error}")
+                    detail = (
+                        f"; rollback also failed: {'; '.join(failures)}"
+                        if failures
+                        else ""
+                    )
+                    raise BootstrapError(
+                        f"bootstrap removal failed: {primary}{detail}"
+                    ) from primary
+
+                result = self._status_with_payload(payload.manifest)
+                result.update(
+                    {
+                        "removed": True,
+                        "retained_state": True,
+                        "activation_required": False,
+                        "activation_reason": "system_integration_removed",
                     }
                 )
                 return result

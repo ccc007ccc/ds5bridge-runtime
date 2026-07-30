@@ -31,6 +31,7 @@ class FakeBootstrap:
         self.status_calls = 0
         self.install_calls = 0
         self.activate_calls = 0
+        self.remove_calls = 0
 
     def status(self) -> dict[str, object]:
         self.status_calls += 1
@@ -43,6 +44,10 @@ class FakeBootstrap:
     def activate(self) -> dict[str, object]:
         self.activate_calls += 1
         return {"installed": True, "activation_required": False}
+
+    def remove(self) -> dict[str, object]:
+        self.remove_calls += 1
+        return {"installed": False, "removed": True, "retained_state": True}
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
@@ -59,6 +64,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             status = await plugin.bootstrap_status()
             install = await plugin.bootstrap_install()
             activate = await plugin.bootstrap_activate()
+            remove = await plugin.bootstrap_remove()
 
         self.assertEqual(status, {"ok": True, "status": {"installed": False}})
         self.assertEqual(
@@ -75,14 +81,28 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 "status": {"installed": True, "activation_required": False},
             },
         )
+        self.assertEqual(
+            remove,
+            {
+                "ok": True,
+                "status": {
+                    "installed": False,
+                    "removed": True,
+                    "retained_state": True,
+                },
+            },
+        )
         self.assertEqual(fixed.status_calls, 1)
         self.assertEqual(fixed.install_calls, 1)
         self.assertEqual(fixed.activate_calls, 1)
+        self.assertEqual(fixed.remove_calls, 1)
 
     async def test_plugin_unload_only_closes_the_socket_relay(self) -> None:
+        fixed = FakeBootstrap()
         plugin = main.Plugin()
-        await plugin._unload()
-        self.assertFalse(hasattr(plugin, "bootstrap_remove"))
+        with patch.object(main, "default_bootstrap", return_value=fixed):
+            await plugin._unload()
+        self.assertEqual(fixed.remove_calls, 0)
 
     async def test_graceful_loader_update_waits_for_bootstrap_publication(self) -> None:
         plugin = main.Plugin()

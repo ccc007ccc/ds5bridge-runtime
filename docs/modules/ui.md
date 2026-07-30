@@ -193,6 +193,14 @@ that every Bluetooth device will disconnect, revalidates the installed files
 and competing preload state, then restarts those two units and waits for the
 control socket. The daemon's saved startup policy may load only its exact
 manager-owned kernel bundle after that explicit activation.
+The System page keeps the same fixed bootstrap status available even while the
+daemon is connected. Its separately confirmed Remove action is enabled only
+when the backend proves that the bridge, project modules, native USB gadget and
+audio runtime are all absent. Removal stops the daemon, deletes only the exact
+verified unit/drop-in/enablement/WirePlumber files, reloads systemd and restarts
+Bluetooth so the hook is unloaded. It retains `/var/lib/ds5bridge`, including
+versioned userspace, settings, manager state and verified kernel cache; purge is
+a different operation and is not performed by Remove.
 Decky's normal byte-forwarding backend still does not start services on panel
 load, and its unload callback never stops the independent daemon because Decky
 also invokes that callback during plugin updates.

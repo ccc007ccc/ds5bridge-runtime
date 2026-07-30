@@ -20,7 +20,11 @@ import {
   StatusHeader,
   SystemSection,
 } from "./panel.js";
-import { BootstrapNotice, type BootstrapController } from "./bootstrap.js";
+import {
+  BootstrapMaintenance,
+  BootstrapNotice,
+  type BootstrapController,
+} from "./bootstrap.js";
 import { defaultTokens, type Tokens } from "./tokens.js";
 import type { Bridge } from "./useBridge.js";
 
@@ -242,7 +246,10 @@ export function BridgePanel({
       ) : null}
 
       {page === "system" ? (
-        <div role="tabpanel">
+        <div
+          role="tabpanel"
+          style={{ display: "flex", flexDirection: "column", gap: tokens.gap }}
+        >
           <SystemSection
             system={bridge.status.system}
             busy={bridge.busy}
@@ -255,6 +262,9 @@ export function BridgePanel({
             onRemove={bridge.removeKernel}
             tokens={tokens}
           />
+          {bootstrap ? (
+            <BootstrapMaintenance bootstrap={bootstrap} tokens={tokens} />
+          ) : null}
         </div>
       ) : null}
 

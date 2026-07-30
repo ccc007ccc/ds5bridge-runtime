@@ -362,7 +362,8 @@ shared UI, never kernel modules. On SteamOS, its first-run Install button uses a
 fixed, bundled bootstrap operation to place versioned userspace files under a
 writable DS5Bridge-owned directory and install the post-boot daemon service. The
 bootstrap accepts no URL/path arguments and verifies its packaged file manifest.
-It is the only operation available before the daemon exists.
+These fixed bootstrap verbs are the only privileged Decky operations available
+independently of the daemon control protocol.
 
 The schema-1 payload is an exact allowlist: `ds5bridged`, the BlueZ preload
 hook, the daemon unit, the Bluetooth drop-in and the project WirePlumber rule.
@@ -410,6 +411,28 @@ manager-owned kernel bundle allowed by the saved startup policy. A different
 userspace release is not selected while the daemon socket is live, avoiding a
 new daemon/old Bluetooth-hook mixture if one process restarts before activation.
 
+The shared System page also exposes a separately confirmed fixed Remove verb.
+The backend reports its capability rather than letting the panel infer safety:
+removal is disabled while either project module, the project UDC/UAC device,
+native gadget/host object or internal-audio runtime rule remains. It deliberately
+ignores the reserved read-only `ds5bridge_probe` module. After revalidating the
+package, current immutable release, stable files and enablement under the same
+bootstrap lock, Remove stops `ds5bridge.service`, proves the control socket is
+no longer accepting and project runtime is gone, safely clears only a stale
+control socket/empty runtime directory, removes the exact managed unit,
+Bluetooth drop-in, wants link and WirePlumber rule, reloads systemd, then
+restarts only `bluetooth.service` so BlueZ unloads the hook. Every connected
+Bluetooth device therefore disconnects, as stated by the second confirmation.
+
+Removal is transactional. If stable publication removal, systemd reload or the
+Bluetooth restart fails, the exact former files and link are restored without
+overwriting concurrent foreign changes, systemd is reloaded again, Bluetooth is
+restarted if it had already been touched, and a previously accepting daemon is
+started again. The immutable versions, `current` link, settings, manager state
+and verified kernel cache below `/var/lib/ds5bridge` are retained. Schema-aware
+purge remains a separate unimplemented action; the Python bootstrap never
+recursively deletes dynamic cache/state.
+
 The service keeps a private `UMask=0077`, while systemd creates and preserves
 `/run/ds5bridge` explicitly as root-owned mode `0755`. The active desktop uid
 can therefore traverse to its mode-`0600` control socket, but cannot create or
@@ -429,9 +452,9 @@ Decky uses the same backend uninstall callback while replacing a plugin during
 an update and while actually removing it. That callback therefore closes only
 the socket relay and never removes the independent system service; on a
 graceful Loader update it first lets an in-flight fixed bootstrap publication
-finish. System removal and purge are explicit daemon/bootstrap actions with
-confirmation, so a routine Decky update cannot tear down an active game
-session.
+finish. System removal is an explicit confirmed bootstrap action, while purge
+will be a separate schema-aware action. A routine Decky update therefore cannot
+tear down an active game session or delete retained state.
 
 An AppImage cannot silently install a root service. Its Install button invokes
 the packaged bootstrap through the platform authorization adapter and shows the
@@ -508,10 +531,11 @@ A fresh-install release is complete only when all of these pass:
 6. Start, controller-event and manual policies behave as documented across
    reboot and controller reconnect.
 7. Decky and desktop expose the same actions and Chinese/English content.
-8. The explicit DS5Bridge system Remove action removes only project-owned
-   services/rules/runtime objects; purge additionally removes cache/state. A
-   Decky panel update/removal never impersonates that action, and no foreign
-   USB/audio/module object moves.
+8. The explicit DS5Bridge system Remove action is available only after project
+   USB/audio/module runtime is empty, then removes only the verified system
+   integration and stale control socket; purge additionally removes cache/state.
+   A Decky panel update/removal never impersonates either action, and no foreign
+   object moves.
 9. At least one non-SteamOS provider passes the same manager contract before
    generic Linux support is advertised as stable.
 
@@ -535,7 +559,7 @@ They describe tested code in the repositories, not intent.
 | D11 | Startup/controller/manual policy | partial | startup uses only LKG once, controller uses the selected hash once per connection, manual never auto-loads, every attach requires current-boot ownership, and accepted revocations block matching new loads; reboot/reconnect acceptance pending |
 | D12 | Explicit canonical local-build job | partial | kernel build script exists; no manager orchestration/provider |
 | D13 | Shared lifecycle UI in Chinese and English | partial | both shells show signed-release/index state, candidate provenance and retained jobs from one protocol-10 component tree; shared Chinese/English two-step first-run UI exists, while local build and final viewport acceptance remain pending |
-| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation, backend fixed verbs and constrained ZIP pass; remove/purge and fresh SteamOS acceptance remain |
+| D14 | SteamOS Decky bootstrap/install/uninstall | partial | exact manifest/owner/link checks, Loader-normalized package modes plus exact installed modes, versioned atomic install, stable publication/rollback, separately confirmed fixed activation and transactional Remove with retained state/cache, backend fixed verbs and constrained ZIP pass; schema-aware purge and fresh SteamOS acceptance remain |
 | D15 | Ordinary Linux packages and authorization | not started | clean deb/rpm/Arch installs and removes |
 | D16 | Scheduled target discovery | not started | reviewable target-lock PR, no auto-publish |
 | D17 | Protected signed kernel release/index | not started | qualification-gated immutable release |
