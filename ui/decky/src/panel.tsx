@@ -304,7 +304,9 @@ function BootstrapPrimary({
             description={t(
               action === "repair"
                 ? "bootstrap.overview.repairHint"
-                : "bootstrap.overview.installHint",
+                : action === "update"
+                  ? "bootstrap.overview.updateHint"
+                  : "bootstrap.overview.installHint",
             )}
             icon={action === "repair"
               ? <FaSyncAlt aria-hidden="true" />
@@ -923,6 +925,7 @@ function KernelActions({
 }) {
   const system = bridge.status.system;
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [sourceChoice, setSourceChoice] = useState<"install" | "update" | null>(null);
   const operationBusy =
     bridge.connection.kind !== "connected" ||
     bridge.busy ||
@@ -933,6 +936,13 @@ function KernelActions({
   useEffect(() => {
     if (!showDelete) setConfirmingDelete(false);
   }, [showDelete]);
+  useEffect(() => {
+    if (sourceChoice === "install" && system.module_phase !== "absent") {
+      setSourceChoice(null);
+    } else if (sourceChoice === "update" && system.module_phase === "absent") {
+      setSourceChoice(null);
+    }
+  }, [sourceChoice, system.module_phase]);
 
   const deleteControls = showDelete ? (
     confirmingDelete ? (
@@ -972,6 +982,105 @@ function KernelActions({
     )
   ) : null;
 
+  const sourceControls = sourceChoice ? (
+    <div data-testid={`system-${sourceChoice}-source-choice`}>
+      <Notice>
+        {t(`system.installSource.${sourceChoice}Description`)}
+      </Notice>
+      <ActionItem
+        label={t(sourceChoice === "update"
+          ? "system.installSource.localUpdate"
+          : "system.installSource.local")}
+        description={capabilityReason(
+          sourceChoice === "update"
+            ? system.actions.update_local.reason
+            : system.actions.build_local.reason,
+        ) ?? t(sourceChoice === "update"
+          ? "system.installSource.localUpdateHint"
+          : "system.installSource.localHint")}
+        icon={<FaCogs aria-hidden="true" />}
+        disabled={operationBusy || !(sourceChoice === "update"
+          ? system.actions.update_local.available
+          : system.actions.build_local.available)}
+        testId={sourceChoice === "update" ? "system-update-local" : "system-build-local"}
+        onClick={() => {
+          const command = sourceChoice === "update"
+            ? bridge.updateKernel("local")
+            : bridge.buildKernel();
+          void command.then((result) => {
+            if (result.ok) setSourceChoice(null);
+          });
+        }}
+      />
+      {exactDownload ? (
+        <>
+          <Notice tone="good">{t("system.installSource.exactFound")}</Notice>
+          <ActionItem
+            label={t(sourceChoice === "update"
+              ? "system.installSource.networkUpdate"
+              : "system.installSource.network")}
+            description={capabilityReason(
+              sourceChoice === "update"
+                ? system.actions.update_prebuilt.reason
+                : system.actions.install_prebuilt.reason,
+            ) ?? t(sourceChoice === "update"
+              ? "system.installSource.networkUpdateHint"
+              : "system.installSource.networkHint")}
+            icon={<FaDownload aria-hidden="true" />}
+            disabled={operationBusy || !(sourceChoice === "update"
+              ? system.actions.update_prebuilt.available
+              : system.actions.install_prebuilt.available)}
+            testId={sourceChoice === "update"
+              ? "system-update-prebuilt"
+              : "system-install-prebuilt"}
+            onClick={() => {
+              const command = sourceChoice === "update"
+                ? bridge.updateKernel("network")
+                : bridge.installKernel();
+              void command.then((result) => {
+                if (result.ok) setSourceChoice(null);
+              });
+            }}
+          />
+        </>
+      ) : (
+        <ActionItem
+          label={t("system.installSource.check")}
+          description={capabilityReason(system.actions.refresh_releases.reason) ?? t("system.installSource.networkHint")}
+          icon={<FaDownload aria-hidden="true" />}
+          disabled={operationBusy || !system.actions.refresh_releases.available}
+          testId="system-check-downloads"
+          onClick={() => void bridge.refreshSystem()}
+        />
+      )}
+      {system.release.state === "no_exact" ? (
+        <Notice testId="system-no-exact">{t("system.installSource.noExact")}</Notice>
+      ) : null}
+      {system.release.state === "failed" ? (
+        <Notice tone="bad">
+          {capabilityReason(system.release.reason) ?? t("system.installSource.checkFailed")}
+        </Notice>
+      ) : null}
+      <ActionItem
+        label={t("system.installSource.close")}
+        disabled={operationBusy}
+        testId="system-source-choice-cancel"
+        onClick={() => setSourceChoice(null)}
+      />
+    </div>
+  ) : null;
+
+  const updateControls = sourceChoice === "update" ? sourceControls : (
+    <ActionItem
+      label={t("system.action.updateModules")}
+      description={t("system.action.updateModulesHint")}
+      icon={<FaSyncAlt aria-hidden="true" />}
+      disabled={operationBusy}
+      testId="system-update-modules"
+      onClick={() => setSourceChoice("update")}
+    />
+  );
+
   return (
     <>
       {bridge.lifecycleSubmitting ? (
@@ -982,41 +1091,16 @@ function KernelActions({
       {system.module_phase === "absent" ? (
         <>
           <Notice>{t("system.phase.absent")}</Notice>
-          <ActionItem
-            label={t("system.action.build")}
-            description={capabilityReason(system.actions.build_local.reason) ?? t("system.installSource.localHint")}
-            icon={<FaCogs aria-hidden="true" />}
-            disabled={operationBusy || !system.actions.build_local.available}
-            testId="system-build-local"
-            onClick={() => void bridge.buildKernel()}
-          />
-          {exactDownload ? (
+          {sourceChoice === "install" ? sourceControls : (
             <ActionItem
-              label={t("system.action.install")}
-              description={capabilityReason(system.actions.install_prebuilt.reason) ?? t("system.installSource.networkHint")}
+              label={t("system.action.installModules")}
+              description={t("system.action.installModulesHint")}
               icon={<FaDownload aria-hidden="true" />}
-              disabled={operationBusy || !system.actions.install_prebuilt.available}
-              testId="system-install-prebuilt"
-              onClick={() => void bridge.installKernel()}
-            />
-          ) : (
-            <ActionItem
-              label={t("system.installSource.check")}
-              description={capabilityReason(system.actions.refresh_releases.reason) ?? t("system.installSource.networkHint")}
-              icon={<FaDownload aria-hidden="true" />}
-              disabled={operationBusy || !system.actions.refresh_releases.available}
-              testId="system-check-downloads"
-              onClick={() => void bridge.refreshSystem()}
+              disabled={operationBusy}
+              testId="system-install-modules"
+              onClick={() => setSourceChoice("install")}
             />
           )}
-          {system.release.state === "no_exact" ? (
-            <Notice testId="system-no-exact">{t("system.installSource.noExact")}</Notice>
-          ) : null}
-          {system.release.state === "failed" ? (
-            <Notice tone="bad">
-              {capabilityReason(system.release.reason) ?? t("system.installSource.checkFailed")}
-            </Notice>
-          ) : null}
         </>
       ) : null}
       {system.module_phase === "data_present" ? (
@@ -1030,6 +1114,7 @@ function KernelActions({
             testId="system-revalidate"
             onClick={() => void bridge.refreshPlatform()}
           />
+          {updateControls}
           {deleteControls}
         </>
       ) : null}
@@ -1044,6 +1129,7 @@ function KernelActions({
             testId="system-load-modules"
             onClick={() => void bridge.loadKernel()}
           />
+          {updateControls}
           {deleteControls}
         </>
       ) : null}
@@ -1058,6 +1144,7 @@ function KernelActions({
             testId="system-stop-modules"
             onClick={() => void bridge.unloadKernel()}
           />
+          {updateControls}
           {deleteControls}
         </>
       ) : null}
@@ -1348,6 +1435,12 @@ export function DeckyPanel({
 }) {
   const [page, setPage] = useState<Page>("overview");
   const daemonWasReady = useRef(false);
+  const bootstrapOperationWasRunning = useRef(false);
+  const bootstrapOperationRunning = Boolean(
+    bootstrap?.phase === "installing" ||
+    bootstrap?.phase === "starting" ||
+    bootstrap?.phase === "completing",
+  );
   const daemonReady = Boolean(
     bootstrap?.phase === "ready" &&
     bootstrap.status?.installed &&
@@ -1355,15 +1448,26 @@ export function DeckyPanel({
     bootstrap.status.daemon_running,
   );
   useEffect(() => {
-    if (
+    if (bootstrapOperationRunning) {
+      bootstrapOperationWasRunning.current = true;
+    }
+    const completedBootstrapOperation =
+      daemonReady && bootstrapOperationWasRunning.current;
+    const daemonBecameReachable =
       daemonReady &&
       !daemonWasReady.current &&
-      (bridge.connection.kind === "unreachable" || bridge.connection.kind === "incompatible")
-    ) {
+      (bridge.connection.kind === "unreachable" || bridge.connection.kind === "incompatible");
+    if (completedBootstrapOperation || daemonBecameReachable) {
       bridge.reconnect();
+      bootstrapOperationWasRunning.current = false;
     }
     daemonWasReady.current = daemonReady;
-  }, [bridge.connection.kind, bridge.reconnect, daemonReady]);
+  }, [
+    bootstrapOperationRunning,
+    bridge.connection.kind,
+    bridge.reconnect,
+    daemonReady,
+  ]);
   if (page === "overview") {
     return <Overview bridge={bridge} {...(bootstrap ? { bootstrap } : {})} navigate={setPage} />;
   }

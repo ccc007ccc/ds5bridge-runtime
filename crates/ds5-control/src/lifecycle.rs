@@ -210,6 +210,8 @@ impl Default for LifecycleStatus {
                 refresh_releases: unavailable.clone(),
                 install_prebuilt: unavailable.clone(),
                 build_local: unavailable.clone(),
+                update_prebuilt: unavailable.clone(),
+                update_local: unavailable.clone(),
                 load: unavailable.clone(),
                 unload: unavailable.clone(),
                 remove: unavailable,
@@ -436,6 +438,8 @@ pub enum LifecycleJobKind {
     RefreshReleases,
     InstallPrebuilt,
     BuildLocal,
+    UpdatePrebuilt,
+    UpdateLocal,
     LoadSelected,
     LoadLastKnownGood,
     Unload,
@@ -590,6 +594,8 @@ pub struct LifecycleActions {
     pub refresh_releases: ActionCapability,
     pub install_prebuilt: ActionCapability,
     pub build_local: ActionCapability,
+    pub update_prebuilt: ActionCapability,
+    pub update_local: ActionCapability,
     pub load: ActionCapability,
     pub unload: ActionCapability,
     pub remove: ActionCapability,
@@ -1312,49 +1318,7 @@ impl Lifecycle {
             LifecycleJobKind::InstallPrebuilt,
             manifest_sha256,
             6,
-            |progress| {
-                let platform = self.platform_for_operation(false)?;
-                let snapshot = self.release_snapshot_for_install()?;
-                let contract = self.effective_contract();
-                let fetcher = ReleaseFetcher::new(&contract)
-                    .map_err(AcquisitionError::from)
-                    .map_err(LifecycleOperationError::Acquisition)?;
-                let paths = AcquisitionPaths::new(
-                    &self.manager_paths.state,
-                    &self.manager_paths.cache_root,
-                    &self.manager_paths.download_root,
-                );
-                let result = acquisition::install_prebuilt_with_progress(
-                    &fetcher,
-                    &platform.target,
-                    &paths,
-                    &snapshot,
-                    |stage| {
-                        let (stage, completed) = acquisition_job_stage(stage);
-                        progress.update(stage, completed);
-                    },
-                )
-                .map_err(LifecycleOperationError::Acquisition);
-                if result.as_ref().is_err_and(|error| {
-                    matches!(
-                        error.code(),
-                        "release_index_rejected" | "release_snapshot_stale"
-                    )
-                }) {
-                    let error = result.as_ref().unwrap_err();
-                    let mut release = self
-                        .release
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let status = ReleaseStatus::failed(&release.status, error);
-                    *release = ReleaseRecord {
-                        status,
-                        snapshot: None,
-                    };
-                    bump_revision(&self.revision);
-                }
-                result
-            },
+            |progress| self.install_prebuilt_operation(progress, 0),
             |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
     }
@@ -1379,56 +1343,145 @@ impl Lifecycle {
             LifecycleJobKind::BuildLocal,
             None,
             13,
-            |progress| {
-                let platform = self.platform_for_operation(false)?;
-                let user = self
-                    .build_user
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-                    .ok_or_else(|| {
-                        LifecycleOperationError::LocalBuild(
-                            local_build::LocalBuildError::BuildUserUnavailable,
-                        )
-                    })?;
-                let engine = platform.build.container_engine.ok_or_else(|| {
-                    LifecycleOperationError::LocalBuild(
-                        local_build::LocalBuildError::UnsupportedContainerEngine,
-                    )
-                })?;
-                if engine != ContainerEngine::Podman {
-                    return Err(LifecycleOperationError::LocalBuild(
-                        local_build::LocalBuildError::UnsupportedContainerEngine,
-                    ));
-                }
-                let contract = self.effective_contract();
-                let fetcher = ReleaseFetcher::new(&contract)
-                    .map_err(local_build::LocalBuildError::from)
-                    .map_err(LifecycleOperationError::LocalBuild)?;
-                let paths = LocalBuildPaths::new(
-                    AcquisitionPaths::new(
-                        &self.manager_paths.state,
-                        &self.manager_paths.cache_root,
-                        &self.manager_paths.download_root,
-                    ),
-                    &self.manager_paths.build_root,
-                );
-                local_build::install_local_build_with_updates(
-                    &fetcher,
-                    &platform,
-                    engine,
-                    &user,
-                    &paths,
-                    |stage| {
-                        let (stage, completed) = local_build_job_stage(stage);
-                        progress.update(stage, completed);
-                    },
-                    |detail| progress.detail(detail),
-                )
-                .map_err(LifecycleOperationError::LocalBuild)
-            },
+            |progress| self.build_local_operation(progress, 0),
             |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
+    }
+
+    fn install_prebuilt_operation(
+        &self,
+        progress: &JobProgress<'_>,
+        completed_offset: u32,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
+        let platform = self.platform_for_operation(false)?;
+        let snapshot = self.release_snapshot_for_install()?;
+        self.install_prebuilt_snapshot_operation(progress, completed_offset, &platform, &snapshot)
+    }
+
+    fn install_prebuilt_snapshot_operation(
+        &self,
+        progress: &JobProgress<'_>,
+        completed_offset: u32,
+        platform: &HostPlatform,
+        snapshot: &ReleaseSnapshot,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
+        let contract = self.effective_contract();
+        let fetcher = ReleaseFetcher::new(&contract)
+            .map_err(AcquisitionError::from)
+            .map_err(LifecycleOperationError::Acquisition)?;
+        let paths = AcquisitionPaths::new(
+            &self.manager_paths.state,
+            &self.manager_paths.cache_root,
+            &self.manager_paths.download_root,
+        );
+        let result = acquisition::install_prebuilt_with_progress(
+            &fetcher,
+            &platform.target,
+            &paths,
+            snapshot,
+            |stage| {
+                let (stage, completed) = acquisition_job_stage(stage);
+                progress.update(stage, completed + completed_offset);
+            },
+        )
+        .map_err(LifecycleOperationError::Acquisition);
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.code(),
+                "release_index_rejected" | "release_snapshot_stale"
+            )
+        }) {
+            let error = result.as_ref().unwrap_err();
+            let mut release = self
+                .release
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let status = ReleaseStatus::failed(&release.status, error);
+            *release = ReleaseRecord {
+                status,
+                snapshot: None,
+            };
+            bump_revision(&self.revision);
+        }
+        result
+    }
+
+    fn local_build_inputs(
+        &self,
+    ) -> Result<
+        (
+            HostPlatform,
+            BuildUser,
+            ContainerEngine,
+            ReleaseFetcher,
+            LocalBuildPaths,
+        ),
+        LifecycleOperationError,
+    > {
+        let platform = self.platform_for_operation(false)?;
+        let user = self
+            .build_user
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                LifecycleOperationError::LocalBuild(
+                    local_build::LocalBuildError::BuildUserUnavailable,
+                )
+            })?;
+        let engine = platform.build.container_engine.ok_or_else(|| {
+            LifecycleOperationError::LocalBuild(
+                local_build::LocalBuildError::UnsupportedContainerEngine,
+            )
+        })?;
+        if engine != ContainerEngine::Podman {
+            return Err(LifecycleOperationError::LocalBuild(
+                local_build::LocalBuildError::UnsupportedContainerEngine,
+            ));
+        }
+        let contract = self.effective_contract();
+        if contract.local_build.implementation_stage < contract.bundle.minimum_implementation_stage
+        {
+            return Err(LifecycleOperationError::LocalBuild(
+                local_build::LocalBuildError::Validation(ds5_kernel_manager::Error::BundleStage {
+                    minimum: contract.bundle.minimum_implementation_stage,
+                    actual: contract.local_build.implementation_stage,
+                }),
+            ));
+        }
+        let fetcher = ReleaseFetcher::new(&contract)
+            .map_err(local_build::LocalBuildError::from)
+            .map_err(LifecycleOperationError::LocalBuild)?;
+        let paths = LocalBuildPaths::new(
+            AcquisitionPaths::new(
+                &self.manager_paths.state,
+                &self.manager_paths.cache_root,
+                &self.manager_paths.download_root,
+            ),
+            &self.manager_paths.build_root,
+        );
+        Ok((platform, user, engine, fetcher, paths))
+    }
+
+    fn build_local_operation(
+        &self,
+        progress: &JobProgress<'_>,
+        completed_offset: u32,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
+        let (platform, user, engine, fetcher, paths) = self.local_build_inputs()?;
+        local_build::install_local_build_with_updates(
+            &fetcher,
+            &platform,
+            engine,
+            &user,
+            &paths,
+            |stage| {
+                let (stage, completed) = local_build_job_stage(stage);
+                progress.update(stage, completed + completed_offset);
+            },
+            |detail| progress.detail(detail),
+        )
+        .map_err(LifecycleOperationError::LocalBuild)
     }
 
     pub fn load_policy(&self) -> LoadPolicy {
@@ -1857,6 +1910,44 @@ impl Lifecycle {
         })
     }
 
+    pub fn start_update_prebuilt(
+        self: &Arc<Self>,
+        supervisor: Arc<Supervisor>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        if !self.contract.metadata_access_configured() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        let manifest_sha256 = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status
+            .manifest_sha256
+            .clone();
+        let receipt =
+            self.reserve_lifecycle_job(LifecycleJobKind::UpdatePrebuilt, manifest_sha256, 16)?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-module-update-prebuilt", move || {
+            lifecycle.update_prebuilt_with_reservation(&supervisor, Some(job_id))
+        })
+    }
+
+    pub fn start_update_local(
+        self: &Arc<Self>,
+        supervisor: Arc<Supervisor>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        if !self.contract.metadata_access_configured() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::UpdateLocal, None, 22)?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-module-update-local", move || {
+            lifecycle.update_local_with_reservation(&supervisor, Some(job_id))
+        })
+    }
+
     pub fn candidate_manifest(&self, source: CandidateSource) -> Option<String> {
         let snapshot = self
             .platform
@@ -1988,71 +2079,175 @@ impl Lifecycle {
             LifecycleJobKind::Remove,
             manifest_sha256,
             9,
-            |progress| {
-                let contract = self.effective_contract();
-                let bundle = self.runtime_bundle();
-                let platform = if bundle.ownership.current_boot_recorded
-                    || bundle.ownership.state == RuntimeOwnershipState::Stale
-                {
-                    Some(self.platform_for_operation(false)?)
-                } else {
-                    None
-                };
-                if bundle.ownership.current_boot_recorded {
-                    let platform = platform
-                        .as_ref()
-                        .expect("current ownership requires platform");
-                    let mut kernel = LinuxKernelModules::discover()
-                        .map_err(LifecycleOperationError::KernelBackend)?;
-                    let mut quiesce = SupervisorQuiesce { supervisor };
-                    unload_owned_transaction_with_progress(
-                        &self.manager_paths.state,
-                        &contract,
-                        &platform.target,
-                        &platform.boot_id,
-                        &mut kernel,
-                        &mut quiesce,
-                        |stage| {
-                            let (stage, completed) = unload_job_stage(stage);
-                            progress.update(stage, completed);
-                        },
-                    )
-                    .map_err(LifecycleOperationError::Transaction)?;
-                } else {
-                    progress.update(LifecycleJobStage::StoppingBridge, 0);
-                    supervisor.stop().map_err(LifecycleOperationError::Bridge)?;
-                    if !bundle.empty_for_load() {
-                        return Err(LifecycleOperationError::RuntimeNotEmpty);
-                    }
-                    progress.update(LifecycleJobStage::RecordingStopped, 2);
-                }
+            |progress| self.remove_kernel_operation(supervisor, progress, 0),
+            |_| None,
+        )
+    }
 
-                if !self.runtime_bundle().empty_for_load() {
-                    return Err(LifecycleOperationError::RuntimeNotEmpty);
-                }
-                let paths = CleanupPaths::new(
-                    &self.manager_paths.state,
-                    &self.manager_paths.cache_root,
-                    &self.manager_paths.download_root,
-                    &self.manager_paths.build_root,
-                );
-                cleanup::remove_managed_kernel_state(
-                    &paths,
-                    &contract,
-                    platform.as_ref().map(|platform| {
-                        (
-                            platform.boot_id.as_str(),
-                            platform.target.kernel_release.as_str(),
-                        )
-                    }),
-                    |stage| {
-                        let (stage, completed) = cleanup_job_stage(stage);
-                        progress.update(stage, completed);
+    fn remove_kernel_operation(
+        &self,
+        supervisor: &Supervisor,
+        progress: &JobProgress<'_>,
+        completed_offset: u32,
+    ) -> Result<CleanupReport, LifecycleOperationError> {
+        let contract = self.effective_contract();
+        let bundle = self.runtime_bundle();
+        let platform = if bundle.ownership.current_boot_recorded
+            || bundle.ownership.state == RuntimeOwnershipState::Stale
+        {
+            Some(self.platform_for_operation(false)?)
+        } else {
+            None
+        };
+        if bundle.ownership.current_boot_recorded {
+            let platform = platform
+                .as_ref()
+                .expect("current ownership requires platform");
+            let mut kernel =
+                LinuxKernelModules::discover().map_err(LifecycleOperationError::KernelBackend)?;
+            let mut quiesce = SupervisorQuiesce { supervisor };
+            unload_owned_transaction_with_progress(
+                &self.manager_paths.state,
+                &contract,
+                &platform.target,
+                &platform.boot_id,
+                &mut kernel,
+                &mut quiesce,
+                |stage| {
+                    let (stage, completed) = unload_job_stage(stage);
+                    progress.update(stage, completed + completed_offset);
+                },
+            )
+            .map_err(LifecycleOperationError::Transaction)?;
+        } else {
+            progress.update(LifecycleJobStage::StoppingBridge, completed_offset);
+            supervisor.stop().map_err(LifecycleOperationError::Bridge)?;
+            if !bundle.empty_for_load() {
+                return Err(LifecycleOperationError::RuntimeNotEmpty);
+            }
+            progress.update(LifecycleJobStage::RecordingStopped, completed_offset + 2);
+        }
+
+        if !self.runtime_bundle().empty_for_load() {
+            return Err(LifecycleOperationError::RuntimeNotEmpty);
+        }
+        let paths = CleanupPaths::new(
+            &self.manager_paths.state,
+            &self.manager_paths.cache_root,
+            &self.manager_paths.download_root,
+            &self.manager_paths.build_root,
+        );
+        cleanup::remove_managed_kernel_state(
+            &paths,
+            &contract,
+            platform.as_ref().map(|platform| {
+                (
+                    platform.boot_id.as_str(),
+                    platform.target.kernel_release.as_str(),
+                )
+            }),
+            |stage| {
+                let (stage, completed) = cleanup_job_stage(stage);
+                progress.update(stage, completed + completed_offset);
+            },
+        )
+        .map_err(LifecycleOperationError::Cleanup)
+    }
+
+    fn update_prebuilt_with_reservation(
+        &self,
+        supervisor: &Supervisor,
+        reservation: Option<u64>,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
+        let manifest_sha256 = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status
+            .manifest_sha256
+            .clone();
+        self.run_lifecycle_job_with_reservation(
+            reservation,
+            LifecycleJobKind::UpdatePrebuilt,
+            manifest_sha256,
+            16,
+            |progress| {
+                run_preflighted_module_update(
+                    || {
+                        // Clone and validate the exact release snapshot before
+                        // the old candidate is touched. A stale UI request
+                        // therefore fails safely instead of deleting first and
+                        // discovering no package.
+                        progress.update(LifecycleJobStage::ValidatingSnapshot, 0);
+                        Ok((
+                            self.platform_for_operation(false)?,
+                            self.release_snapshot_for_install()?,
+                        ))
+                    },
+                    || {
+                        self.remove_kernel_operation(supervisor, progress, 1)
+                            .map(|_| ())
+                    },
+                    |(platform, snapshot)| {
+                        self.install_prebuilt_snapshot_operation(progress, 10, &platform, &snapshot)
                     },
                 )
-                .map_err(LifecycleOperationError::Cleanup)
             },
-            |_| None,
+            |cached| Some(cached.bundle.manifest_sha256.clone()),
+        )
+    }
+
+    fn update_local_with_reservation(
+        &self,
+        supervisor: &Supervisor,
+        reservation: Option<u64>,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
+        self.run_lifecycle_job_with_reservation(
+            reservation,
+            LifecycleJobKind::UpdateLocal,
+            None,
+            22,
+            |progress| {
+                run_preflighted_module_update(
+                    || {
+                        let (platform, user, engine, fetcher, paths) = self.local_build_inputs()?;
+                        // Fetch the immutable plan and prove that it supports
+                        // this exact host before deleting the installed bundle.
+                        progress.update(LifecycleJobStage::FetchingBuildPlan, 0);
+                        let plan = fetcher
+                            .fetch_verified_local_build_plan()
+                            .map_err(local_build::LocalBuildError::from)
+                            .map_err(LifecycleOperationError::LocalBuild)?;
+                        progress.update(LifecycleJobStage::SelectingBuildTarget, 1);
+                        local_build::resolve_target(&plan, &platform)
+                            .map_err(LifecycleOperationError::LocalBuild)?;
+                        Ok((platform, user, engine, fetcher, paths, plan))
+                    },
+                    || {
+                        self.remove_kernel_operation(supervisor, progress, 2)
+                            .map(|_| ())
+                    },
+                    |(platform, user, engine, fetcher, paths, plan)| {
+                        local_build::install_local_build_from_verified_plan_with_updates(
+                            &fetcher,
+                            local_build::VerifiedLocalBuildRequest {
+                                plan: &plan,
+                                platform: &platform,
+                                engine,
+                                user: &user,
+                                paths: &paths,
+                            },
+                            |stage| {
+                                let (stage, completed) = local_build_job_stage(stage);
+                                progress.update(stage, completed + 9);
+                            },
+                            |detail| progress.detail(detail),
+                        )
+                        .map_err(LifecycleOperationError::LocalBuild)
+                    },
+                )
+            },
+            |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
     }
 
@@ -2492,6 +2687,10 @@ impl Lifecycle {
                 ActionCapability::unavailable("platform_unavailable")
             } else if !release_trust_configured {
                 ActionCapability::unavailable("release_key_not_configured")
+            } else if contract.local_build.implementation_stage
+                < contract.bundle.minimum_implementation_stage
+            {
+                ActionCapability::unavailable("local_build_stage_too_low")
             } else if snapshot.candidates.selected.state == CandidateState::Ready {
                 ActionCapability::unavailable("candidate_already_installed")
             } else if !bundle.empty_for_load()
@@ -2567,6 +2766,76 @@ impl Lifecycle {
             } else {
                 ActionCapability::available()
             };
+            let update_prebuilt = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if module_phase == ModulePhase::Absent {
+                ActionCapability::unavailable("candidate_missing")
+            } else if !remove.available {
+                ActionCapability::unavailable(remove.reason.unwrap_or("module_not_owned"))
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if !release_trust_configured {
+                ActionCapability::unavailable("release_key_not_configured")
+            } else {
+                match release.state {
+                    ReleaseState::Exact if release_snapshot_ready => ActionCapability::available(),
+                    ReleaseState::Exact => ActionCapability::unavailable("release_snapshot_stale"),
+                    ReleaseState::Unconfigured => {
+                        ActionCapability::unavailable("release_key_not_configured")
+                    }
+                    ReleaseState::NotRefreshed => {
+                        ActionCapability::unavailable("release_not_refreshed")
+                    }
+                    ReleaseState::NoExact => {
+                        ActionCapability::unavailable("release_no_exact_artifact")
+                    }
+                    ReleaseState::Revoked => {
+                        ActionCapability::unavailable("release_artifact_revoked")
+                    }
+                    ReleaseState::Failed => ActionCapability::unavailable(
+                        release.reason.unwrap_or("release_refresh_failed"),
+                    ),
+                }
+            };
+            let update_local = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if module_phase == ModulePhase::Absent {
+                ActionCapability::unavailable("candidate_missing")
+            } else if !remove.available {
+                ActionCapability::unavailable(remove.reason.unwrap_or("module_not_owned"))
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if !release_trust_configured {
+                ActionCapability::unavailable("release_key_not_configured")
+            } else if contract.local_build.implementation_stage
+                < contract.bundle.minimum_implementation_stage
+            {
+                ActionCapability::unavailable("local_build_stage_too_low")
+            } else if !self.build_user_available() {
+                ActionCapability::unavailable("local_build_user_unavailable")
+            } else {
+                let platform = snapshot.platform.as_ref().unwrap();
+                if platform.build.container_engine != Some(ContainerEngine::Podman) {
+                    ActionCapability::unavailable("local_build_requires_podman")
+                } else if matches!(
+                    platform.build.readiness,
+                    platform::BuildReadiness::MissingHeaders
+                ) {
+                    ActionCapability::unavailable("local_build_missing_headers")
+                } else if matches!(
+                    platform.build.readiness,
+                    platform::BuildReadiness::MissingExecutorTools
+                ) {
+                    ActionCapability::unavailable("local_build_missing_executor_tools")
+                } else if matches!(
+                    platform.build.readiness,
+                    platform::BuildReadiness::UnsupportedArchitecture
+                ) {
+                    ActionCapability::unavailable("local_build_architecture_unsupported")
+                } else {
+                    ActionCapability::available()
+                }
+            };
             let status = LifecycleStatus {
                 revision: snapshot_revision,
                 module_phase,
@@ -2597,6 +2866,8 @@ impl Lifecycle {
                     refresh_releases,
                     install_prebuilt,
                     build_local,
+                    update_prebuilt,
+                    update_local,
                     load,
                     unload,
                     remove,
@@ -2607,6 +2878,18 @@ impl Lifecycle {
             }
         }
     }
+}
+
+/// Keep replacement ordering explicit and shared by local and network updates.
+/// A preflight error returns before `remove` is ever invoked.
+fn run_preflighted_module_update<Prepared, Output>(
+    preflight: impl FnOnce() -> Result<Prepared, LifecycleOperationError>,
+    remove: impl FnOnce() -> Result<(), LifecycleOperationError>,
+    install: impl FnOnce(Prepared) -> Result<Output, LifecycleOperationError>,
+) -> Result<Output, LifecycleOperationError> {
+    let prepared = preflight()?;
+    remove()?;
+    install(prepared)
 }
 
 fn acquisition_job_stage(stage: AcquisitionProgress) -> (LifecycleJobStage, u32) {
@@ -3324,6 +3607,7 @@ mod tests {
         save_state_atomic, ArtifactOrigin, ManagerState, SelectedCandidate, ValidatedBundle,
         ValidatedModule,
     };
+    use std::cell::RefCell;
     use std::sync::{mpsc, Arc};
 
     fn runtime_paths(root: &Path) -> RuntimePaths {
@@ -3362,7 +3646,16 @@ mod tests {
     }
 
     fn open_trusted_lifecycle(root: &Path, build_user: bool) -> Lifecycle {
-        let contract = Contract::embedded().unwrap();
+        open_trusted_lifecycle_with_source_stage(root, build_user, 8)
+    }
+
+    fn open_trusted_lifecycle_with_source_stage(
+        root: &Path,
+        build_user: bool,
+        source_stage: u32,
+    ) -> Lifecycle {
+        let mut contract = Contract::embedded().unwrap();
+        contract.local_build.implementation_stage = source_stage;
         let mut lifecycle = Lifecycle::open_with_contract_and_paths(
             root.join("state/lifecycle.json"),
             runtime_paths(root),
@@ -3765,6 +4058,26 @@ mod tests {
     fn local_build_capability_reports_each_fail_closed_prerequisite() {
         let directory = tempfile::tempdir().unwrap();
 
+        let stage_seven = open_trusted_lifecycle_with_source_stage(directory.path(), true, 7);
+        set_local_build_platform(
+            &stage_seven,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        assert_eq!(
+            stage_seven.status(false).actions.build_local.reason,
+            Some("local_build_stage_too_low")
+        );
+        stage_seven.set_developer_mode(true).unwrap();
+        set_local_build_platform(
+            &stage_seven,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        assert!(stage_seven.status(false).actions.build_local.available);
+
         let no_user = open_trusted_lifecycle(directory.path(), false);
         set_local_build_platform(
             &no_user,
@@ -3957,6 +4270,11 @@ mod tests {
             status.actions.install_prebuilt.reason,
             Some("candidate_already_installed")
         );
+        assert!(status.actions.update_local.available);
+        assert_eq!(
+            status.actions.update_prebuilt.reason,
+            Some("release_not_refreshed")
+        );
         assert!(status.actions.load.available);
         assert_eq!(status.module_phase, ModulePhase::Prepared);
     }
@@ -4078,6 +4396,54 @@ mod tests {
         assert_eq!(job.kind, Some(LifecycleJobKind::LoadSelected));
         assert_eq!(job.manifest_sha256, Some(attempt.manifest_sha256));
         assert!(job.detail.is_none());
+    }
+
+    #[test]
+    fn module_update_preflights_before_removal_and_installs_afterward() {
+        let events = RefCell::new(Vec::new());
+        let result = run_preflighted_module_update(
+            || {
+                events.borrow_mut().push("preflight");
+                Ok("verified source")
+            },
+            || {
+                events.borrow_mut().push("remove");
+                Ok(())
+            },
+            |source| {
+                events.borrow_mut().push("install");
+                Ok(source)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result, "verified source");
+        assert_eq!(*events.borrow(), ["preflight", "remove", "install"]);
+
+        events.borrow_mut().clear();
+        let error = run_preflighted_module_update(
+            || {
+                events.borrow_mut().push("preflight");
+                Err::<(), _>(LifecycleOperationError::ReleaseUnavailable(
+                    "release_no_exact_artifact",
+                ))
+            },
+            || {
+                events.borrow_mut().push("remove");
+                Ok(())
+            },
+            |_| {
+                events.borrow_mut().push("install");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            LifecycleOperationError::ReleaseUnavailable("release_no_exact_artifact")
+        ));
+        assert_eq!(*events.borrow(), ["preflight"]);
     }
 
     #[test]

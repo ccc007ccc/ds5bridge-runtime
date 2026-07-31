@@ -38,6 +38,7 @@
     "stable_index_signature_asset": "ds5bridge-kernel-stable-index.json.minisig"
   },
   "local_build": {
+    "implementation_stage": 7,
     "release_tag": "kernel-local-build-source-0003",
     "plan_asset": "ds5bridge-local-build-plan.json",
     "plan_signature_asset": "ds5bridge-local-build-plan.json.minisig",

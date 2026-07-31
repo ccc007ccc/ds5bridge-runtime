@@ -151,6 +151,8 @@
         "refresh_releases": "Check network releases",
         "install_prebuilt": "Install prebuilt bundle",
         "build_local": "Build exact local bundle",
+        "update_prebuilt": "Update modules from network",
+        "update_local": "Build locally and update modules",
         "load_selected": "Load selected",
         "load_last_known_good": "Load known good",
         "unload": "Stop modules",
@@ -250,6 +252,8 @@
       "remove": "Delete modules",
       "installModules": "Install modules",
       "installModulesHint": "Build for the complete current kernel locally, or check for an exact network download.",
+      "updateModules": "Update modules",
+      "updateModulesHint": "Choose a local build or network download first; one daemon task then stops and removes the old modules and prepares the new bundle.",
       "loadModules": "Load modules",
       "loadModulesHint": "Load the verified bundle that exactly matches the running kernel.",
       "stopModules": "Stop modules",
@@ -275,19 +279,24 @@
       "remove": "Deleting modules first stops the bridge and unloads modules owned by DS5Bridge, then cleans module files, verified caches, downloads, local builds, and module-manager state. It does not delete the Decky plugin or ordinary user settings. Continue?"
     },
     "installSource": {
-      "title": "Install Kernel Modules",
-      "description": "DS5Bridge does not bundle kernel modules in the plugin. Choose a source matched to the complete current kernel release.",
+      "title": "Choose module source",
+      "installDescription": "Choose an installation source for the complete current kernel; nothing is deleted before you choose.",
+      "updateDescription": "Choose the new module source first. Only after the daemon confirms it can proceed will it stop and delete the old modules, then build or download the replacement.",
       "local": "Build and install locally",
       "localHint": "Use rootless Podman to build for the complete running kernel with validated source and matching headers.",
+      "localUpdate": "Build locally and update",
+      "localUpdateHint": "Confirm the build plan, Podman, and running-kernel headers first, then stop and replace the old bundle.",
       "network": "Download and install modules",
       "networkHint": "Download only a validated bundle whose architecture and complete kernel release match exactly.",
+      "networkUpdate": "Download and update modules",
+      "networkUpdateHint": "The daemon stops and replaces the old bundle only after an exact package for the complete current kernel is ready.",
       "loadBlockedHint": "You may still prepare a module bundle, but DS5Bridge cannot load it until the running kernel accepts it.",
       "check": "Check network downloads",
       "checking": "Checking network downloads",
       "exactFound": "An exact match is available. You can now download and install it.",
       "noExact": "No bundle matches the complete current kernel release; use a local build.",
       "checkFailed": "The check failed. See the page error or Diagnostics.",
-      "close": "Close"
+      "close": "Cancel source choice"
     },
     "moduleLoaded": "Loaded",
     "moduleStopped": "Not loaded",
@@ -316,7 +325,7 @@
       "local_build_architecture_unsupported": "No local builder is available for this CPU architecture.",
       "local_build_headers_unsafe": "The running-kernel headers path or contents are not trusted and will not be mounted.",
       "local_build_user_unavailable": "No authorized desktop user is available for the rootless build.",
-      "local_build_stage_too_low": "The project's published kernel source has not reached the implementation stage required by this userspace release. This is not a local compiler or user-testing failure.",
+      "local_build_stage_too_low": "The published kernel source is currently Stage 7. Enable Developer mode to participate in testing, or wait for Stage 8. This is not a local toolchain failure.",
       "local_build_output_rejected": "The local-build output did not satisfy the source plan and kernel bundle contract.",
       "local_build_not_reproducible": "The two isolated builds produced different artifacts.",
       "local_build_failed": "The isolated local kernel build failed.",
@@ -417,6 +426,7 @@
     },
     "overview": {
       "installHint": "Install the manifest-verified userspace components and start the management service; this does not bundle or load modules or restart Bluetooth.",
+      "updateHint": "Update only the daemon and fixed system-integration files, then reconnect the management service; this does not delete, download, build, or load kernel modules.",
       "repairHint": "Restore the verified userspace components and restart the management service. This may stop an old bridge; Bluetooth and audio are not restarted yet, and setup must be completed again.",
       "startHint": "Restore only the management service without restarting Bluetooth or audio services.",
       "setupHint": "After modules are loaded, refresh the audio policy and Bluetooth hook; all Bluetooth devices disconnect briefly."
@@ -433,16 +443,16 @@
       }
     },
     "action": {
-      "install": "Install DS5Bridge",
-      "repair": "Repair DS5Bridge",
-      "update": "Update DS5Bridge",
-      "start": "Restore DS5Bridge",
+      "install": "Install background components",
+      "repair": "Repair background components",
+      "update": "Update background components",
+      "start": "Restore management service",
       "completeSetup": "Refresh services and finish setup",
       "cancel": "Cancel",
       "confirm": {
-        "install": "Confirm installation",
-        "repair": "Confirm repair",
-        "update": "Confirm update",
+        "install": "Confirm background installation",
+        "repair": "Confirm background repair",
+        "update": "Confirm background update",
         "completeSetup": "Confirm refresh and finish setup"
       }
     }

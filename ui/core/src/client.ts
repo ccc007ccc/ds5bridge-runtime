@@ -23,6 +23,7 @@ import {
   type HidPollMode,
   type LoadPolicy,
   type LifecycleJobReceipt,
+  type ModuleUpdateSource,
   type SettingsScope,
   type MicrophoneSource,
 } from "./types.js";
@@ -113,19 +114,28 @@ export class BridgeClient {
   }
 
   /**
-   * Retry immediately after an explicit service recovery.
+   * Replace the connection immediately after an explicit service recovery.
    *
    * Normal failures keep the battery-friendly backoff above.  An install or a
-   * user-confirmed service start is different: the UI has fresh evidence that
-   * the daemon should exist, so leaving the user behind a stale ten-second
-   * timer only makes a successful action look unsuccessful.
+   * user-confirmed service start is different: the daemon process may have
+   * changed while the old Decky transport still looks connected.  In that
+   * case a retry that only runs when `transport === null` can never recover.
+   * Explicit recovery therefore creates a new connection generation, rejects
+   * requests owned by the old daemon, and closes the old transport first.
    */
   reconnectNow(): void {
-    if (this.closed || this.transport !== null) return;
+    if (this.closed) return;
     if (this.timer !== null) {
       this.clearTimer(this.timer);
       this.timer = null;
     }
+    // Invalidate a connect() promise that may still be resolving as well as a
+    // transport whose host-side event subscription survived the daemon restart.
+    this.generation += 1;
+    const stale = this.transport;
+    this.transport = null;
+    this.failPending("reconnecting after service restart");
+    stale?.close();
     this.attempt = 0;
     void this.open();
   }
@@ -189,6 +199,10 @@ export class BridgeClient {
 
   buildKernel(): Promise<LifecycleJobReceipt> {
     return this.request<LifecycleJobReceipt>("system.build_local");
+  }
+
+  updateKernel(source: ModuleUpdateSource): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.update", { source });
   }
 
   loadKernel(): Promise<LifecycleJobReceipt> {

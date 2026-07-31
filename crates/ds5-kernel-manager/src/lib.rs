@@ -90,6 +90,7 @@ pub struct ReleaseContract {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalBuildReleaseContract {
+    pub implementation_stage: u32,
     pub release_tag: String,
     pub plan_asset: String,
     pub plan_signature_asset: String,
@@ -663,6 +664,11 @@ impl Contract {
             .starts_with("kernel-local-build-source-")
         {
             return Err(Error::InvalidContractValues("local_build.release_tag"));
+        }
+        if self.local_build.implementation_stage > 9 {
+            return Err(Error::InvalidContractValues(
+                "local_build.implementation_stage",
+            ));
         }
 
         let mut ids = BTreeSet::new();
@@ -1925,6 +1931,11 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         );
         assert_eq!(contract.bundle.name, "ds5bridge-native-usb");
         assert_eq!(contract.bundle.minimum_implementation_stage, 8);
+        assert_eq!(contract.local_build.implementation_stage, 7);
+        assert_eq!(
+            contract.local_build.release_tag,
+            "kernel-local-build-source-0003"
+        );
         assert_eq!(contract.bundle.load_order.len(), 2);
         assert_eq!(contract.bundle.modules[0].accepted_abis, [4]);
         assert_eq!(contract.trusted_public_keys.len(), 1);

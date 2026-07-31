@@ -118,6 +118,8 @@ function bridgeFixture(phase: ModulePhase = "absent"): Bridge {
         load: { available: phase === "prepared" },
         unload: { available: phase === "loaded" },
         remove: { available: phase !== "absent" && phase !== "unavailable" },
+        update_prebuilt: { available: false, reason: "release_not_refreshed" },
+        update_local: { available: phase !== "absent" && phase !== "unavailable" },
       },
     },
   };
@@ -137,6 +139,7 @@ function bridgeFixture(phase: ModulePhase = "absent"): Bridge {
     setDeveloperMode: vi.fn(async () => statusResult(status)),
     installKernel: vi.fn(async () => receipt(22)),
     buildKernel: vi.fn(async () => receipt(23)),
+    updateKernel: vi.fn(async () => receipt(27)),
     loadKernel: vi.fn(async () => receipt(24)),
     unloadKernel: vi.fn(async () => receipt(25)),
     removeKernel: vi.fn(async () => receipt(26)),
@@ -165,7 +168,7 @@ function bootstrapReady(installed = true): BootstrapController {
     phase: "ready",
     status: {
       schema: 2,
-      package_version: "0.1.5",
+      package_version: "0.1.6",
       package_release: "a".repeat(64),
       architecture: "x86_64",
       installed,
@@ -233,6 +236,8 @@ describe("Decky module lifecycle", () => {
     expect(screen.getByTestId("overview-open-modules")).toBeTruthy();
     expect(screen.queryByTestId("system-build-local")).toBeNull();
     click("overview-open-modules");
+    expect(screen.queryByTestId("system-build-local")).toBeNull();
+    click("system-install-modules");
     click("system-build-local");
 
     expect(bridge.buildKernel).toHaveBeenCalledOnce();
@@ -243,6 +248,7 @@ describe("Decky module lifecycle", () => {
   it("treats no exact network package as a completed check, not a failure", () => {
     const bridge = bridgeFixture("absent");
     const view = openModules(bridge);
+    click("system-install-modules");
     click("system-check-downloads");
     expect(bridge.refreshSystem).toHaveBeenCalledOnce();
 
@@ -324,9 +330,43 @@ describe("Decky module lifecycle", () => {
     openModules(bridge);
 
     expect(screen.getByTestId("system-revalidate")).toBeTruthy();
+    expect(screen.getByTestId("system-update-modules")).toBeTruthy();
     expect(screen.getByTestId("system-delete-modules")).toBeTruthy();
+    expect(screen.queryByTestId("system-install-modules")).toBeNull();
     expect(screen.queryByTestId("system-build-local")).toBeNull();
     expect(screen.queryByTestId("system-check-downloads")).toBeNull();
+  });
+
+  it("chooses an update source before the daemon replaces any module data", async () => {
+    const bridge = bridgeFixture("loaded");
+    openModules(bridge);
+
+    click("system-update-modules");
+    expect(screen.getByTestId("system-update-source-choice")).toBeTruthy();
+    expect(bridge.removeKernel).not.toHaveBeenCalled();
+    expect(bridge.updateKernel).not.toHaveBeenCalled();
+
+    click("system-update-local");
+    await waitFor(() => expect(bridge.updateKernel).toHaveBeenCalledWith("local"));
+    expect(bridge.removeKernel).not.toHaveBeenCalled();
+  });
+
+  it("uses one network update job only after an exact package is known", async () => {
+    const bridge = bridgeFixture("prepared");
+    bridge.status.system.release = {
+      state: "exact",
+      manifest_sha256: "a".repeat(64),
+      release_tag: "candidate-1",
+    };
+    bridge.status.system.actions.update_prebuilt = { available: true };
+    openModules(bridge);
+
+    click("system-update-modules");
+    click("system-update-prebuilt");
+
+    await waitFor(() => expect(bridge.updateKernel).toHaveBeenCalledWith("network"));
+    expect(bridge.removeKernel).not.toHaveBeenCalled();
+    expect(bridge.installKernel).not.toHaveBeenCalled();
   });
 
   it("shows the same daemon task after leaving and reopening the module page", () => {
@@ -358,8 +398,8 @@ describe("Decky module lifecycle", () => {
     const bridge = bridgeFixture("absent");
     bridge.connection = { kind: "unreachable", message: "socket closed" };
     openModules(bridge);
-    expect(screen.getByTestId("system-build-local").querySelector("button")?.disabled).toBe(true);
-    expect(screen.getByTestId("system-check-downloads").querySelector("button")?.disabled).toBe(true);
+    expect(screen.getByTestId("system-install-modules").querySelector("button")?.disabled).toBe(true);
+    expect(screen.queryByTestId("system-build-local")).toBeNull();
   });
 
   it("keeps restore-default confirmation in the page tree", () => {
@@ -390,6 +430,21 @@ describe("Decky userspace recovery", () => {
     expect(bridge.reconnect).toHaveBeenCalledOnce();
 
     view.rerender(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+    expect(bridge.reconnect).toHaveBeenCalledOnce();
+  });
+
+  it("force-reconnects after a userspace update even when the stale pipe looks connected", () => {
+    const bridge = bridgeFixture();
+    const bootstrap = bootstrapReady();
+    const view = render(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+    expect(bridge.reconnect).not.toHaveBeenCalled();
+
+    bootstrap.phase = "installing";
+    view.rerender(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+    bootstrap.phase = "ready";
+    view.rerender(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+
+    expect(bridge.connection.kind).toBe("connected");
     expect(bridge.reconnect).toHaveBeenCalledOnce();
   });
 });

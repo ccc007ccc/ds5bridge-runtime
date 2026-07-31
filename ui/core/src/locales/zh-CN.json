@@ -151,6 +151,8 @@
         "refresh_releases": "检查网络发布版",
         "install_prebuilt": "安装预编译模块包",
         "build_local": "构建当前内核模块包",
+        "update_prebuilt": "通过网络更新模块",
+        "update_local": "本地构建并更新模块",
         "load_selected": "加载候选版本",
         "load_last_known_good": "加载已验收版本",
         "unload": "停止模块",
@@ -250,6 +252,8 @@
       "remove": "删除模块",
       "installModules": "安装模块",
       "installModulesHint": "选择为当前完整内核版本本地构建，或检查精确匹配的网络下载。",
+      "updateModules": "更新模块",
+      "updateModulesHint": "先选择本地构建或网络下载，再由一个后台任务停止并删除旧模块、准备新模块。",
       "loadModules": "加载模块",
       "loadModulesHint": "加载已验证且精确匹配当前运行内核的模块包。",
       "stopModules": "停止模块",
@@ -275,19 +279,24 @@
       "remove": "删除模块会先停止桥接并卸载由 DS5Bridge 管理的模块，然后清除模块文件、已验证缓存、下载、本地构建和模块管理状态。不会删除 Decky 插件，也不会删除普通用户设置。是否继续？"
     },
     "installSource": {
-      "title": "安装内核模块",
-      "description": "DS5Bridge 不在插件中捆绑内核模块。请选择一种适配当前完整内核版本的来源。",
+      "title": "选择模块来源",
+      "installDescription": "选择一种适配当前完整内核版本的安装来源；选择前不会删除任何文件。",
+      "updateDescription": "先选择新模块的来源。后台确认来源可用后，才会停止并删除旧模块，再构建或下载新模块。",
       "local": "本地构建并安装",
       "localHint": "使用 rootless Podman、验证过的源码和匹配 headers，为当前完整运行内核构建。",
+      "localUpdate": "本地构建并更新",
+      "localUpdateHint": "先确认构建计划、Podman 和当前内核 headers 可用，再停止并替换旧模块。",
       "network": "下载并安装模块",
       "networkHint": "只下载架构和完整内核版本精确匹配且通过完整校验的模块包。",
+      "networkUpdate": "下载并更新模块",
+      "networkUpdateHint": "只有先找到当前完整内核的精确模块包，后台才会停止并替换旧模块。",
       "loadBlockedHint": "仍可先准备模块包，但在当前内核允许之前，DS5Bridge 无法加载它。",
       "check": "检查网络下载",
       "checking": "正在检查网络下载",
       "exactFound": "已找到精确匹配。现在可以选择下载并安装。",
       "noExact": "没有适配当前完整内核版本的模块包；请使用本地构建。",
       "checkFailed": "检查失败。请查看页面错误或诊断信息。",
-      "close": "关闭"
+      "close": "取消来源选择"
     },
     "moduleLoaded": "已加载",
     "moduleStopped": "未加载",
@@ -316,7 +325,7 @@
       "local_build_architecture_unsupported": "当前 CPU 架构没有可用的本地构建器。",
       "local_build_headers_unsafe": "当前内核 headers 路径或内容不可信，已拒绝挂载。",
       "local_build_user_unavailable": "没有可用于 rootless 构建的已授权桌面用户。",
-      "local_build_stage_too_low": "项目发布的内核源码尚未达到当前用户态要求的实现阶段；这不是本机编译失败，也不需要用户补跑资格测试。",
+      "local_build_stage_too_low": "当前发布的内核源码是 Stage 7。要参与测试请先开启开发者模式；否则请等待达到 Stage 8。这不是本机编译链错误。",
       "local_build_output_rejected": "本地构建产物未满足源码计划和内核模块包合同。",
       "local_build_not_reproducible": "两次隔离构建生成了不同的产物。",
       "local_build_failed": "隔离的本地内核构建失败。",
@@ -417,6 +426,7 @@
     },
     "overview": {
       "installHint": "安装经插件清单验证的用户态组件并启动管理后台；不会捆绑、加载内核模块或重启蓝牙。",
+      "updateHint": "只更新守护进程和固定系统集成文件并重新连接管理后台；不会删除、下载、构建或加载内核模块。",
       "repairHint": "恢复经验证的用户态组件并重启管理后台。这可能会停止旧桥接；此时不会重启蓝牙或音频，之后需要重新完成首次设置。",
       "startHint": "只恢复管理后台，不重启蓝牙或音频服务。",
       "setupHint": "在模块已经加载后刷新音频策略与蓝牙 hook；所有蓝牙设备会暂时断开。"
@@ -433,16 +443,16 @@
       }
     },
     "action": {
-      "install": "安装 DS5Bridge",
-      "repair": "修复 DS5Bridge",
-      "update": "更新 DS5Bridge",
-      "start": "恢复 DS5Bridge",
+      "install": "安装后台组件",
+      "repair": "修复后台组件",
+      "update": "更新后台组件",
+      "start": "恢复管理后台",
       "completeSetup": "刷新服务并完成设置",
       "cancel": "取消",
       "confirm": {
-        "install": "确认安装",
-        "repair": "确认修复",
-        "update": "确认更新",
+        "install": "确认安装后台组件",
+        "repair": "确认修复后台组件",
+        "update": "确认更新后台组件",
         "completeSetup": "确认刷新并完成设置"
       }
     }

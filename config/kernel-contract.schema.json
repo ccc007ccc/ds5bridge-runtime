@@ -68,12 +68,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "implementation_stage",
         "release_tag",
         "plan_asset",
         "plan_signature_asset",
         "source_asset"
       ],
       "properties": {
+        "implementation_stage": { "type": "integer", "minimum": 0, "maximum": 9 },
         "release_tag": {
           "type": "string",
           "pattern": "^kernel-local-build-source-[A-Za-z0-9._-]+$"

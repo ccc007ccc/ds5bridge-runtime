@@ -394,6 +394,43 @@ pub fn install_local_build_with_updates(
     )
 }
 
+/// Finish a local build from a plan that was fetched and resolved before a
+/// destructive module replacement began.
+///
+/// Release tags are immutable, so retaining the verified plan removes the
+/// most important availability check from the post-delete half of an update:
+/// a missing or incompatible source release fails while the old candidate is
+/// still intact. The source archive and build outputs are still verified by
+/// the normal path below.
+pub fn install_local_build_from_verified_plan_with_updates(
+    fetcher: &ReleaseFetcher,
+    request: VerifiedLocalBuildRequest<'_>,
+    mut progress: impl FnMut(LocalBuildProgress),
+    mut diagnostic: impl FnMut(String),
+) -> LocalBuildResult<CachedBundle> {
+    let mut executor = OciBuildExecutor::new(request.engine, request.user.clone())?;
+    install_local_build_from_verified_plan(
+        fetcher,
+        &mut executor,
+        LocalBuildInstall {
+            contract: fetcher.contract(),
+            platform: request.platform,
+            paths: request.paths,
+            plan: request.plan,
+        },
+        &mut progress,
+        &mut diagnostic,
+    )
+}
+
+pub struct VerifiedLocalBuildRequest<'a> {
+    pub plan: &'a VerifiedLocalBuildPlan,
+    pub platform: &'a HostPlatform,
+    pub engine: ContainerEngine,
+    pub user: &'a BuildUser,
+    pub paths: &'a LocalBuildPaths,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalBuildProgress {
     FetchingPlan,
@@ -490,11 +527,45 @@ fn install_local_build_from_source(
     progress(LocalBuildProgress::FetchingPlan);
     let plan = source.fetch_plan()?;
     progress(LocalBuildProgress::SelectingTarget);
-    let selected = resolve_target(&plan, platform)?;
+    install_local_build_from_verified_plan(
+        source,
+        executor,
+        LocalBuildInstall {
+            contract,
+            platform,
+            paths,
+            plan: &plan,
+        },
+        progress,
+        diagnostic,
+    )
+}
+
+struct LocalBuildInstall<'a> {
+    contract: &'a Contract,
+    platform: &'a HostPlatform,
+    paths: &'a LocalBuildPaths,
+    plan: &'a VerifiedLocalBuildPlan,
+}
+
+fn install_local_build_from_verified_plan(
+    source: &impl LocalBuildSource,
+    executor: &mut impl BuildExecutor,
+    install: LocalBuildInstall<'_>,
+    progress: &mut dyn FnMut(LocalBuildProgress),
+    diagnostic: &mut dyn FnMut(String),
+) -> LocalBuildResult<CachedBundle> {
+    let LocalBuildInstall {
+        contract,
+        platform,
+        paths,
+        plan,
+    } = install;
+    let selected = resolve_target(plan, platform)?;
     progress(LocalBuildProgress::CreatingWorkspace);
     let workspace = BuildWorkspace::create(&paths.work_root, executor.purge_identity())?;
     progress(LocalBuildProgress::DownloadingSource);
-    source.fetch_source(&plan, &workspace.download)?;
+    source.fetch_source(plan, &workspace.download)?;
     progress(LocalBuildProgress::VerifyingSource);
     let archive = workspace.download.join(&plan.plan.source.archive.file);
     crate::verify_artifact(

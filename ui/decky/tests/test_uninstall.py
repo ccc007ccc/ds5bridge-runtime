@@ -84,50 +84,52 @@ class FakeBootstrap:
 
 
 class UninstallTests(unittest.TestCase):
-    def test_protocol_sixteen_waits_for_async_module_removal(self) -> None:
-        bootstrap = FakeBootstrap(Path("/plugin"))
-        methods: list[str] = []
-        statuses = iter(
-            (
-                daemon_status(16, owned=True, empty=False),
-                {
-                    "_protocol_version": 16,
-                    "system": {
-                        "module_phase": "loaded",
-                        "job": {"id": 41, "state": "running"},
-                    },
-                },
-                {
-                    "_protocol_version": 16,
-                    "system": {
-                        "module_phase": "absent",
-                        "job": {"id": 41, "state": "succeeded"},
-                    },
-                },
-            )
-        )
+    def test_current_protocols_wait_for_async_module_removal(self) -> None:
+        for protocol in (16, 17):
+            with self.subTest(protocol=protocol):
+                bootstrap = FakeBootstrap(Path("/plugin"))
+                methods: list[str] = []
+                statuses = iter(
+                    (
+                        daemon_status(protocol, owned=True, empty=False),
+                        {
+                            "_protocol_version": protocol,
+                            "system": {
+                                "module_phase": "loaded",
+                                "job": {"id": 41, "state": "running"},
+                            },
+                        },
+                        {
+                            "_protocol_version": protocol,
+                            "system": {
+                                "module_phase": "absent",
+                                "job": {"id": 41, "state": "succeeded"},
+                            },
+                        },
+                    )
+                )
 
-        def request(method: str) -> dict[str, object]:
-            methods.append(method)
-            if method == "status":
-                return next(statuses)
-            return {
-                "_protocol_version": 16,
-                "job_id": 41,
-                "accepted": True,
-                "snapshot_revision": 9,
-            }
+                def request(method: str) -> dict[str, object]:
+                    methods.append(method)
+                    if method == "status":
+                        return next(statuses)
+                    return {
+                        "_protocol_version": protocol,
+                        "job_id": 41,
+                        "accepted": True,
+                        "snapshot_revision": 9,
+                    }
 
-        with patch.object(uninstall.time, "sleep") as wait:
-            completed = uninstall.cleanup_installation(bootstrap, request)
+                with patch.object(uninstall.time, "sleep") as wait:
+                    completed = uninstall.cleanup_installation(bootstrap, request)
 
-        self.assertEqual(
-            methods,
-            ["status", "system.remove", "status", "status"],
-        )
-        wait.assert_called_once_with(uninstall.CLEANUP_IDLE_POLL_SECONDS)
-        self.assertEqual(bootstrap.calls, ["remove", "purge"])
-        self.assertIn("kernel_state_removed", completed)
+                self.assertEqual(
+                    methods,
+                    ["status", "system.remove", "status", "status"],
+                )
+                wait.assert_called_once_with(uninstall.CLEANUP_IDLE_POLL_SECONDS)
+                self.assertEqual(bootstrap.calls, ["remove", "purge"])
+                self.assertIn("kernel_state_removed", completed)
 
     def test_protocol_sixteen_refuses_to_remove_userspace_after_failed_job(self) -> None:
         bootstrap = FakeBootstrap(Path("/plugin"))

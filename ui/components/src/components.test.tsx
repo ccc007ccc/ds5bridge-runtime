@@ -99,6 +99,7 @@ function bridgeFixture(): Bridge {
     setDeveloperMode: vi.fn(),
     installKernel: vi.fn(),
     buildKernel: vi.fn(),
+    updateKernel: vi.fn(),
     loadKernel: vi.fn(),
     unloadKernel: vi.fn(),
     removeKernel: vi.fn(),

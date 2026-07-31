@@ -220,6 +220,26 @@ describe("client", () => {
     });
   });
 
+  it("submits module replacement as one source-qualified daemon job", async () => {
+    const { client, transport } = await started();
+    const updating = client.updateKernel("local");
+    await Promise.resolve();
+    expect(JSON.parse(transport.sent[2] ?? "{}")).toMatchObject({
+      method: "system.update",
+      params: { source: "local" },
+    });
+    transport.deliver({
+      version: PROTOCOL_VERSION,
+      id: transport.idOf(2),
+      result: { job_id: 9, accepted: true, snapshot_revision: 20 },
+    });
+    await expect(updating).resolves.toEqual({
+      job_id: 9,
+      accepted: true,
+      snapshot_revision: 20,
+    });
+  });
+
   it("routes events by whether they carry an id", async () => {
     const rates: number[] = [];
     const statuses: Status[] = [];
@@ -519,6 +539,32 @@ describe("reconnection", () => {
     await replacing;
 
     opened[0]!.hangUp("old reader finally exited");
+    expect(client.state.kind).toBe("connected");
+    expect(opened[1]!.closed).toBe(false);
+    client.stop();
+  });
+
+  it("force-replaces a transport that still looks connected after a daemon update", async () => {
+    const opened: FakeTransport[] = [];
+    const client = new BridgeClient(async () => {
+      const transport = new FakeTransport();
+      opened.push(transport);
+      return transport;
+    });
+
+    const starting = client.start();
+    for (let spin = 0; spin < 20 && opened.length < 1; spin += 1) await Promise.resolve();
+    await answerAll(opened[0]!, {}, { state: "available" });
+    await starting;
+    expect(client.state.kind).toBe("connected");
+
+    client.reconnectNow();
+    for (let spin = 0; spin < 20 && opened.length < 2; spin += 1) await Promise.resolve();
+    expect(opened[0]!.closed).toBe(true);
+    await answerAll(opened[1]!, {}, { state: "available" });
+    for (let spin = 0; spin < 20 && client.state.kind !== "connected"; spin += 1) {
+      await Promise.resolve();
+    }
     expect(client.state.kind).toBe("connected");
     expect(opened[1]!.closed).toBe(false);
     client.stop();

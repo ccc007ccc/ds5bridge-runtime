@@ -40,7 +40,7 @@ MAX_SOURCE_SIZE = 512 * 1024
 CONTROL_TIMEOUT_SECONDS = 300.0
 CLEANUP_IDLE_TIMEOUT_SECONDS = 2 * 60 * 60.0
 CLEANUP_IDLE_POLL_SECONDS = 5.0
-SUPPORTED_PROTOCOLS = {13, 14, 15, 16}
+SUPPORTED_PROTOCOLS = {13, 14, 15, 16, 17}
 FIXED_METHODS = {"status", "system.remove", "system.unload"}
 TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 JOB_RE = re.compile(r"job-([0-9a-f]{64})[.]pyz")
@@ -179,7 +179,7 @@ def _job_running(status: dict[str, object]) -> bool:
     return isinstance(job, dict) and job.get("state") == "running"
 
 
-def _wait_for_protocol16_remove(
+def _wait_for_background_remove(
     receipt: dict[str, object],
     request: ControlRequest,
     continue_if: ContinueCheck,
@@ -188,7 +188,7 @@ def _wait_for_protocol16_remove(
     protocol = receipt.pop("_protocol_version", None)
     job_id = receipt.get("job_id")
     if (
-        protocol != 16
+        protocol not in {16, 17}
         or receipt.get("accepted") is not True
         or type(job_id) is not int
         or job_id <= 0
@@ -198,7 +198,7 @@ def _wait_for_protocol16_remove(
     while True:
         _require_continuation(continue_if)
         status = request("status")
-        if status.pop("_protocol_version", None) != 16:
+        if status.pop("_protocol_version", None) != protocol:
             raise UninstallError("daemon protocol changed while removing modules")
         system = status.get("system")
         job = system.get("job") if isinstance(system, dict) else None
@@ -267,10 +267,10 @@ def cleanup_installation(
                 time.sleep(CLEANUP_IDLE_POLL_SECONDS)
                 continue
             try:
-                if protocol == 16:
+                if protocol in {16, 17}:
                     _require_continuation(continue_if)
                     receipt = request("system.remove")
-                    _wait_for_protocol16_remove(
+                    _wait_for_background_remove(
                         receipt, request, continue_if, deadline
                     )
                     completed.append("kernel_state_removed")

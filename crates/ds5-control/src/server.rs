@@ -1039,6 +1039,42 @@ fn handle(
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
+        "system.update" => {
+            let Some(source) = request
+                .params
+                .get("source")
+                .and_then(|value| value.as_str())
+            else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "system.update requires source local or network",
+                    ))
+                });
+            };
+            let result = match source {
+                "local" => lifecycle.start_update_local(Arc::clone(supervisor)),
+                "network" => lifecycle.start_update_prebuilt(Arc::clone(supervisor)),
+                _ => {
+                    return id.map(|id| {
+                        encode(&Response::failed(
+                            id,
+                            "bad_request",
+                            "system.update requires source local or network",
+                        ))
+                    });
+                }
+            };
+            match result {
+                Ok(receipt) => serde_json::to_value(receipt)
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    }),
+                Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+            }
+        }
         "system.unload" => match lifecycle.start_unload_kernel(Arc::clone(supervisor)) {
             Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
@@ -1449,6 +1485,11 @@ mod tests {
         assert_eq!(install["error"]["code"], "release_key_not_configured");
         let build = request(r#"{"id":7,"method":"system.build_local"}"#);
         assert_eq!(build["error"]["code"], "release_key_not_configured");
+        let update = request(r#"{"id":8,"method":"system.update","params":{"source":"local"}}"#);
+        assert_eq!(update["error"]["code"], "release_key_not_configured");
+        let invalid_update =
+            request(r#"{"id":9,"method":"system.update","params":{"source":"mirror"}}"#);
+        assert_eq!(invalid_update["error"]["code"], "bad_request");
 
         let invalid =
             request(r#"{"id":2,"method":"system.load_policy","params":{"policy":"sometimes"}}"#);

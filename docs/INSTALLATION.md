@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current `v0.1.5` release is a Stage 7 test candidate. Its off-by-default
+The current `v0.1.6` release is a Stage 7 test candidate. Its off-by-default
 developer mode lets that candidate use the normal install, local-build,
 validation, and load path. Production mode still accepts only Stage 8 or later.
 
@@ -17,7 +17,7 @@ validation, and load path. Production mode still accepts only Stage 8 or later.
 
 1. Download `ds5bridge-decky-VERSION.zip` from the release assets.
 2. Install the exact ZIP through Decky Loader's local/manual plugin flow.
-3. Open **DS5 Bridge**; Overview presents **Install DS5Bridge**.
+3. Open **DS5 Bridge**; Overview presents **Install background components**.
 4. Installation verifies the bundled manifest, hashes, owners and modes, copies
    one immutable userspace version below `/var/lib/ds5bridge/versions` and
    atomically publishes the owned systemd, Bluetooth and WirePlumber
@@ -25,11 +25,11 @@ validation, and load path. Production mode still accepts only Stage 8 or later.
    for its control socket.
 
 Install does not restart Bluetooth or WirePlumber and does not load a module.
-If the management daemon later stops, **Restore DS5Bridge** starts only that
+If the management daemon later stops, **Restore management service** starts only that
 service; it does not interrupt Bluetooth.
 
 If a release is still recorded but one of its fixed system files or enablement
-links is missing or no longer matches, Overview shows **Repair DS5Bridge**
+links is missing or no longer matches, Overview shows **Repair background components**
 instead of pretending this is a first install. Repair stops an old bridge and
 daemon when necessary, republishes the verified integration, starts the daemon
 again and returns setup to pending. It still does not restart Bluetooth or
@@ -79,13 +79,19 @@ management page.
 
 ## SteamOS kernel modules
 
-Overview shows the current module phase and opens the Kernel Modules page. That
-page exposes two preparation sources directly, without a detached modal:
+Overview shows the current module phase and opens the Kernel Modules page.
+Clicking **Install modules** or **Update modules** expands two sources in place,
+without a detached modal:
 
 - **Build and install locally** performs two rootless-Podman builds for the
   complete current `uname -r`;
 - **Network download** is selectable only when the index has an exact
   architecture and complete-kernel-release match.
+
+For an existing bundle, one daemon-owned task preflights the selected source,
+stops and unloads the old modules, removes their managed data, then builds or
+downloads, validates, and installs the replacement. The UI does not chain a
+delete request to a second task, and nothing is deleted before source choice.
 
 **Stop modules** stops bridging and unloads modules while retaining files.
 **Delete modules** stops and unloads automatically, then schema-aware cleans

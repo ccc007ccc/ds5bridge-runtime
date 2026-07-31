@@ -26,6 +26,7 @@ import {
   type LoadPolicy,
   type LifecycleJobKind,
   type LifecycleJobReceipt,
+  type ModuleUpdateSource,
   type MicrophoneSource,
   type SettingsScope,
 } from "@ds5bridge/core";
@@ -56,6 +57,7 @@ export interface Bridge {
   setDeveloperMode: (enabled: boolean) => Promise<CommandResult<Status>>;
   installKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
   buildKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
+  updateKernel: (source: ModuleUpdateSource) => Promise<CommandResult<LifecycleJobReceipt>>;
   loadKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
   unloadKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
   removeKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
@@ -509,6 +511,13 @@ export function useBridge(
     () => runLifecycleCommand("build_local", (client) => client.buildKernel()),
     [runLifecycleCommand],
   );
+  const updateKernel = useCallback(
+    (source: ModuleUpdateSource) => runLifecycleCommand(
+      source === "local" ? "update_local" : "update_prebuilt",
+      (client) => client.updateKernel(source),
+    ),
+    [runLifecycleCommand],
+  );
   const loadKernel = useCallback(
     () => runLifecycleCommand("load_selected", (client) => client.loadKernel()),
     [runLifecycleCommand],
@@ -545,6 +554,7 @@ export function useBridge(
     setDeveloperMode,
     installKernel,
     buildKernel,
+    updateKernel,
     loadKernel,
     unloadKernel,
     removeKernel,

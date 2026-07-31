@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 16;
+export const PROTOCOL_VERSION = 17;
 
 export type BridgeState =
   | "no_controller"
@@ -33,6 +33,7 @@ export interface Status {
 }
 
 export type LoadPolicy = "startup" | "controller" | "manual";
+export type ModuleUpdateSource = "local" | "network";
 export type SettingsScope = "input" | "audio" | "system";
 export type LifecycleState =
   | "probe_failed"
@@ -117,6 +118,8 @@ export type LifecycleJobKind =
   | "refresh_releases"
   | "install_prebuilt"
   | "build_local"
+  | "update_prebuilt"
+  | "update_local"
   | "load_selected"
   | "load_last_known_good"
   | "unload"
@@ -272,6 +275,8 @@ export interface LifecycleActions {
   refresh_releases: ActionCapability;
   install_prebuilt: ActionCapability;
   build_local: ActionCapability;
+  update_prebuilt: ActionCapability;
+  update_local: ActionCapability;
   load: ActionCapability;
   unload: ActionCapability;
   remove: ActionCapability;
@@ -321,6 +326,8 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
     refresh_releases: UNAVAILABLE_ACTION,
     install_prebuilt: UNAVAILABLE_ACTION,
     build_local: UNAVAILABLE_ACTION,
+    update_prebuilt: UNAVAILABLE_ACTION,
+    update_local: UNAVAILABLE_ACTION,
     load: UNAVAILABLE_ACTION,
     unload: UNAVAILABLE_ACTION,
     remove: UNAVAILABLE_ACTION,
