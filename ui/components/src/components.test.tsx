@@ -97,6 +97,7 @@ function bridgeFixture(): Bridge {
     refreshPlatform: vi.fn(),
     refreshSystem: vi.fn(),
     setLoadPolicy: vi.fn(),
+    setDeveloperMode: vi.fn(),
     installKernel: vi.fn(),
     buildKernel: vi.fn(),
     loadKernel: vi.fn(),
@@ -542,6 +543,36 @@ describe("kernel lifecycle controls", () => {
     expect(screen.getByText(/不会自动接管/)).toBeTruthy();
     expect(screen.getByRole("radio", { name: "连接手柄时" })).toBeTruthy();
     expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
+  });
+
+  it("confirms the same persistent developer mode in the desktop shell", () => {
+    const change = vi.fn();
+    const candidate = {
+      ...system,
+      actions: {
+        ...system.actions,
+        set_developer_mode: { available: true },
+      },
+    };
+    render(
+      <SystemSection
+        system={candidate}
+        onRefresh={() => {}}
+        onLoadPolicy={() => {}}
+        onDeveloperMode={change}
+        onInstall={() => {}}
+        onBuild={() => {}}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("system-developer-mode"));
+    expect(screen.getByTestId("system-confirm-developer")).toBeTruthy();
+    expect(screen.getByText(/extreme case trigger a kernel fault/i)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("system-confirm-developer-accept"));
+    expect(change).toHaveBeenCalledWith(true);
   });
 
   it("does not offer install, build, or load over an unowned runtime", () => {

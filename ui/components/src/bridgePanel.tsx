@@ -392,6 +392,7 @@ export function BridgePanel({
             busy={controlsDisabled}
             onRefresh={bridge.refreshSystem}
             onLoadPolicy={bridge.setLoadPolicy}
+            onDeveloperMode={bridge.setDeveloperMode}
             onInstall={bridge.installKernel}
             onBuild={bridge.buildKernel}
             onLoad={bridge.loadKernel}

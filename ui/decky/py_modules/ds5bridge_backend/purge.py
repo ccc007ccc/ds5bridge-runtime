@@ -27,7 +27,7 @@ from typing import Callable, Iterable
 PRODUCT = "ds5bridge"
 PAYLOAD_MANIFEST_SCHEMA = 1
 SETTINGS_VERSIONS = {1, 2}
-LIFECYCLE_SCHEMA = 1
+LIFECYCLE_SCHEMAS = {1, 2}
 INTEGRATION_ACTIVATION_SCHEMA = 1
 INTEGRATION_READINESS_SCHEMA = 1
 KERNEL_STATE_SCHEMA = 5
@@ -487,12 +487,24 @@ def _validate_settings(value: object) -> None:
 
 
 def _validate_lifecycle(value: object) -> None:
-    settings = _require_keys(value, {"schema", "load_policy"}, "lifecycle.json")
+    if not isinstance(value, dict):
+        raise PurgeError("lifecycle.json has missing or unknown fields")
+    schema = value.get("schema")
+    if not _is_int(schema) or schema not in LIFECYCLE_SCHEMAS:
+        raise PurgeError("unsupported lifecycle.json schema or policy")
+    expected = (
+        {"schema", "load_policy"}
+        if schema == 1
+        else {"schema", "load_policy", "developer_mode"}
+    )
+    settings = _require_keys(value, expected, "lifecycle.json")
     if (
-        not _is_int(settings["schema"])
-        or settings["schema"] != LIFECYCLE_SCHEMA
-        or not isinstance(settings["load_policy"], str)
+        not isinstance(settings["load_policy"], str)
         or settings["load_policy"] not in {"startup", "controller", "manual"}
+        or (
+            settings["schema"] == 2
+            and type(settings["developer_mode"]) is not bool
+        )
     ):
         raise PurgeError("unsupported lifecycle.json schema or policy")
 

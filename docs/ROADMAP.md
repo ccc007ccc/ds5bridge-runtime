@@ -49,8 +49,10 @@ backend. It does not list abandoned fallback implementations.
 5. Promote the exact architecture + full kernel release into a newer
    checksum-bound stable index; strict signing remains an optional policy.
 
-Until this closes, public installers must keep module installation and bridge
-startup blocked.
+Until this closes, default production mode must keep Stage 7 module installation
+and bridge startup blocked. Only an explicitly enabled and continuously marked
+developer mode may lower the minimum product stage to 7 for the qualification
+work below; no other compatibility or integrity check is relaxed.
 
 ## Gate 2: fresh SteamOS installation
 
@@ -67,8 +69,8 @@ or retained state:
    only after module load, then reconnect the controller;
 6. use the controller, then test Stop and the schema-aware **Delete modules**
    transaction;
-7. verify Decky Loader removes only the plugin directory and define a safe
-   userspace-integration removal path that cannot also run during plugin update;
+7. verify the cancellable delayed Decky cleanup: replacement startup preserves
+   host integration, while a true removal deletes only verified owned state;
 8. prove the final host state equals the baseline except for kernel taint that
    can clear only at reboot.
 

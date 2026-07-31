@@ -55,7 +55,7 @@ mkdirSync(staging, { recursive: true });
 cpSync(join(root, "dist"), join(staging, "dist"), { recursive: true });
 const backendPackage = join(staging, "py_modules", "ds5bridge_backend");
 mkdirSync(backendPackage, { recursive: true });
-for (const file of ["__init__.py", "bootstrap.py", "purge.py"]) {
+for (const file of ["__init__.py", "bootstrap.py", "purge.py", "uninstall.py"]) {
   cpSync(join(root, "py_modules", "ds5bridge_backend", file), join(backendPackage, file));
 }
 for (const file of ["main.py", "plugin.json", "package.json"]) {

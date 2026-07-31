@@ -1453,6 +1453,59 @@ class Bootstrap:
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
             return self._status_with_payload(payload.manifest)
 
+    def cleanup_status(
+        self, runner: SystemRunner | None = None
+    ) -> dict[str, object]:
+        """Inspect only the verified installed tree for deferred uninstall.
+
+        Decky Loader removes the plugin directory immediately after the backend
+        uninstall hook returns.  A deferred cleanup job therefore cannot use
+        the packaged payload as its trust anchor.  The immutable installed
+        release, fixed integration paths and schema-aware retained-state
+        validator remain available and are independently verified here.
+        """
+
+        runner = runner or self._runner()
+        current = self._current_release()
+        configured = current is not None and self._stable_files_match(current)
+        return {
+            "installed": configured,
+            "daemon_running": runner.daemon_running(self.layout.runtime_socket),
+            "runtime_residue": list(_runtime_residue(self.layout)),
+            "integration_residue": list(_integration_residue(self.layout)),
+            "retained_state": _path_present(self.layout.state_root),
+        }
+
+    def start_daemon_for_uninstall(self) -> dict[str, object]:
+        """Start only an already verified installation for owned cleanup."""
+
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        try:
+            self.layout.state_root.lstat()
+        except FileNotFoundError as error:
+            raise BootstrapError("the DS5Bridge system service is not installed") from error
+        _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
+        lock_fd = self._install_lock()
+        try:
+            current = self._current_release()
+            if current is None or not self._stable_files_match(current):
+                raise BootstrapError(
+                    "the DS5Bridge system installation is incomplete or disabled"
+                )
+            runner = self._runner()
+            if not runner.daemon_running(self.layout.runtime_socket):
+                runner.start_daemon()
+                self._wait_for_daemon(
+                    runner,
+                    True,
+                    "the daemon did not publish its control socket for uninstall cleanup",
+                )
+            return self.cleanup_status(runner)
+        finally:
+            os.close(lock_fd)
+
     def start(self) -> dict[str, object]:
         """Start only the installed management daemon."""
 
@@ -1600,117 +1653,132 @@ class Bootstrap:
             raise BootstrapError("the Decky bootstrap requires root")
 
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
+            return self._remove_integration(payload.manifest)
+
+    def remove_for_uninstall(self) -> dict[str, object]:
+        """Remove verified integration after Loader has deleted the plugin."""
+
+        return self._remove_integration(None)
+
+    def _remove_integration(
+        self, packaged: PayloadManifest | None
+    ) -> dict[str, object]:
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        try:
+            self.layout.state_root.lstat()
+        except FileNotFoundError as error:
+            raise BootstrapError("the DS5Bridge system service is not installed") from error
+        _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
+        desktop_uid = self._desktop_uid()
+        lock_fd = self._install_lock()
+        try:
+            current = self._current_release()
+            if current is None or not self._stable_files_match(current):
+                raise BootstrapError(
+                    "the DS5Bridge system installation is incomplete or disabled"
+                )
+            residue = _runtime_residue(self.layout)
+            if residue:
+                raise BootstrapError(
+                    "stop the bridge and unload the owned kernel bundle before removal: "
+                    + ", ".join(residue)
+                )
+
+            snapshots = [
+                _snapshot_managed_file(target, self.owner, mode)
+                for _source, target, mode in self._stable_sources(current)
+            ]
+            wants_snapshot = _snapshot_link(
+                self.layout.service_wants_link,
+                "../ds5bridge.service",
+                self.owner,
+            )
+            runner = self._runner()
+            daemon_was_running = runner.daemon_running(self.layout.runtime_socket)
+            daemon_stopped = False
+            mutated = False
+            services_touched = False
             try:
-                self.layout.state_root.lstat()
-            except FileNotFoundError as error:
-                raise BootstrapError("the DS5Bridge system service is not installed") from error
-            _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
-            desktop_uid = self._desktop_uid()
-            lock_fd = self._install_lock()
-            try:
-                current = self._current_release()
-                if current is None or not self._stable_files_match(current):
-                    raise BootstrapError(
-                        "the DS5Bridge system installation is incomplete or disabled"
-                    )
+                runner.stop_daemon()
+                self._wait_for_daemon(
+                    runner,
+                    False,
+                    "the daemon did not stop before the removal timeout",
+                )
+                daemon_stopped = True
+
                 residue = _runtime_residue(self.layout)
                 if residue:
                     raise BootstrapError(
-                        "stop the bridge and unload the owned kernel bundle before removal: "
+                        "project runtime objects remained after stopping the daemon: "
                         + ", ".join(residue)
                     )
+                _remove_stale_runtime(self.layout, self.owner)
 
-                snapshots = [
-                    _snapshot_managed_file(target, self.owner, mode)
-                    for _source, target, mode in self._stable_sources(current)
-                ]
-                wants_snapshot = _snapshot_link(
-                    self.layout.service_wants_link,
+                mutated = True
+                _remove_link_snapshot(
+                    wants_snapshot,
                     "../ds5bridge.service",
                     self.owner,
                 )
-                runner = self._runner()
-                daemon_was_running = runner.daemon_running(self.layout.runtime_socket)
-                daemon_stopped = False
-                mutated = False
-                services_touched = False
-                try:
-                    runner.stop_daemon()
-                    self._wait_for_daemon(
-                        runner,
-                        False,
-                        "the daemon did not stop before the removal timeout",
-                    )
-                    daemon_stopped = True
-
-                    residue = _runtime_residue(self.layout)
-                    if residue:
-                        raise BootstrapError(
-                            "project runtime objects remained after stopping the daemon: "
-                            + ", ".join(residue)
+                for snapshot in snapshots:
+                    _remove_managed_snapshot(snapshot, self.owner)
+                runner.daemon_reload()
+                services_touched = True
+                runner.restart_wireplumber(desktop_uid)
+                runner.restart_bluetooth()
+            except Exception as primary:
+                failures: list[str] = []
+                if mutated:
+                    failures.extend(_restore_removed_files(snapshots, self.owner))
+                    try:
+                        _restore_link_snapshot(
+                            wants_snapshot,
+                            "../ds5bridge.service",
+                            self.owner,
                         )
-                    _remove_stale_runtime(self.layout, self.owner)
-
-                    mutated = True
-                    _remove_link_snapshot(
-                        wants_snapshot,
-                        "../ds5bridge.service",
-                        self.owner,
-                    )
-                    for snapshot in snapshots:
-                        _remove_managed_snapshot(snapshot, self.owner)
-                    runner.daemon_reload()
-                    services_touched = True
-                    runner.restart_wireplumber(desktop_uid)
-                    runner.restart_bluetooth()
-                except Exception as primary:
-                    failures: list[str] = []
-                    if mutated:
-                        failures.extend(
-                            _restore_removed_files(snapshots, self.owner)
-                        )
-                        try:
-                            _restore_link_snapshot(
-                                wants_snapshot,
-                                "../ds5bridge.service",
-                                self.owner,
-                            )
-                        except Exception as error:
-                            failures.append(f"restore service enablement: {error}")
-                        try:
-                            runner.daemon_reload()
-                        except Exception as error:
-                            failures.append(f"reload restored systemd state: {error}")
-                    if services_touched:
-                        try:
-                            runner.restart_wireplumber(desktop_uid)
-                            runner.restart_bluetooth()
-                        except Exception as error:
-                            failures.append(f"restart restored integration services: {error}")
-                    if daemon_stopped and daemon_was_running:
-                        try:
-                            runner.start_daemon()
-                        except Exception as error:
-                            failures.append(f"restart restored daemon service: {error}")
-                    detail = (
-                        f"; rollback also failed: {'; '.join(failures)}"
-                        if failures
-                        else ""
-                    )
-                    raise BootstrapError(
-                        f"bootstrap removal failed: {primary}{detail}"
-                    ) from primary
-
-                result = self._status_with_payload(payload.manifest, runner)
-                result.update(
-                    {
-                        "removed": True,
-                        "retained_state": True,
-                    }
+                    except Exception as error:
+                        failures.append(f"restore service enablement: {error}")
+                    try:
+                        runner.daemon_reload()
+                    except Exception as error:
+                        failures.append(f"reload restored systemd state: {error}")
+                if services_touched:
+                    try:
+                        runner.restart_wireplumber(desktop_uid)
+                        runner.restart_bluetooth()
+                    except Exception as error:
+                        failures.append(f"restart restored integration services: {error}")
+                if daemon_stopped and daemon_was_running:
+                    try:
+                        runner.start_daemon()
+                    except Exception as error:
+                        failures.append(f"restart restored daemon service: {error}")
+                detail = (
+                    f"; rollback also failed: {'; '.join(failures)}"
+                    if failures
+                    else ""
                 )
-                return result
-            finally:
-                os.close(lock_fd)
+                raise BootstrapError(
+                    f"bootstrap removal failed: {primary}{detail}"
+                ) from primary
+
+            result = (
+                self._status_with_payload(packaged, runner)
+                if packaged is not None
+                else self.cleanup_status(runner)
+            )
+            result.update(
+                {
+                    "removed": True,
+                    "retained_state": True,
+                }
+            )
+            return result
+        finally:
+            os.close(lock_fd)
 
     def purge(self) -> dict[str, object]:
         """Delete only a completely validated retained-state tree."""
@@ -1719,52 +1787,63 @@ class Bootstrap:
             raise BootstrapError("the Decky bootstrap requires root")
 
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
-            try:
-                self.layout.state_root.lstat()
-            except FileNotFoundError as error:
-                raise BootstrapError("there is no retained DS5Bridge state to purge") from error
-            _validate_safe_directory(self.layout.state_root, self.owner)
-            lock_fd = self._install_lock()
-            try:
-                integration = _integration_residue(self.layout)
-                if integration:
-                    raise BootstrapError(
-                        "remove DS5Bridge system integration before purge: "
-                        + ", ".join(integration)
-                    )
-                runner = self._runner()
-                if runner.daemon_running(self.layout.runtime_socket):
-                    raise BootstrapError("stop the DS5Bridge daemon before purge")
-                residue = _runtime_residue(self.layout)
-                if residue:
-                    raise BootstrapError(
-                        "unload the owned kernel bundle before purge: "
-                        + ", ".join(residue)
-                    )
-                try:
-                    plan = state_purge.inspect_state(
-                        self.layout.state_root, self.owner
-                    )
-                    if plan is None:
-                        raise BootstrapError(
-                            "there is no retained DS5Bridge state to purge"
-                        )
-                    removed_categories = state_purge.execute_plan(plan)
-                except state_purge.PurgeError as error:
-                    raise BootstrapError(f"retained-state purge refused: {error}") from error
+            return self._purge_state(payload.manifest)
 
-                result = self._status_with_payload(payload.manifest, runner)
-                result.update(
-                    {
-                        "purged": True,
-                        "retained_state": False,
-                        "retained_data": [],
-                        "purged_data": list(removed_categories),
-                    }
+    def purge_for_uninstall(self) -> dict[str, object]:
+        """Purge schema-validated state without the removed plugin payload."""
+
+        return self._purge_state(None)
+
+    def _purge_state(self, packaged: PayloadManifest | None) -> dict[str, object]:
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        try:
+            self.layout.state_root.lstat()
+        except FileNotFoundError as error:
+            raise BootstrapError("there is no retained DS5Bridge state to purge") from error
+        _validate_safe_directory(self.layout.state_root, self.owner)
+        lock_fd = self._install_lock()
+        try:
+            integration = _integration_residue(self.layout)
+            if integration:
+                raise BootstrapError(
+                    "remove DS5Bridge system integration before purge: "
+                    + ", ".join(integration)
                 )
-                return result
-            finally:
-                os.close(lock_fd)
+            runner = self._runner()
+            if runner.daemon_running(self.layout.runtime_socket):
+                raise BootstrapError("stop the DS5Bridge daemon before purge")
+            residue = _runtime_residue(self.layout)
+            if residue:
+                raise BootstrapError(
+                    "unload the owned kernel bundle before purge: "
+                    + ", ".join(residue)
+                )
+            try:
+                plan = state_purge.inspect_state(self.layout.state_root, self.owner)
+                if plan is None:
+                    raise BootstrapError("there is no retained DS5Bridge state to purge")
+                removed_categories = state_purge.execute_plan(plan)
+            except state_purge.PurgeError as error:
+                raise BootstrapError(f"retained-state purge refused: {error}") from error
+
+            result = (
+                self._status_with_payload(packaged, runner)
+                if packaged is not None
+                else self.cleanup_status(runner)
+            )
+            result.update(
+                {
+                    "purged": True,
+                    "retained_state": False,
+                    "retained_data": [],
+                    "purged_data": list(removed_categories),
+                }
+            )
+            return result
+        finally:
+            os.close(lock_fd)
 
     def _prepare_directories(self) -> None:
         _validate_safe_directory(self.layout.state_parent, self.owner)

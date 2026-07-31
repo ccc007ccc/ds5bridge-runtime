@@ -8,8 +8,9 @@
 Debian/Ubuntu、Fedora/RPM 和 Arch 包只通过了可复现构建、结构与 maintainer
 script 测试；没有在这些发行版上安装或运行，不能据此宣称支持。
 
-当前公开 `v0.1.3` 是安装器预览版。可以测试安装，但在产品 Stage 8 内核
-bundle 发布前，桥接会按设计保持不可用。
+当前公开 `v0.1.3` 是安装器预览版。`v0.1.4` 开始提供默认关闭的开发者模式，
+用于在普通安装、本地构建、校验和加载路径中测试产品 Stage 7 候选内核。正式
+模式仍只接受 Stage 8 或更高版本。
 
 ## SteamOS 与 Decky
 
@@ -42,13 +43,21 @@ daemon 再按加载策略自动桥接。无论手动还是自动桥接，daemon 
 systemd、Bluetooth 和 WirePlumber 文件与当前不可变版本逐项比较；集成损坏时会
 失败关闭，直到完成修复。
 
+参与 Stage 7 资格测试时，先进入**内核模块 → 开发者模式**，阅读风险说明并明确
+确认。开启后 daemon 会持久记录该选择，把产品最低阶段从 8 调整为 7；ABI、完整
+内核版本、headers 身份、hash、ELF、依赖、vermagic 和双构建一致性检查均不改变。
+开发者模式开启时，概览、安装弹窗、模块页和诊断都会持续显示。关闭前必须先使用
+**删除模块**清除已加载模块、候选缓存和本地构建数据，避免把 Stage 7 运行状态变成
+正式模式无法管理的残留。
+
 Decky Loader 因 `plugin.json` 中受审查的 `root` flag 和 API version，以 root
 运行本插件 backend。但长期 daemon 仍是独立 systemd 服务：Decky 更新和删除
-插件都会终止 backend。Loader 替换已安装版本时也会调用 backend 卸载 hook，
-因此 DS5Bridge 不在该 hook 中删除持久宿主状态。需要移除模块文件和构建状态时，
-先使用“删除模块”，再从 Decky Loader 插件管理页删除插件。插件界面不提供
-“卸载插件”按钮。Loader 官方也明确只删除插件文件；从 Loader 删除插件不会暗中
-移除已经安装到宿主的 DS5Bridge 用户态服务。
+插件都会终止 backend，并调用同一个 backend 卸载 hook。因此 DS5Bridge 不在 hook
+内立即删除，而是安排一个延迟、root 所有的固定清理任务：升级时，新版本启动会取消
+任务；宽限期内插件目录没有恢复时，任务才请求受验证 daemon 删除其拥有的模块状态，
+再移除固定 systemd、Bluetooth、WirePlumber 集成，并只清理通过 schema 验证的
+DS5Bridge 状态。遇到外来或无法证明安全的状态会拒绝并写入 journal，不会强删。
+插件界面不提供“卸载插件”按钮，用户只需从 Decky Loader 插件管理页卸载。
 
 ## SteamOS 内核模块
 
@@ -59,7 +68,8 @@ Decky Loader 因 `plugin.json` 中受审查的 `root` flag 和 API version，以
 
 模块页的 **停止模块** 会停止桥接并卸载模块，但保留文件。**删除模块** 会自动停止
 和卸载，再 schema-aware 清除模块文件、缓存、下载、本地构建和模块管理状态；它不
-删除 Decky 插件，也不删除普通用户设置。插件本体始终由 Decky Loader 卸载。
+删除 Decky 插件，也不删除普通用户设置。插件本体始终由 Decky Loader 卸载；只有
+真卸载完成后的延迟任务会做更完整的宿主清理，插件升级不会触发该清理。
 
 ## 普通 Linux 包
 
@@ -109,9 +119,9 @@ Secure Boot 的内核模块签名与可选 Minisign metadata 认证是两层问�
 模块。DS5Bridge 不关闭 Secure Boot、lockdown 或 signature enforcement。
 在项目具备完整的私钥提供、enrollment 与签名验证流程前，界面不会提供一个虚假的
 “签名模块”开关；单独布尔值不能让模块变成宿主信任的产物。当前公开内核源码仍
-声明产品 Stage 7，因此 Stage 8 用户态合同会在**验证内核源码**阶段立即拒绝，
-不会再准备 Podman 镜像或执行两次编译；未来可接受源码构建出的 manifest 仍会
-再次经过同一 Stage 门禁。
+声明产品 Stage 7。正式模式会在**验证内核源码**阶段立即拒绝，不会再准备 Podman
+镜像或执行两次编译；用户明确开启开发者模式后，同一源码可继续进入正常的两次构建、
+缓存验证和加载路径。开发者模式只改变产品最低阶段，不会把 Stage 7 写成 Stage 8。
 
 ## 普通 Linux 包 Remove
 

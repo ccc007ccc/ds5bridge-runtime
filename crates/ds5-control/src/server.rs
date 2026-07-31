@@ -997,6 +997,29 @@ fn handle(
                 Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
             }
         }
+        "system.developer_mode" => {
+            let Some(enabled) = request
+                .params
+                .get("enabled")
+                .and_then(|value| value.as_bool())
+            else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "system.developer_mode requires a boolean enabled value",
+                    ))
+                });
+            };
+            match lifecycle.set_developer_mode(enabled) {
+                Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    }),
+                Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+            }
+        }
         "system.load" => match lifecycle.load_kernel(CandidateSource::Selected) {
             Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
@@ -1400,6 +1423,11 @@ mod tests {
         let status = request(r#"{"id":1,"method":"status"}"#);
         assert_eq!(status["version"], crate::PROTOCOL_VERSION);
         assert_eq!(status["result"]["system"]["load_policy"], "startup");
+        assert_eq!(status["result"]["system"]["developer_mode"], false);
+        assert_eq!(
+            status["result"]["system"]["minimum_implementation_stage"],
+            8
+        );
         assert!(status["result"]["system"]["candidates"]["selected"]["state"].is_string());
         assert_eq!(
             status["result"]["system"]["release"]["state"],
@@ -1434,12 +1462,26 @@ mod tests {
         let changed =
             request(r#"{"id":3,"method":"system.load_policy","params":{"policy":"controller"}}"#);
         assert_eq!(changed["result"]["system"]["load_policy"], "controller");
+
+        let invalid_developer =
+            request(r#"{"id":8,"method":"system.developer_mode","params":{"enabled":"yes"}}"#);
+        assert_eq!(invalid_developer["error"]["code"], "bad_request");
+        let developer =
+            request(r#"{"id":9,"method":"system.developer_mode","params":{"enabled":true}}"#);
+        assert_eq!(developer["result"]["system"]["developer_mode"], true);
         assert_eq!(
-            Lifecycle::open_unconfigured_for_test(settings_path)
+            developer["result"]["system"]["minimum_implementation_stage"],
+            7
+        );
+        assert_eq!(
+            Lifecycle::open_unconfigured_for_test(&settings_path)
                 .unwrap()
                 .load_policy(),
             LoadPolicy::Controller
         );
+        assert!(Lifecycle::open_unconfigured_for_test(settings_path)
+            .unwrap()
+            .developer_mode());
     }
 
     struct Harness {

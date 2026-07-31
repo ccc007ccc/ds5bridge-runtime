@@ -830,6 +830,38 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(result["purge_blocked_reason"], "no_retained_state")
         self.assertFalse(self.fixture.layout.state_root.exists())
 
+    def test_deferred_uninstall_uses_verified_installed_tree_after_plugin_removal(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        runner = Runner()
+        manager = self.fixture.manager(runner)
+        manager.install()
+        shutil.rmtree(self.fixture.package)
+
+        status = manager.cleanup_status()
+        self.assertTrue(status["installed"])
+        self.assertTrue(status["daemon_running"])
+
+        removed = manager.remove_for_uninstall()
+        self.assertTrue(removed["removed"])
+        self.assertFalse(removed["installed"])
+        purged = manager.purge_for_uninstall()
+        self.assertTrue(purged["purged"])
+        self.assertFalse(self.fixture.layout.state_root.exists())
+
+    def test_deferred_uninstall_can_start_only_the_verified_installed_daemon(self) -> None:
+        build_package(self.fixture.package, "0.1.0")
+        runner = Runner()
+        manager = self.fixture.manager(runner)
+        manager.install()
+        runner._daemon_running = False
+        shutil.rmtree(self.fixture.package)
+
+        status = manager.start_daemon_for_uninstall()
+
+        self.assertTrue(status["installed"])
+        self.assertTrue(status["daemon_running"])
+        self.assertEqual(runner.start_calls, 2)
+
     def test_purge_refuses_installed_integration_without_calling_systemctl(self) -> None:
         build_package(self.fixture.package, "0.1.0")
         runner = Runner()
@@ -852,7 +884,7 @@ class BootstrapTests(unittest.TestCase):
         self.fixture.manager().install()
         self.fixture.manager().remove()
         lifecycle = self.fixture.layout.state_root / "lifecycle.json"
-        write_file(lifecycle, b'{"schema":2,"load_policy":"manual"}\n', 0o600)
+        write_file(lifecycle, b'{"schema":3,"load_policy":"manual"}\n', 0o600)
         manager = self.fixture.manager()
 
         status = manager.status()

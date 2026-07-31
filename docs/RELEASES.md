@@ -27,21 +27,22 @@ on Debian/Ubuntu, Fedora/RPM or Arch hosts.
 3. **Install DS5Bridge** verifies and copies the bundled userspace, then starts
    only its management daemon. It does not restart Bluetooth or WirePlumber and
    does not load a kernel module.
-4. **Install modules** then offers a current-kernel local build or an exact
+4. Production mode still requires Stage 8. Qualification testers explicitly
+   enable developer mode on **Kernel Modules**; the daemon changes only the
+   product minimum to 7 while retaining every kernel, ABI, hash, ELF,
+   dependency, vermagic, and double-build check.
+5. **Install modules** then offers a current-kernel local build or an exact
    network download. The current stable index has no matching prebuilt module,
-   and the published local-build source reports Stage 7 while this userspace
-   requires Stage 8. Source verification rejects it before container setup or
-   compilation; the project must publish genuinely accepted Stage 8 source.
-5. Once accepted Stage 8 source or artifacts exist, Overview advances to
-   **Load modules**. After loading, **Complete first-time setup** refreshes the
+   so Stage 7 testers use the local build.
+6. After the build validates, Overview advances to **Load modules**. After
+   loading, **Complete first-time setup** refreshes the
    current SteamOS user's WirePlumber policy and restarts Bluetooth, which
    disconnects every Bluetooth device. Reconnect the DualSense afterward.
-6. Bridge control appears only after userspace, modules and both service
+7. Bridge control appears only after userspace, modules and both service
    integrations are actually ready. These remain distinct actions.
 
-These releases are installer/package Previews, not operational bridge releases.
-They exist so a clean GitHub download, Decky bootstrap, package install and
-removal can be tested without pretending the kernel gate is complete.
+`v0.1.4` is a Stage 7 qualification candidate, not a stable bridge release.
+Developer mode remains visibly marked and never relabels the kernel as Stage 8.
 
 ## Ordinary Linux installation
 

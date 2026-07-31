@@ -462,6 +462,11 @@ function InstallSourceModal({ bridge, close }: { bridge: Bridge; close: () => vo
       strDescription={(
         <div>
           <Notice>{t("system.installSource.description")}</Notice>
+          {system.developer_mode ? (
+            <Notice tone="warn">
+              {t("system.developer.active", { stage: system.minimum_implementation_stage })}
+            </Notice>
+          ) : null}
           {signatureBlocksLoading ? (
             <Notice tone="warn">
               {capabilityReason(system.actions.load.reason)} {t("system.installSource.loadBlockedHint")}
@@ -574,6 +579,11 @@ function Overview({
         kernelOperationRunning={system.job.state === "running"}
       />
       <ConnectionState bridge={bridge} {...(bootstrap ? { bootstrap } : {})} />
+      {system.developer_mode ? (
+        <Notice tone="warn" testId="overview-developer-mode">
+          {t("system.developer.active", { stage: system.minimum_implementation_stage })}
+        </Notice>
+      ) : null}
       {bridge.lastError ? <Notice tone="bad">{bridge.lastError}</Notice> : null}
       {system.job.state !== "idle" ? <JobProgress job={system.job} /> : null}
       {showBridgeSection ? <PageSection title={t("section.bridge")}>
@@ -1094,6 +1104,7 @@ function SystemSummary({ system }: { system: LifecycleStatus }) {
     <Rows rows={[
       [t("system.distribution"), platform ? `${platform.distribution.name}${platform.distribution.version_id ? ` ${platform.distribution.version_id}` : ""}` : t("system.unavailable")],
       [t("system.kernel"), platform?.target.kernel_release ?? t("system.unavailable")],
+      [t("system.developer.acceptedStage"), `Stage ${system.minimum_implementation_stage}+`],
       [t("system.moduleStatus.label"), moduleStatus],
       [t("system.installedSource"), source],
     ]} />
@@ -1224,6 +1235,37 @@ function SystemPage({
           testId="system-load-policy"
         />
       </PageSection>
+      <PageSection title={t("system.developer.title")}>
+        {system.developer_mode ? (
+          <Notice tone="warn" testId="system-developer-warning">
+            {t("system.developer.active", { stage: system.minimum_implementation_stage })}
+          </Notice>
+        ) : null}
+        <div data-testid="system-developer-mode">
+          <ToggleField
+            label={t("system.developer.label")}
+            description={system.developer_mode
+              ? capabilityReason(system.actions.set_developer_mode.reason) ?? t("system.developer.enabledHint")
+              : t("system.developer.disabledHint")}
+            checked={system.developer_mode}
+            disabled={
+              !userspaceReady || operationBusy || !system.actions.set_developer_mode.available
+            }
+            onChange={(enabled) => {
+              if (!enabled) {
+                bridge.setDeveloperMode(false);
+                return;
+              }
+              confirmAction({
+                title: t("system.developer.confirmTitle"),
+                description: t("system.developer.confirm", { stage: 7 }),
+                confirmLabel: t("system.developer.enable"),
+                onConfirm: () => bridge.setDeveloperMode(true),
+              });
+            }}
+          />
+        </div>
+      </PageSection>
       <PageSection title={t("decky.kernelActions")}>
         {userspaceReady ? (
           <KernelActions bridge={bridge} />
@@ -1251,6 +1293,8 @@ function DiagnosticsPage({ bridge, onBack }: { bridge: Bridge; onBack: () => voi
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(PROTOCOL_VERSION)],
     [t("diagnostics.loadPolicy"), system.load_policy],
+    [t("diagnostics.developerMode"), String(system.developer_mode)],
+    [t("diagnostics.minimumStage"), String(system.minimum_implementation_stage)],
     [t("diagnostics.release"), releaseDiagnostic(system.release)],
     [t("diagnostics.moduleOwnership"), system.bundle.ownership.state],
     [t("diagnostics.selectedCandidate"), candidateDiagnostic(system.candidates.selected)],

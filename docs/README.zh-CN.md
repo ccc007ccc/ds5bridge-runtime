@@ -14,6 +14,7 @@
 | [安装](INSTALLATION.zh-CN.md) | Decky/普通 Linux 安装、启动、卸载和清理 |
 | [SteamOS Decky 界面](UI_DESIGN.zh-CN.md) | 页面职责、操作语义、模块生命周期和进度显示 |
 | [开发](DEVELOPMENT.zh-CN.md) | 对 SteamOS 安全的构建、测试和诊断流程 |
+| [Stage 7 SteamOS 资格测试](STAGE7_TESTING.zh-CN.md) | 实机测试步骤、预期结果、失败停止条件和日志模板 |
 | [发布](RELEASES.zh-CN.md) | 下载名称、校验、构建来源和发布范围 |
 | [路线图](ROADMAP.zh-CN.md) | 已验证状态和剩余验收门槛 |
 

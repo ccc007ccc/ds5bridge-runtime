@@ -49,12 +49,12 @@ outside the panel.
 The plugin does not show an “Uninstall plugin” or “View system removal impact”
 action. Users remove the plugin directory from Decky Loader's plugin-management
 page. Current Loader releases use the same backend uninstall hook while
-replacing an installed plugin version, so DS5Bridge must not use that hook to
-delete persistent host state. Loader itself removes plugin files only. Users
-select **Delete modules** when they want the manager-owned module files, cache,
-downloads and build state removed before Loader deletes the plugin directory;
-that transaction does not silently remove the separately installed userspace
-service.
+replacing an installed plugin version, so the hook schedules a delayed cleanup
+instead of deleting host state immediately. A replacement instance cancels it;
+only a true removal deletes owned module state, fixed userspace integration and
+schema-validated retained state. Users select **Delete modules** when they want
+only manager-owned module files, cache, downloads and build state removed for a
+version change or rebuild while keeping the plugin and userspace service.
 
 ### Kernel modules
 
@@ -209,8 +209,9 @@ Implementation follows current Decky Loader and `@decky/ui`:
 
 - Loader uses `Focusable` for plugin focus and cancellation;
 - Loader's plugin-management page owns plugin-directory removal. Because Loader
-  also runs the backend uninstall hook while replacing a plugin version, that
-  hook is not used for persistent cleanup;
+  also runs the backend uninstall hook while replacing a plugin version, the
+  hook schedules cancellable delayed cleanup and a replacement `_main` cancels
+  it;
 - `PanelSection`, `PanelSectionRow`, `Field`, `ToggleField`, `DropdownItem` and
   `SliderField` provide native vertical controls;
 - `ConfirmModal` confirms Bluetooth interruption and data deletion;

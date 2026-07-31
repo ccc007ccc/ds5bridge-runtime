@@ -91,6 +91,15 @@ class PurgeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_current_developer_lifecycle_settings_are_supported_by_uninstall_purge(self) -> None:
+        purge._validate_lifecycle(
+            {"schema": 2, "load_policy": "startup", "developer_mode": True}
+        )
+        with self.assertRaisesRegex(purge.PurgeError, "schema or policy"):
+            purge._validate_lifecycle(
+                {"schema": 2, "load_policy": "startup", "developer_mode": "yes"}
+            )
+
     def test_complete_supported_tree_is_planned_before_explicit_deletion(self) -> None:
         write_file(self.root / ".bootstrap.lock", b"")
         write_json(self.root / "settings.json", {"version": 1, "poll_mode": "realtime"})

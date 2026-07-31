@@ -45,7 +45,9 @@ pub const KERNEL_DOWNLOAD_ROOT: &str = "/var/lib/ds5bridge/kernel/downloads";
 pub const KERNEL_BUILD_ROOT: &str = "/var/lib/ds5bridge/kernel/builds";
 const INTEGRATION_ACTIVATION_NAME: &str = "integration-activation.json";
 const INTEGRATION_READINESS_NAME: &str = "integration-readiness.json";
-const SETTINGS_SCHEMA: u32 = 1;
+const LEGACY_SETTINGS_SCHEMA: u32 = 1;
+const SETTINGS_SCHEMA: u32 = 2;
+const DEVELOPER_MINIMUM_IMPLEMENTATION_STAGE: u32 = 7;
 const INTEGRATION_ACTIVATION_SCHEMA: u32 = 1;
 const INTEGRATION_READINESS_SCHEMA: u32 = 1;
 const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
@@ -88,6 +90,8 @@ impl FromStr for LoadPolicy {
 struct Settings {
     schema: u32,
     load_policy: LoadPolicy,
+    #[serde(default)]
+    developer_mode: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +119,7 @@ impl Default for Settings {
         Self {
             schema: SETTINGS_SCHEMA,
             load_policy: LoadPolicy::Startup,
+            developer_mode: false,
         }
     }
 }
@@ -124,8 +129,20 @@ impl Settings {
         Self {
             schema: SETTINGS_SCHEMA,
             load_policy: LoadPolicy::Manual,
+            developer_mode: false,
         }
     }
+}
+
+fn contract_for_developer_mode(contract: &Contract, enabled: bool) -> Contract {
+    let mut effective = contract.clone();
+    if enabled {
+        effective.bundle.minimum_implementation_stage = effective
+            .bundle
+            .minimum_implementation_stage
+            .min(DEVELOPER_MINIMUM_IMPLEMENTATION_STAGE);
+    }
+    effective
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -139,6 +156,8 @@ pub struct LifecycleStatus {
     pub load_policy: LoadPolicy,
     pub load_policy_choices: [LoadPolicy; 3],
     pub applies_when_idle: bool,
+    pub developer_mode: bool,
+    pub minimum_implementation_stage: u32,
     pub bundle: RuntimeBundleStatus,
     pub managed_state_present: bool,
     pub candidates: CandidateStatuses,
@@ -161,6 +180,8 @@ impl Default for LifecycleStatus {
             load_policy: LoadPolicy::Startup,
             load_policy_choices: LoadPolicy::CHOICES,
             applies_when_idle: false,
+            developer_mode: false,
+            minimum_implementation_stage: 8,
             bundle: RuntimeBundleStatus {
                 state: RuntimeBundleState::Missing,
                 modules: Vec::new(),
@@ -177,6 +198,7 @@ impl Default for LifecycleStatus {
             settings_error: None,
             actions: LifecycleActions {
                 set_load_policy: unavailable.clone(),
+                set_developer_mode: unavailable.clone(),
                 refresh_platform: unavailable.clone(),
                 refresh_releases: unavailable.clone(),
                 install_prebuilt: unavailable.clone(),
@@ -538,6 +560,7 @@ pub struct RuntimeModuleStatus {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LifecycleActions {
     pub set_load_policy: ActionCapability,
+    pub set_developer_mode: ActionCapability,
     pub refresh_platform: ActionCapability,
     pub refresh_releases: ActionCapability,
     pub install_prebuilt: ActionCapability,
@@ -783,6 +806,8 @@ pub enum LifecycleOperationError {
     Transaction(#[source] ds5_kernel_manager::transaction::Error),
     #[error("cannot persist kernel lifecycle settings: {0}")]
     SettingsPersistence(String),
+    #[error("delete managed kernel modules and build data before disabling developer mode")]
+    DeveloperModeCleanupRequired,
     #[error("the exact compatible kernel bundle is not loaded and ready")]
     KernelUnavailable,
     #[error("the installed Bluetooth and WirePlumber integration is not ready: {0}")]
@@ -811,6 +836,7 @@ impl LifecycleOperationError {
             Self::KernelBackend(_) => "kernel_backend_unavailable",
             Self::Transaction(_) => "kernel_transaction_failed",
             Self::SettingsPersistence(_) => "persistence_failed",
+            Self::DeveloperModeCleanupRequired => "developer_mode_cleanup_required",
             Self::KernelUnavailable => "kernel_unavailable",
             Self::IntegrationActivationRequired(_) => "integration_activation_required",
             Self::RuntimeNotEmpty => "module_runtime_not_empty",
@@ -1063,8 +1089,12 @@ impl Lifecycle {
         let integration_readiness_path = state_root.join(INTEGRATION_READINESS_NAME);
         let current_release_path = state_root.join("current");
         let bootstrap_lock_path = state_root.join(".bootstrap.lock");
-        let (settings, settings_error) = match load_settings(&settings_path) {
-            Ok(Some(settings)) if settings.schema == SETTINGS_SCHEMA => (settings, None),
+        let (mut settings, settings_error) = match load_settings(&settings_path) {
+            Ok(Some(settings))
+                if matches!(settings.schema, LEGACY_SETTINGS_SCHEMA | SETTINGS_SCHEMA) =>
+            {
+                (settings, None)
+            }
             Ok(Some(settings)) => (
                 Settings::fail_closed(),
                 Some(format!(
@@ -1075,7 +1105,9 @@ impl Lifecycle {
             Ok(None) => (Settings::default(), None),
             Err(error) => (Settings::fail_closed(), Some(error)),
         };
-        let platform = PlatformSnapshot::probe(&contract, &manager_paths);
+        settings.schema = SETTINGS_SCHEMA;
+        let effective_contract = contract_for_developer_mode(&contract, settings.developer_mode);
+        let platform = PlatformSnapshot::probe(&effective_contract, &manager_paths);
         let release = ReleaseRecord::new(contract.metadata_access_configured());
         let build_user = build_uid
             .filter(|uid| *uid != 0)
@@ -1116,11 +1148,12 @@ impl Lifecycle {
     }
 
     fn refresh_platform(&self) {
+        let contract = self.effective_contract();
         *self
             .platform
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            PlatformSnapshot::probe(&self.contract, &self.manager_paths);
+            PlatformSnapshot::probe(&contract, &self.manager_paths);
     }
 
     /// Re-probe host-only facts without contacting the release service.
@@ -1150,7 +1183,8 @@ impl Lifecycle {
                 self.refresh_platform();
                 let outcome = (|| {
                     let platform = self.platform_for_operation(false)?;
-                    let fetcher = ReleaseFetcher::new(&self.contract)
+                    let contract = self.effective_contract();
+                    let fetcher = ReleaseFetcher::new(&contract)
                         .map_err(AcquisitionError::from)
                         .map_err(LifecycleOperationError::Acquisition)?;
                     progress.update(LifecycleJobStage::FetchingReleaseIndex, 1);
@@ -1215,7 +1249,8 @@ impl Lifecycle {
             |progress| {
                 let platform = self.platform_for_operation(false)?;
                 let snapshot = self.release_snapshot_for_install()?;
-                let fetcher = ReleaseFetcher::new(&self.contract)
+                let contract = self.effective_contract();
+                let fetcher = ReleaseFetcher::new(&contract)
                     .map_err(AcquisitionError::from)
                     .map_err(LifecycleOperationError::Acquisition)?;
                 let paths = AcquisitionPaths::new(
@@ -1287,7 +1322,8 @@ impl Lifecycle {
                         local_build::LocalBuildError::UnsupportedContainerEngine,
                     ));
                 }
-                let fetcher = ReleaseFetcher::new(&self.contract)
+                let contract = self.effective_contract();
+                let fetcher = ReleaseFetcher::new(&contract)
                     .map_err(local_build::LocalBuildError::from)
                     .map_err(LifecycleOperationError::LocalBuild)?;
                 let paths = LocalBuildPaths::new(
@@ -1321,6 +1357,25 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .load_policy
+    }
+
+    pub fn developer_mode(&self) -> bool {
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .developer_mode
+    }
+
+    fn effective_contract(&self) -> Contract {
+        contract_for_developer_mode(&self.contract, self.developer_mode())
+    }
+
+    fn managed_kernel_state_present(&self) -> bool {
+        self.manager_paths
+            .state
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| fs::symlink_metadata(root).is_ok())
     }
 
     /// Remember the first non-root desktop account that appears after startup.
@@ -1363,6 +1418,7 @@ impl Lifecycle {
         let next = Settings {
             schema: SETTINGS_SCHEMA,
             load_policy: policy,
+            developer_mode: settings.developer_mode,
         };
         save_settings(&self.settings_path, &next)
             .map_err(LifecycleOperationError::SettingsPersistence)?;
@@ -1371,6 +1427,45 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        Ok(())
+    }
+
+    pub fn set_developer_mode(&self, enabled: bool) -> Result<(), LifecycleOperationError> {
+        let _operation = self.try_operation_lock()?;
+        if self.developer_mode() == enabled {
+            return Ok(());
+        }
+        if !enabled
+            && (self.managed_kernel_state_present() || !self.runtime_bundle().empty_for_load())
+        {
+            return Err(LifecycleOperationError::DeveloperModeCleanupRequired);
+        }
+
+        {
+            let mut settings = self
+                .settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = Settings {
+                schema: SETTINGS_SCHEMA,
+                load_policy: settings.load_policy,
+                developer_mode: enabled,
+            };
+            save_settings(&self.settings_path, &next)
+                .map_err(LifecycleOperationError::SettingsPersistence)?;
+            *settings = next;
+        }
+        self.settings_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.refresh_platform();
+        let contract = self.effective_contract();
+        *self
+            .release
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            ReleaseRecord::new(contract.metadata_access_configured());
         Ok(())
     }
 
@@ -1537,6 +1632,7 @@ impl Lifecycle {
                 self.require_empty_runtime()?;
                 self.require_candidate(source)?;
                 self.require_candidate_not_revoked(source)?;
+                let contract = self.effective_contract();
                 let mut kernel = LinuxKernelModules::discover()
                     .map_err(LifecycleOperationError::KernelBackend)?;
                 let mut health = NativeBundleHealth {
@@ -1548,7 +1644,7 @@ impl Lifecycle {
                     RecordedLoad {
                         state_path: &self.manager_paths.state,
                         cache_root: &self.manager_paths.cache_root,
-                        contract: &self.contract,
+                        contract: &contract,
                         target: &platform.target,
                         boot_id: &platform.boot_id,
                         source,
@@ -1580,12 +1676,13 @@ impl Lifecycle {
                 if !self.runtime_bundle().ownership.current_boot_recorded {
                     return Err(LifecycleOperationError::NotOwned);
                 }
+                let contract = self.effective_contract();
                 let mut kernel = LinuxKernelModules::discover()
                     .map_err(LifecycleOperationError::KernelBackend)?;
                 let mut quiesce = SupervisorQuiesce { supervisor };
                 unload_owned_transaction_with_progress(
                     &self.manager_paths.state,
-                    &self.contract,
+                    &contract,
                     &platform.target,
                     &platform.boot_id,
                     &mut kernel,
@@ -1611,6 +1708,7 @@ impl Lifecycle {
             manifest_sha256,
             9,
             |progress| {
+                let contract = self.effective_contract();
                 let bundle = self.runtime_bundle();
                 let platform = if bundle.ownership.current_boot_recorded
                     || bundle.ownership.state == RuntimeOwnershipState::Stale
@@ -1628,7 +1726,7 @@ impl Lifecycle {
                     let mut quiesce = SupervisorQuiesce { supervisor };
                     unload_owned_transaction_with_progress(
                         &self.manager_paths.state,
-                        &self.contract,
+                        &contract,
                         &platform.target,
                         &platform.boot_id,
                         &mut kernel,
@@ -1659,7 +1757,7 @@ impl Lifecycle {
                 );
                 cleanup::remove_managed_kernel_state(
                     &paths,
-                    &self.contract,
+                    &contract,
                     platform.as_ref().map(|platform| {
                         (
                             platform.boot_id.as_str(),
@@ -1895,21 +1993,25 @@ impl Lifecycle {
     }
 
     pub fn runtime_bundle(&self) -> RuntimeBundleStatus {
+        let contract = self.effective_contract();
         let snapshot = self
             .platform
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        runtime_bundle(&self.contract, &self.runtime_paths, &snapshot.ownership)
+        runtime_bundle(&contract, &self.runtime_paths, &snapshot.ownership)
     }
 
     pub fn status(&self, bridge_active: bool) -> LifecycleStatus {
+        let developer_mode = self.developer_mode();
+        let contract = contract_for_developer_mode(&self.contract, developer_mode);
         let snapshot = self
             .platform
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let load_policy = self.load_policy();
-        let bundle = runtime_bundle(&self.contract, &self.runtime_paths, &snapshot.ownership);
+        let bundle = runtime_bundle(&contract, &self.runtime_paths, &snapshot.ownership);
+        let managed_state_present = self.managed_kernel_state_present();
         let job = self.job_status();
         let release_record = self
             .release
@@ -1922,7 +2024,7 @@ impl Lifecycle {
             snapshot.candidates.selected.manifest_sha256.as_deref(),
             &release,
         );
-        let release_trust_configured = self.contract.metadata_access_configured();
+        let release_trust_configured = contract.metadata_access_configured();
         let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
             platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
         });
@@ -1945,6 +2047,13 @@ impl Lifecycle {
         let operation_busy = job.state == LifecycleJobState::Running;
         let set_load_policy = if operation_busy {
             ActionCapability::unavailable("lifecycle_busy")
+        } else {
+            ActionCapability::available()
+        };
+        let set_developer_mode = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if developer_mode && (managed_state_present || !bundle.empty_for_load()) {
+            ActionCapability::unavailable("developer_mode_cleanup_required")
         } else {
             ActionCapability::available()
         };
@@ -2080,13 +2189,10 @@ impl Lifecycle {
             load_policy,
             load_policy_choices: LoadPolicy::CHOICES,
             applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
+            developer_mode,
+            minimum_implementation_stage: contract.bundle.minimum_implementation_stage,
             bundle,
-            managed_state_present: self
-                .manager_paths
-                .state
-                .parent()
-                .and_then(Path::parent)
-                .is_some_and(|root| fs::symlink_metadata(root).is_ok()),
+            managed_state_present,
             candidates: snapshot.candidates,
             release,
             job,
@@ -2098,6 +2204,7 @@ impl Lifecycle {
                 .clone(),
             actions: LifecycleActions {
                 set_load_policy,
+                set_developer_mode,
                 refresh_platform,
                 refresh_releases,
                 install_prebuilt,
@@ -3112,6 +3219,81 @@ mod tests {
                 .map(std::ffi::OsString::from)
                 .collect()
         );
+    }
+
+    #[test]
+    fn developer_mode_only_lowers_the_product_stage_gate_and_round_trips() {
+        let production = Contract::embedded().unwrap();
+        assert_eq!(production.bundle.minimum_implementation_stage, 8);
+        let effective = contract_for_developer_mode(&production, true);
+        let mut expected = production.clone();
+        expected.bundle.minimum_implementation_stage = 7;
+        assert_eq!(effective, expected);
+
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_trusted_lifecycle(directory.path(), false);
+        let production_status = lifecycle.status(false);
+        assert!(!production_status.developer_mode);
+        assert_eq!(production_status.minimum_implementation_stage, 8);
+
+        lifecycle.set_developer_mode(true).unwrap();
+        let developer_status = lifecycle.status(false);
+        assert!(developer_status.developer_mode);
+        assert_eq!(developer_status.minimum_implementation_stage, 7);
+
+        let restored = open_trusted_lifecycle(directory.path(), false);
+        assert!(restored.developer_mode());
+        assert_eq!(restored.status(false).minimum_implementation_stage, 7);
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(directory.path().join("state/lifecycle.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["schema"], SETTINGS_SCHEMA);
+        assert_eq!(saved["developer_mode"], true);
+    }
+
+    #[test]
+    fn legacy_lifecycle_settings_migrate_with_developer_mode_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = state.join("lifecycle.json");
+        fs::write(&path, br#"{"schema":1,"load_policy":"controller"}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let lifecycle = open_trusted_lifecycle(directory.path(), false);
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Controller);
+        assert!(!lifecycle.developer_mode());
+        lifecycle.set_load_policy(LoadPolicy::Manual).unwrap();
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["schema"], SETTINGS_SCHEMA);
+        assert_eq!(saved["load_policy"], "manual");
+        assert_eq!(saved["developer_mode"], false);
+    }
+
+    #[test]
+    fn developer_mode_cannot_be_disabled_until_managed_kernel_data_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_trusted_lifecycle(directory.path(), false);
+        lifecycle.set_developer_mode(true).unwrap();
+        fs::create_dir_all(directory.path().join("kernel/builds")).unwrap();
+
+        let error = lifecycle.set_developer_mode(false).unwrap_err();
+        assert_eq!(error.code(), "developer_mode_cleanup_required");
+        let status = lifecycle.status(false);
+        assert!(status.developer_mode);
+        assert!(!status.actions.set_developer_mode.available);
+        assert_eq!(
+            status.actions.set_developer_mode.reason,
+            Some("developer_mode_cleanup_required")
+        );
+
+        fs::remove_dir_all(directory.path().join("kernel")).unwrap();
+        lifecycle.set_developer_mode(false).unwrap();
+        assert!(!lifecycle.developer_mode());
+        assert_eq!(lifecycle.status(false).minimum_implementation_stage, 8);
     }
 
     #[test]

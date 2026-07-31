@@ -205,6 +205,17 @@
       "unknown": "签名策略未知"
     },
     "loadingPolicy": "模块加载时机",
+    "developer": {
+      "title": "开发者模式",
+      "label": "允许 Stage 7 候选内核",
+      "acceptedStage": "最低产品阶段",
+      "disabledHint": "关闭时只接受达到 Stage 8 正式资格的模块包。",
+      "enabledHint": "已允许 Stage 7 及更高版本；开关会持久化并影响构建、缓存验证和加载。",
+      "active": "开发者模式已开启：当前接受 Stage {stage} 及更高版本。此候选内核尚未完成稳定性、重连、游戏、耳机和人工音频/触觉资格测试。",
+      "confirmTitle": "开启开发者模式",
+      "confirm": "开启后可以为当前 SteamOS 内核构建并加载 Stage {stage} 候选模块。它可能导致 USB/音频残留、桥接失败，极端情况下可能触发内核故障。真实 ABI、vermagic、哈希、ELF、依赖和双构建校验仍保持强制。是否继续？",
+      "enable": "开启并参与测试"
+    },
     "policy": {
       "startup": "开机后",
       "controller": "连接手柄时",
@@ -301,6 +312,7 @@
       "kernel_backend_unavailable": "固定路径的 Linux 内核模块后端不可用。",
       "kernel_transaction_failed": "内核操作失败，恢复状态已记录。",
       "persistence_failed": "无法保存内核生命周期设置。",
+      "developer_mode_cleanup_required": "关闭开发者模式前请先使用“删除模块”，清除已加载模块、候选缓存和本地构建数据。",
       "kernel_unavailable": "启动桥接前请先加载并验证当前内核的精确模块包。",
       "lifecycle_restart_required": "生命周期任务意外停止。再次执行内核操作前请重启服务。"
     }
@@ -439,6 +451,8 @@
     "connection": "连接",
     "protocol": "协议版本",
     "loadPolicy": "加载策略",
+    "developerMode": "开发者模式",
+    "minimumStage": "最低产品阶段",
     "release": "网络发布版",
     "releaseDetail": "发布详情",
     "selectedCandidate": "已选候选版本",

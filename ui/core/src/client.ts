@@ -173,6 +173,10 @@ export class BridgeClient {
     return this.request<Status>("system.load_policy", { policy });
   }
 
+  setDeveloperMode(enabled: boolean): Promise<Status> {
+    return this.request<Status>("system.developer_mode", { enabled });
+  }
+
   /** Restore one complete configuration page in a single daemon transaction. */
   resetSettings(scope: SettingsScope): Promise<Status> {
     return this.request<Status>("settings.reset", { scope });

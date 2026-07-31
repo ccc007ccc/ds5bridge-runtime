@@ -128,8 +128,12 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_plugin_unload_only_closes_the_socket_relay(self) -> None:
         fixed = FakeBootstrap()
         plugin = main.Plugin()
-        with patch.object(main, "default_bootstrap", return_value=fixed):
+        with (
+            patch.object(main, "default_bootstrap", return_value=fixed),
+            patch.object(main, "schedule_cleanup") as schedule,
+        ):
             await plugin._unload()
+        schedule.assert_not_called()
         self.assertEqual(fixed.remove_calls, 0)
         self.assertEqual(fixed.purge_calls, 0)
 
@@ -142,11 +146,24 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         plugin._bootstrap_lock.release()
         await unloading
 
-    def test_loader_uninstall_hook_is_not_used_for_persistent_cleanup(self) -> None:
-        # Decky Loader calls the same hook while replacing a plugin version.
-        # Persistent state is therefore removed only by the explicit module
-        # lifecycle action, never by a backend self-uninstall hook.
-        self.assertFalse(hasattr(main.Plugin(), "_uninstall"))
+    async def test_replacement_plugin_cancels_deferred_uninstall_cleanup(self) -> None:
+        plugin = main.Plugin()
+        marker = {"token": "a" * 64, "state": "pending"}
+        with patch.object(main, "cancel_pending_cleanup", return_value=marker) as cancel:
+            await plugin._main()
+        cancel.assert_called_once_with()
+
+    async def test_loader_uninstall_hook_only_schedules_deferred_cleanup(self) -> None:
+        fixed = FakeBootstrap()
+        plugin = main.Plugin()
+        with (
+            patch.object(main, "default_bootstrap", return_value=fixed),
+            patch.object(main, "schedule_cleanup", return_value="a" * 64) as schedule,
+        ):
+            await plugin._uninstall()
+        schedule.assert_called_once_with(fixed)
+        self.assertEqual(fixed.remove_calls, 0)
+        self.assertEqual(fixed.purge_calls, 0)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 14;
+export const PROTOCOL_VERSION = 15;
 
 export type BridgeState =
   | "no_controller"
@@ -56,6 +56,8 @@ export interface LifecycleStatus {
   load_policy: LoadPolicy;
   load_policy_choices: LoadPolicy[];
   applies_when_idle: boolean;
+  developer_mode: boolean;
+  minimum_implementation_stage: number;
   bundle: RuntimeBundleStatus;
   managed_state_present: boolean;
   candidates: CandidateStatuses;
@@ -249,6 +251,7 @@ export interface ActionCapability {
 
 export interface LifecycleActions {
   set_load_policy: ActionCapability;
+  set_developer_mode: ActionCapability;
   refresh_platform: ActionCapability;
   refresh_releases: ActionCapability;
   install_prebuilt: ActionCapability;
@@ -269,6 +272,8 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
   load_policy: "startup",
   load_policy_choices: ["startup", "controller", "manual"],
   applies_when_idle: false,
+  developer_mode: false,
+  minimum_implementation_stage: 8,
   bundle: {
     state: "missing",
     modules: [],
@@ -293,6 +298,7 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
   release_trust_configured: false,
   actions: {
     set_load_policy: UNAVAILABLE_ACTION,
+    set_developer_mode: UNAVAILABLE_ACTION,
     refresh_platform: UNAVAILABLE_ACTION,
     refresh_releases: UNAVAILABLE_ACTION,
     install_prebuilt: UNAVAILABLE_ACTION,

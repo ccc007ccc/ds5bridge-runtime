@@ -205,6 +205,17 @@
       "unknown": "Signature policy unknown"
     },
     "loadingPolicy": "Module loading",
+    "developer": {
+      "title": "Developer mode",
+      "label": "Allow Stage 7 candidate kernels",
+      "acceptedStage": "Minimum product stage",
+      "disabledHint": "When off, only bundles with full Stage 8 product qualification are accepted.",
+      "enabledHint": "Stage 7 and later are allowed; this persistent setting applies to building, cache validation, and loading.",
+      "active": "Developer mode is enabled: Stage {stage} and later are accepted. This candidate has not completed stability, reconnect, game, headset, or human audio/haptics qualification.",
+      "confirmTitle": "Enable developer mode",
+      "confirm": "This permits building and loading a Stage {stage} candidate for the running SteamOS kernel. It may leave USB/audio residue, fail to bridge, or in an extreme case trigger a kernel fault. ABI, vermagic, hash, ELF, dependency, and double-build checks remain mandatory. Continue?",
+      "enable": "Enable and test"
+    },
     "policy": {
       "startup": "At startup",
       "controller": "On controller",
@@ -301,6 +312,7 @@
       "kernel_backend_unavailable": "The fixed Linux kernel-module backend is unavailable.",
       "kernel_transaction_failed": "The kernel operation failed and recovery status was recorded.",
       "persistence_failed": "The lifecycle setting could not be saved.",
+      "developer_mode_cleanup_required": "Delete modules before disabling developer mode so loaded modules, candidate caches, and local-build data are removed first.",
       "kernel_unavailable": "Load and verify the exact kernel bundle before starting the bridge.",
       "lifecycle_restart_required": "The lifecycle worker stopped unexpectedly. Restart the service before another kernel operation."
     }
@@ -439,6 +451,8 @@
     "connection": "connection",
     "protocol": "protocol",
     "loadPolicy": "load policy",
+    "developerMode": "developer mode",
+    "minimumStage": "minimum product stage",
     "release": "network release",
     "releaseDetail": "release detail",
     "selectedCandidate": "selected candidate",

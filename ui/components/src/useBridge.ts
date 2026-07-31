@@ -49,6 +49,7 @@ export interface Bridge {
   refreshPlatform: () => Promise<Status | undefined>;
   refreshSystem: () => Promise<Status | undefined>;
   setLoadPolicy: (policy: LoadPolicy) => void;
+  setDeveloperMode: (enabled: boolean) => void;
   installKernel: () => Promise<Status | undefined>;
   buildKernel: () => Promise<Status | undefined>;
   loadKernel: () => Promise<Status | undefined>;
@@ -434,6 +435,10 @@ export function useBridge(
     (policy: LoadPolicy) => runSystem((client) => client.setLoadPolicy(policy)),
     [runSystem],
   );
+  const setDeveloperMode = useCallback(
+    (enabled: boolean) => runSystem((client) => client.setDeveloperMode(enabled)),
+    [runSystem],
+  );
   const resetSettings = useCallback((scope: SettingsScope) => {
     runSystem((client) => client.resetSettings(scope));
   }, [runSystem]);
@@ -479,6 +484,7 @@ export function useBridge(
     refreshPlatform,
     refreshSystem,
     setLoadPolicy,
+    setDeveloperMode,
     installKernel,
     buildKernel,
     loadKernel,

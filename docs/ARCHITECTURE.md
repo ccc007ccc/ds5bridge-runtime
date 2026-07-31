@@ -230,11 +230,16 @@ Bootstrap and every daemon kernel
 lifecycle transaction also share `/var/lib/ds5bridge/.bootstrap.lock`.
 Userspace update and service refresh therefore fail before stopping the daemon
 while a build, load, stop or delete transaction is active; long work cannot be
-cut off midway. Decky Loader uses the same backend
-uninstall hook while replacing a plugin version, so DS5Bridge does not implement
-self-uninstall cleanup there. The explicit **Delete modules** transaction stops
-and removes manager-owned modules and their managed build state; Loader alone
-removes the plugin directory.
+cut off midway. Decky Loader uses the same backend uninstall hook while
+replacing a plugin version, so the hook publishes an independent delayed cleanup
+job rather than mutating host state synchronously. The replacement plugin
+cancels the job from `_main`; the job also refuses to proceed if the plugin
+directory has returned. Only a true removal survives the grace period, after
+which the job uses fixed protocol methods and the installed immutable tree to
+remove owned modules, integration and schema-validated state. The explicit
+**Delete modules** transaction remains narrower: it removes manager-owned
+modules and their build state while retaining userspace integration and normal
+settings. Loader alone removes the plugin directory.
 
 ## Kernel acquisition and rollback
 

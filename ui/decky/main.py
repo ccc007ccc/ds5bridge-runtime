@@ -1,11 +1,11 @@
-"""Decky's backend: a pipe to the control socket plus fixed first-run bootstrap.
+"""Decky's backend: a pipe to the control socket plus fixed host lifecycle.
 
 During normal use this file is only a byte pipe and knows no daemon method
 names. Independently of that socket, Decky exposes fixed argument-free verbs
 for the bundled manifest-verified bootstrap: status, install, daemon recovery
 and first-setup completion. Plugin removal belongs exclusively to Decky Loader.
-Loader uses the same backend uninstall hook during updates, so the plugin must
-not use that hook to remove persistent host state.
+Because Loader invokes the same backend uninstall hook during updates, that hook
+schedules a delayed cleanup which a replacement plugin cancels from ``_main``.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
 is never started implicitly on panel load. A confirmed install starts only the
@@ -19,6 +19,11 @@ import os
 import decky
 
 from ds5bridge_backend.bootstrap import BootstrapError, default_bootstrap
+from ds5bridge_backend.uninstall import (
+    UninstallError,
+    cancel_pending_cleanup,
+    schedule_cleanup,
+)
 
 # The daemon has taken a --socket argument since it was written; this is the
 # other half of it, so a developer can point a shell at a daemon from their
@@ -191,6 +196,13 @@ class Plugin:
         self._writer = None
 
     async def _main(self) -> None:
+        try:
+            cancelled = cancel_pending_cleanup()
+        except (OSError, ValueError, UninstallError) as error:
+            decky.logger.error(f"cannot cancel deferred DS5Bridge cleanup: {error}")
+        else:
+            if cancelled is not None:
+                decky.logger.info("cancelled deferred cleanup during plugin replacement")
         decky.logger.info("ds5bridge plugin loaded")
 
     async def _unload(self) -> None:
@@ -204,3 +216,14 @@ class Plugin:
             self._generation += 1
             await self._close_current()
         decky.logger.info("ds5bridge plugin unloaded")
+
+    async def _uninstall(self) -> None:
+        """Schedule cleanup only if no replacement plugin starts afterwards."""
+
+        async with self._bootstrap_lock:
+            try:
+                token = schedule_cleanup(default_bootstrap())
+            except (BootstrapError, OSError, ValueError, UninstallError) as error:
+                decky.logger.error(f"cannot schedule DS5Bridge uninstall cleanup: {error}")
+                raise
+        decky.logger.info(f"scheduled deferred DS5Bridge cleanup {token[:12]}")

@@ -173,6 +173,26 @@ describe("client", () => {
     await expect(asked).resolves.toMatchObject({ state: "available" });
   });
 
+  it("changes the persistent kernel developer mode through one typed request", async () => {
+    const { client, transport } = await started();
+    const asked = client.setDeveloperMode(true);
+    await Promise.resolve();
+    const request = JSON.parse(transport.sent[2] ?? "{}") as {
+      method?: string;
+      params?: Record<string, boolean>;
+    };
+    expect(request).toMatchObject({
+      method: "system.developer_mode",
+      params: { enabled: true },
+    });
+    transport.deliver({
+      version: PROTOCOL_VERSION,
+      id: transport.idOf(2),
+      result: { state: "available" },
+    });
+    await expect(asked).resolves.toMatchObject({ state: "available" });
+  });
+
   it("keeps host re-probing separate from the network release refresh", async () => {
     const { client, transport } = await started();
     const reprobe = client.refreshPlatform();

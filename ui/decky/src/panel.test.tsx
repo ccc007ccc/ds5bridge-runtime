@@ -110,6 +110,7 @@ function bridgeFixture(): Bridge {
         actions: {
           ...DEFAULT_SYSTEM_STATUS.actions,
           set_load_policy: { available: true },
+          set_developer_mode: { available: true },
           refresh_platform: { available: true },
           build_local: { available: true },
         },
@@ -127,6 +128,7 @@ function bridgeFixture(): Bridge {
     refreshPlatform: vi.fn(),
     refreshSystem: vi.fn(),
     setLoadPolicy: vi.fn(),
+    setDeveloperMode: vi.fn(),
     installKernel: vi.fn(),
     buildKernel: vi.fn(),
     loadKernel: vi.fn(),
@@ -296,6 +298,50 @@ describe("SteamOS-native Decky navigation", () => {
     expect(bridge.refreshPlatform).toHaveBeenCalledOnce();
     expect(bridge.refreshSystem).not.toHaveBeenCalled();
     expect(screen.getByText(/local-build prerequisites/i)).toBeTruthy();
+  });
+
+  it("requires an explicit warning confirmation before enabling Stage 7 developer mode", () => {
+    const bridge = bridgeFixture();
+    render(<DeckyPanel bridge={bridge} bootstrap={bootstrapReady(true)} />);
+
+    fireEvent.click(screen.getByTestId("page-system").querySelector("button")!);
+    fireEvent.click(screen.getByTestId("system-developer-mode").querySelector("button")!);
+
+    expect(screen.getByTestId("confirm-modal")).toBeTruthy();
+    expect(screen.getByText(/extreme case trigger a kernel fault/i)).toBeTruthy();
+    expect(bridge.setDeveloperMode).not.toHaveBeenCalled();
+    act(() => (modal?.onOK as (() => void))());
+    expect(bridge.setDeveloperMode).toHaveBeenCalledWith(true);
+  });
+
+  it("keeps developer mode visible and disables it only after module data is deleted", () => {
+    const bridge = bridgeFixture();
+    bridge.status = {
+      ...bridge.status,
+      system: {
+        ...bridge.status.system,
+        developer_mode: true,
+        minimum_implementation_stage: 7,
+        managed_state_present: true,
+        actions: {
+          ...bridge.status.system.actions,
+          set_developer_mode: {
+            available: false,
+            reason: "developer_mode_cleanup_required",
+          },
+        },
+      },
+    };
+    render(<DeckyPanel bridge={bridge} bootstrap={bootstrapReady(true)} />);
+
+    expect(screen.getByTestId("overview-developer-mode").textContent).toMatch(/Stage 7/i);
+    fireEvent.click(screen.getByTestId("page-system").querySelector("button")!);
+    expect(screen.getByTestId("system-developer-warning")).toBeTruthy();
+    expect(screen.getByText("Stage 7+")).toBeTruthy();
+    expect(
+      screen.getByTestId("system-developer-mode").querySelector("button")?.disabled,
+    ).toBe(true);
+    expect(screen.getByText(/Delete modules before disabling developer mode/i)).toBeTruthy();
   });
 
   it("keeps userspace install, update, and daemon recovery ahead of module actions", () => {

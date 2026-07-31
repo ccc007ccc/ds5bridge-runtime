@@ -18,7 +18,7 @@ use crate::lifecycle::LifecycleStatus;
 /// The daemon and the plugin are packaged separately and updated independently,
 /// so a front end must be able to recognise a daemon it cannot talk to and say
 /// so, rather than rendering a panel full of blanks.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Fastest telemetry a client can subscribe to.
 ///

@@ -9,9 +9,10 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current public `v0.1.3` release is an Installer Preview. Installation can
-be tested, but the bridge remains unavailable until a product Stage 8 kernel
-bundle is published.
+The current public `v0.1.3` release is an Installer Preview. Starting with
+`v0.1.4`, an off-by-default developer mode allows the product Stage 7 candidate
+to use the normal install, local-build, validation, and load path. Production
+mode still accepts only Stage 8 or later.
 
 ## SteamOS and Decky
 
@@ -53,16 +54,27 @@ load policy. Before either manual or automatic bridging, the daemon also
 compares the published systemd, Bluetooth and WirePlumber files with the
 current immutable version, so damaged integration fails closed until repair.
 
+To participate in Stage 7 qualification, open **Kernel Modules → Developer
+mode**, read the warning, and explicitly confirm. The daemon persists that
+choice and changes only the minimum product stage from 8 to 7. ABI, complete
+kernel release, headers identity, hashes, ELF metadata, dependencies, vermagic,
+and byte-for-byte double-build checks remain unchanged. The mode stays visible
+on Overview, the install modal, Kernel Modules, and Diagnostics. Delete modules
+before turning it off so a Stage 7 runtime, cache, or local build cannot become
+residue that production mode refuses to manage.
+
 Decky Loader runs this plugin backend as root because `plugin.json` carries
 the reviewed `root` flag and API version. The persistent daemon is still a
 separate systemd service: plugin update and plugin removal both terminate the
-backend process. Loader also invokes a backend uninstall hook while replacing
-an installed version, so DS5Bridge does not use that hook to delete persistent
-host state. Use **Delete modules** first when module files and build state must
-be removed, then use Decky Loader's plugin-management page to remove the plugin.
-The plugin exposes no self-uninstall action. Loader documents that it removes
-plugin files only; deleting the plugin therefore does not silently remove an
-already installed DS5Bridge userspace service.
+backend process and invoke the same backend uninstall hook. DS5Bridge therefore
+uses a delayed, root-owned cleanup job instead of deleting anything inside the
+hook itself. A replacement plugin cancels that job when it starts; if the
+plugin directory does not return during the grace period, the job asks the
+verified daemon to delete its owned module state, removes the fixed systemd,
+Bluetooth and WirePlumber integration, and purges only schema-validated
+DS5Bridge state. Unsafe or foreign state fails closed and is recorded in the
+journal. The plugin exposes no self-uninstall action: use Decky Loader's plugin
+management page.
 
 ## SteamOS kernel modules
 
@@ -78,7 +90,8 @@ control. Install offers two sources:
 **Delete modules** stops and unloads automatically, then schema-aware cleans
 module files, caches, downloads, local builds and module-manager state. It does
 not delete the Decky plugin or ordinary user settings. Decky Loader always owns
-plugin removal.
+plugin removal and performs the broader host cleanup only after a true removal,
+not during an update.
 
 ## Ordinary Linux packages
 
@@ -143,10 +156,12 @@ modules; DS5Bridge never disables Secure Boot, lockdown or signature
 enforcement. There is intentionally no user-facing “sign modules” switch until
 the project has a complete private-key provisioning, enrollment and signature
 verification workflow; a boolean without that workflow would not make a module
-trusted. The current public kernel source still reports product Stage 7, so
-the Stage 8 userspace contract rejects it during **Verify kernel source**,
-before Podman image preparation or either compilation. The resulting manifest
-is checked against the same Stage gate again after a future accepted build.
+trusted. The current public kernel source still reports product Stage 7.
+Production mode rejects it during **Verify kernel source**, before Podman image
+preparation or either compilation. After the user explicitly enables developer
+mode, that same source continues through the normal double build, cache
+validation, and load path. Developer mode changes only the minimum accepted
+product stage; it never rewrites Stage 7 as Stage 8.
 
 ## Ordinary-package Remove
 

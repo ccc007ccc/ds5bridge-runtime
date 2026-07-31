@@ -41,9 +41,10 @@ WirePlumber、随后重启 Bluetooth；所有蓝牙设备在最后这一步断�
 
 插件内不提供“卸载 DS5Bridge 插件”或“查看系统移除影响”。用户从 Decky Loader
 的插件管理页删除插件目录。当前 Loader 在替换已安装版本时也会调用同一个 backend
-卸载 hook，因此 DS5Bridge 不能在这个 hook 中删除持久宿主状态；Loader 自己也只
-删除插件文件。需要清除管理器拥有的模块文件、缓存、下载和构建状态时，用户先选择
-“删除模块”，再让 Loader 删除插件目录；该事务不会暗中删除单独安装的用户态服务。
+卸载 hook，因此 hook 只安排可取消的延迟清理，不立即删除宿主状态。新版本启动会
+取消任务；只有真卸载才删除受管模块状态、固定用户态集成和通过 schema 验证的保留
+状态。用户需要换版本或重新构建、只想清除管理器拥有的模块文件、缓存、下载和构建
+状态时，选择“删除模块”，插件与用户态服务继续保留。
 
 ### 内核模块
 
@@ -187,7 +188,7 @@ D-pad 上下只在控件之间移动；强度滑杆向左减弱、向右增强�
 
 - Loader 插件视图使用 `Focusable` 管理返回和焦点；
 - Loader 的插件管理页负责删除插件目录；因为替换插件版本时也会运行 backend
-  卸载 hook，所以该 hook 不用于持久清理；
+  卸载 hook，所以 hook 只安排可取消的延迟清理，新版本 `_main` 会取消；
 - `PanelSection`、`PanelSectionRow`、`Field`、`ToggleField`、`DropdownItem` 和
   `SliderField` 提供 Steam 原生纵向控件；
 - `ConfirmModal` 用于会中断蓝牙或删除数据的确认；

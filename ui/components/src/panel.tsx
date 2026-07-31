@@ -303,6 +303,7 @@ export function SystemSection({
   busy = false,
   onRefresh,
   onLoadPolicy,
+  onDeveloperMode,
   onInstall,
   onBuild,
   onLoad,
@@ -314,13 +315,14 @@ export function SystemSection({
   busy?: boolean;
   onRefresh: () => void;
   onLoadPolicy: (policy: LoadPolicy) => void;
+  onDeveloperMode?: ((enabled: boolean) => void) | undefined;
   onInstall: () => void;
   onBuild: () => void;
   onLoad: () => void;
   onUnload: () => void;
   onRemove: () => void;
 }) {
-  const [confirming, setConfirming] = useState<"build" | "remove" | null>(null);
+  const [confirming, setConfirming] = useState<"build" | "remove" | "developer" | null>(null);
   const platform = system.platform;
   const operationBusy = busy || system.job.state === "running";
   const bundleOwned = system.bundle.ownership.state === "owned";
@@ -401,6 +403,8 @@ export function SystemSection({
         <span style={{ overflowWrap: "anywhere", fontFamily: "monospace" }}>
           {platform?.target.kernel_release ?? t("system.unavailable")}
         </span>
+        <span style={{ color: tokens.textDim }}>{t("system.developer.acceptedStage")}</span>
+        <span>{`Stage ${system.minimum_implementation_stage}+`}</span>
         <span style={{ color: tokens.textDim }}>{t("system.provider")}</span>
         <span>{platform ? t(`system.providerName.${platform.provider}`) : t("system.unavailable")}</span>
         <span style={{ color: tokens.textDim }}>{t("system.security")}</span>
@@ -511,6 +515,31 @@ export function SystemSection({
           </span>
         ) : null}
       </div>
+
+      {onDeveloperMode ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
+          <strong style={{ fontSize: tokens.fontSize * 0.9 }}>{t("system.developer.title")}</strong>
+          {system.developer_mode ? (
+            <span data-testid="system-developer-warning" style={{ color: tokens.fair }}>
+              {t("system.developer.active", { stage: system.minimum_implementation_stage })}
+            </span>
+          ) : null}
+          <ToggleRow
+            label={t("system.developer.label")}
+            hint={system.developer_mode
+              ? capabilityReason(system.actions.set_developer_mode.reason) ?? t("system.developer.enabledHint")
+              : t("system.developer.disabledHint")}
+            on={system.developer_mode}
+            disabled={operationBusy || !system.actions.set_developer_mode.available}
+            onToggle={(enabled) => {
+              if (enabled) setConfirming("developer");
+              else onDeveloperMode(false);
+            }}
+            testId="system-developer-mode"
+            tokens={tokens}
+          />
+        </div>
+      ) : null}
 
       {system.job.state !== "idle" ? (
         <SystemJobProgress job={system.job} tokens={tokens} />
@@ -623,7 +652,11 @@ export function SystemSection({
             background: tokens.surfaceRaised,
           }}
         >
-          <span>{t(`system.confirm.${confirming}`)}</span>
+          <span>
+            {confirming === "developer"
+              ? t("system.developer.confirm", { stage: 7 })
+              : t(`system.confirm.${confirming}`)}
+          </span>
           <div style={{ display: "flex", flexWrap: "wrap", gap: tokens.gap / 2 }}>
             <ActionButton
               testId={`system-confirm-${confirming}-accept`}
@@ -632,15 +665,20 @@ export function SystemSection({
                 (confirming === "build" && unsafeRuntime) ||
                 !(confirming === "build"
                   ? system.actions.build_local.available
-                  : system.actions.remove.available)
+                  : confirming === "developer"
+                    ? system.actions.set_developer_mode.available
+                    : system.actions.remove.available)
               }
               onClick={() => {
                 if (confirming === "build") onBuild();
+                else if (confirming === "developer") onDeveloperMode?.(true);
                 else onRemove();
                 setConfirming(null);
               }}
             >
-              {t("system.confirmAction")}
+              {confirming === "developer"
+                ? t("system.developer.enable")
+                : t("system.confirmAction")}
             </ActionButton>
             <ActionButton
               testId={`system-confirm-${confirming}-cancel`}
@@ -1652,6 +1690,8 @@ export function Diagnostics({
     [t("diagnostics.connection"), connection.kind],
     [t("diagnostics.protocol"), String(daemonVersion)],
     [t("diagnostics.loadPolicy"), status.system.load_policy],
+    [t("diagnostics.developerMode"), String(status.system.developer_mode)],
+    [t("diagnostics.minimumStage"), String(status.system.minimum_implementation_stage)],
     [t("diagnostics.release"), releaseDiagnostic(status.system.release)],
     [
       t("diagnostics.selectedCandidate"),
