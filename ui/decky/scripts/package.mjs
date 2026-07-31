@@ -12,12 +12,14 @@ import {
   cpSync,
   existsSync,
   lstatSync,
+  mkdtempSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -203,11 +205,37 @@ function auditPackage(directory) {
   }
 }
 
+function verifyPayload(directory) {
+  execFileSync("python3", ["-I", "-B", join(here, "verify-payload.py"), directory], {
+    stdio: "inherit",
+  });
+}
+
 auditPackage(staging);
-execFileSync("python3", ["-I", "-B", join(here, "verify-payload.py"), staging], {
-  stdio: "inherit",
-});
+verifyPayload(staging);
 auditPackage(staging);
 
 execFileSync("zip", ["-qr", `../${name}.zip`, name], { cwd: join(root, "build") });
+const archive = join(root, `${name}.zip`);
+const extracted = mkdtempSync(join(tmpdir(), "ds5bridge-package-"));
+try {
+  // Verify the bytes Decky will actually receive, not only the staging tree.
+  // System unzip also exercises the Unix mode records consumed by Loader.
+  execFileSync("unzip", ["-q", archive, "-d", extracted], { stdio: "inherit" });
+  const entries = readdirSync(extracted, { withFileTypes: true });
+  if (
+    entries.length !== 1 ||
+    entries[0]?.name !== name ||
+    !entries[0].isDirectory() ||
+    entries[0].isSymbolicLink()
+  ) {
+    throw new Error("Decky archive must contain exactly one ds5bridge directory");
+  }
+  const extractedPlugin = join(extracted, name);
+  auditPackage(extractedPlugin);
+  verifyPayload(extractedPlugin);
+  auditPackage(extractedPlugin);
+} finally {
+  rmSync(extracted, { recursive: true, force: true });
+}
 console.log(`built ${name}.zip (${manifest.release_id})`);

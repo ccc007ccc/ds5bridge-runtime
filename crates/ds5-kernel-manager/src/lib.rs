@@ -1,15 +1,16 @@
 //! Verify and track the kernel backend before any privileged load operation.
 //!
-//! This layer turns signed release metadata into one exact, validated module
-//! bundle and persists the attempt state that prevents failed kernel bytes from
-//! becoming a boot loop. Privileged module operations sit behind the narrow
-//! transaction traits so failure paths can be qualified without touching the
-//! running kernel.
+//! This layer turns release metadata validated under the configured trust
+//! policy into one exact module bundle and persists the attempt state that
+//! prevents failed kernel bytes from becoming a boot loop. Privileged module
+//! operations sit behind the narrow transaction traits so failure paths can be
+//! qualified without touching the running kernel.
 
 #![forbid(unsafe_code)]
 
 pub mod acquisition;
 pub mod artifact;
+pub mod cleanup;
 pub mod fetch;
 pub mod local_build;
 pub mod platform;
@@ -28,19 +29,33 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const EMBEDDED_CONTRACT_JSON: &str = include_str!("../../../config/kernel-contract.json");
-pub const CONTRACT_SCHEMA: u32 = 2;
+pub const CONTRACT_SCHEMA: u32 = 3;
 pub const STATE_SCHEMA: u32 = 5;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Contract {
     pub schema: u32,
+    pub trust: TrustContract,
     pub bundle: BundleContract,
     pub accepted_manifest_schemas: Vec<u32>,
     pub accepted_index_schemas: Vec<u32>,
     pub release: ReleaseContract,
     pub local_build: LocalBuildReleaseContract,
     pub trusted_public_keys: Vec<TrustedPublicKey>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrustContract {
+    pub metadata_signatures: MetadataSignaturePolicy,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataSignaturePolicy {
+    Disabled,
+    Required,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -192,6 +207,8 @@ pub struct Target {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactOrigin {
+    // Protocol compatibility name: metadata signatures may be disabled even
+    // though the serialized variant remains `signed_release` in schema 14.
     SignedRelease,
     ExplicitLocalBuild,
 }
@@ -410,9 +427,9 @@ pub enum Error {
     IndexChannel(String),
     #[error("release-index generation time must be nonzero")]
     IndexTime,
-    #[error("signed release-index rollback: accepted generation {accepted}, offered {offered}")]
+    #[error("release-index rollback: accepted generation {accepted}, offered {offered}")]
     IndexRollback { accepted: u64, offered: u64 },
-    #[error("signed release-index generation {0} has conflicting contents")]
+    #[error("release-index generation {0} has conflicting contents")]
     IndexEquivocation(u64),
     #[error("release-index field {0} must not be empty")]
     EmptyIndexField(&'static str),
@@ -663,6 +680,11 @@ impl Contract {
         }
         Ok(())
     }
+
+    pub fn metadata_access_configured(&self) -> bool {
+        self.trust.metadata_signatures == MetadataSignaturePolicy::Disabled
+            || !self.trusted_public_keys.is_empty()
+    }
 }
 
 pub fn verify_signed_bytes(
@@ -694,7 +716,7 @@ pub fn parse_verified_index(
     payload: &[u8],
     encoded_signature: &str,
 ) -> Result<VerifiedIndex> {
-    verify_with_trusted_key(contract, payload, encoded_signature)?;
+    verify_metadata_signature(contract, payload, encoded_signature)?;
     let index: ReleaseIndex = serde_json::from_slice(payload)?;
     validate_index(contract, &index)?;
     Ok(VerifiedIndex {
@@ -710,7 +732,7 @@ pub fn parse_verified_manifest(
     expected_sha256: &str,
 ) -> Result<VerifiedManifest> {
     verify_sha256(payload, expected_sha256)?;
-    verify_with_trusted_key(contract, payload, encoded_signature)?;
+    verify_metadata_signature(contract, payload, encoded_signature)?;
     let manifest: ArtifactManifest = serde_json::from_slice(payload)?;
     if !contract
         .accepted_manifest_schemas
@@ -794,6 +816,20 @@ pub fn verify_with_trusted_key<'a>(
     Err(Error::InvalidSignature(
         "signature did not match any trusted key".into(),
     ))
+}
+
+pub fn verify_metadata_signature<'a>(
+    contract: &'a Contract,
+    payload: &[u8],
+    encoded_signature: &str,
+) -> Result<Option<&'a str>> {
+    contract.validate()?;
+    match contract.trust.metadata_signatures {
+        MetadataSignaturePolicy::Disabled => Ok(None),
+        MetadataSignaturePolicy::Required => {
+            verify_with_trusted_key(contract, payload, encoded_signature).map(Some)
+        }
+    }
 }
 
 pub fn validate_manifest(
@@ -1294,9 +1330,9 @@ impl ManagerState {
         Ok(())
     }
 
-    /// Reject an older signed stable index, or different signed contents that
-    /// reuse the same generation number. This prevents a valid historical
-    /// signature from re-enabling an artifact revoked by a newer index.
+    /// Reject an older verified stable index, or different verified contents
+    /// that reuse the same generation number. This prevents accepted historical
+    /// metadata from re-enabling an artifact revoked by a newer index.
     pub fn accept_index(&mut self, verified: &VerifiedIndex) -> Result<()> {
         self.validate()?;
         validate_index_checkpoint(verified)?;
@@ -1882,7 +1918,11 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
     #[test]
     fn embedded_contract_is_valid_and_trusts_the_published_release_key() {
         let contract = contract();
-        assert_eq!(contract.schema, 2);
+        assert_eq!(contract.schema, 3);
+        assert_eq!(
+            contract.trust.metadata_signatures,
+            MetadataSignaturePolicy::Disabled
+        );
         assert_eq!(contract.bundle.name, "ds5bridge-native-usb");
         assert_eq!(contract.bundle.minimum_implementation_stage, 8);
         assert_eq!(contract.bundle.load_order.len(), 2);

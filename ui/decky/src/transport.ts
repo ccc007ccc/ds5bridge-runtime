@@ -73,7 +73,6 @@ export async function connect(): Promise<Transport> {
 export const bootstrapAdapter: BootstrapAdapter = {
   status: () => call<[], BootstrapResponse>("bootstrap_status"),
   install: () => call<[], BootstrapResponse>("bootstrap_install"),
-  activate: () => call<[], BootstrapResponse>("bootstrap_activate"),
-  remove: () => call<[], BootstrapResponse>("bootstrap_remove"),
-  purge: () => call<[], BootstrapResponse>("bootstrap_purge"),
+  start: () => call<[], BootstrapResponse>("bootstrap_start"),
+  completeSetup: () => call<[], BootstrapResponse>("bootstrap_complete_setup"),
 };

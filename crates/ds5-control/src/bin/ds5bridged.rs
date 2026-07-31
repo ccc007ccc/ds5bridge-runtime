@@ -46,6 +46,7 @@ const REPORT_EVERY: Duration = Duration::from_secs(2);
 /// rather than the only defence.
 const RETRY_AFTER: Duration = Duration::from_millis(500);
 const IDLE_DISCONNECT_RETRY: Duration = Duration::from_secs(5);
+const BUILD_USER_RETRY: Duration = Duration::from_secs(5);
 const BLUEZ_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
@@ -316,8 +317,11 @@ fn main() -> ExitCode {
     let mut next_attach = Instant::now();
     let mut next_idle_disconnect = Instant::now();
     let mut next_settings_retry = Instant::now();
+    let mut next_build_user_probe = Instant::now();
+    let mut build_user_ready = lifecycle.build_user_available();
     let mut idle_disconnect_pending: Option<(String, Instant)> = None;
     let mut announced = String::new();
+    let mut announced_integration_error: Option<String> = None;
     let mut kernel_auto_loader = KernelAutoLoader::new(lifecycle.load_policy());
 
     let ending = loop {
@@ -387,6 +391,17 @@ fn main() -> ExitCode {
             }
         }
 
+        if !build_user_ready && Instant::now() >= next_build_user_probe {
+            next_build_user_probe = Instant::now() + BUILD_USER_RETRY;
+            build_user_ready = lifecycle.set_build_user_if_missing(ds5_control::desktop_user());
+            if build_user_ready {
+                ds5_diagnostic::record(
+                    "kernel",
+                    "rootless local-build user became available after daemon startup",
+                );
+            }
+        }
+
         let load_policy = lifecycle.load_policy();
         kernel_auto_loader.observe_policy(load_policy);
         let startup_candidate = lifecycle.candidate_manifest(CandidateSource::LastKnownGood);
@@ -442,24 +457,49 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let attach_allowed = options.auto
+            let attach_candidate = options.auto
                 && lifecycle.runtime_bundle().can_attach()
                 && !supervisor.is_suspended()
-                && !supervisor.is_bridged();
-            if attach_allowed && controller_available {
-                match lifecycle.start_bridge(&supervisor) {
-                    Ok(state) => ds5_diagnostic::record(
-                        "supervisor",
-                        format_args!("auto_attach_ok state={}", describe(&state)),
-                    ),
+                && !supervisor.is_bridged()
+                && controller_available;
+            if attach_candidate {
+                match lifecycle.integration_ready_for_bridge() {
+                    Ok(true) => {
+                        announced_integration_error = None;
+                        match lifecycle.start_bridge(&supervisor) {
+                            Ok(state) => ds5_diagnostic::record(
+                                "supervisor",
+                                format_args!("auto_attach_ok state={}", describe(&state)),
+                            ),
+                            Err(error) => {
+                                ds5_diagnostic::record(
+                                    "supervisor",
+                                    format_args!("auto_attach_error error={error}"),
+                                );
+                                eprintln!("cannot bridge: {error}");
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        // A fresh install or userspace update deliberately
+                        // waits here until the separately confirmed service
+                        // refresh completes. Do not contend on the bootstrap
+                        // lock or fill the journal with an expected state.
+                        announced_integration_error = None;
+                    }
                     Err(error) => {
-                        ds5_diagnostic::record(
-                            "supervisor",
-                            format_args!("auto_attach_error error={error}"),
-                        );
-                        eprintln!("cannot bridge: {error}");
+                        if announced_integration_error.as_deref() != Some(error.as_str()) {
+                            ds5_diagnostic::record(
+                                "supervisor",
+                                format_args!("integration_gate_error error={error}"),
+                            );
+                            eprintln!("cannot verify bridge integration: {error}");
+                            announced_integration_error = Some(error);
+                        }
                     }
                 }
+            } else {
+                announced_integration_error = None;
             }
         }
 

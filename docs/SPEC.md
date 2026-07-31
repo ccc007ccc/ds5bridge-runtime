@@ -150,18 +150,23 @@ host output state.
   to a negative adaptive-trigger adjustment, and classic rumble remains zero.
 - Restoring defaults is page-scoped and daemon-owned. Input and Audio each use
   one control request that restores every setting displayed on that page while
-  preserving other pages; System restores only the kernel load policy.
+  preserving other pages; Kernel Modules restores only the kernel load policy.
 
 ## SteamOS and Linux packaging
 
 Decky and ordinary Linux packages are built from this repository. Kernel
-modules come from the separate `ds5bridge-kernel` artifact matrix or are built
-locally from the same source and container recipe. Artifact selection requires
-an exact kernel release, architecture, contract and cryptographic verification.
-Failure leaves the system unchanged except for recoverable project-owned
-runtime state. deb, RPM and Arch package structure and lifecycle logic are
-verified in CI; that package-level evidence does not by itself qualify another
-distribution as supported.
+modules come from the separate `ds5bridge-kernel` exact-target release workflow
+or are built from the same source for the complete running kernel. Local source
+plans bind reviewed builders per architecture rather than pre-registering
+kernel versions. Every accepted bundle requires an exact kernel release,
+architecture, contract, SHA-256, ABI, dependency, ELF, full-vermagic and product
+Stage match; project metadata signatures follow the explicit optional policy
+and default to disabled. Local `.ko` output is unsigned, and a host that
+enforces trusted module signatures blocks loading rather than weakening its
+policy. Failure leaves the system unchanged except for recoverable
+project-owned runtime state. deb, RPM and Arch package structure and lifecycle
+logic are verified in CI; that package-level evidence does not by itself
+qualify another distribution as supported.
 
 ## Acceptance criteria
 

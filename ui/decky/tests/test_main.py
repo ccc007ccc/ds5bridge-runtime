@@ -23,6 +23,9 @@ sys.path.insert(0, str(PY_MODULES))
 
 
 class Logger:
+    def error(self, _message: str) -> None:
+        pass
+
     def info(self, _message: str) -> None:
         pass
 
@@ -43,7 +46,8 @@ class FakeBootstrap:
     def __init__(self) -> None:
         self.status_calls = 0
         self.install_calls = 0
-        self.activate_calls = 0
+        self.start_calls = 0
+        self.setup_calls = 0
         self.remove_calls = 0
         self.purge_calls = 0
 
@@ -53,11 +57,15 @@ class FakeBootstrap:
 
     def install(self) -> dict[str, object]:
         self.install_calls += 1
-        return {"installed": True, "activation_required": True}
+        return {"installed": True, "daemon_running": True}
 
-    def activate(self) -> dict[str, object]:
-        self.activate_calls += 1
-        return {"installed": True, "activation_required": False}
+    def start(self) -> dict[str, object]:
+        self.start_calls += 1
+        return {"installed": True, "daemon_running": True}
+
+    def complete_setup(self) -> dict[str, object]:
+        self.setup_calls += 1
+        return {"installed": True, "integration_active": True}
 
     def remove(self) -> dict[str, object]:
         self.remove_calls += 1
@@ -73,7 +81,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main.default_bootstrap.__module__, "ds5bridge_backend.bootstrap")
         self.assertEqual(main.default_bootstrap().layout.package_root, DECKY_ROOT)
 
-    async def test_bootstrap_verbs_accept_no_caller_selected_values(self) -> None:
+    async def test_panel_bootstrap_verbs_accept_no_caller_selected_values(self) -> None:
         fixed = FakeBootstrap()
         plugin = main.Plugin()
         async def inline(function):
@@ -85,52 +93,37 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         ):
             status = await plugin.bootstrap_status()
             install = await plugin.bootstrap_install()
-            activate = await plugin.bootstrap_activate()
-            remove = await plugin.bootstrap_remove()
-            purge = await plugin.bootstrap_purge()
+            start = await plugin.bootstrap_start()
+            setup = await plugin.bootstrap_complete_setup()
 
         self.assertEqual(status, {"ok": True, "status": {"installed": False}})
         self.assertEqual(
             install,
             {
                 "ok": True,
-                "status": {"installed": True, "activation_required": True},
+                "status": {"installed": True, "daemon_running": True},
             },
         )
         self.assertEqual(
-            activate,
+            start,
             {
                 "ok": True,
-                "status": {"installed": True, "activation_required": False},
+                "status": {"installed": True, "daemon_running": True},
             },
         )
         self.assertEqual(
-            remove,
+            setup,
             {
                 "ok": True,
-                "status": {
-                    "installed": False,
-                    "removed": True,
-                    "retained_state": True,
-                },
-            },
-        )
-        self.assertEqual(
-            purge,
-            {
-                "ok": True,
-                "status": {
-                    "installed": False,
-                    "purged": True,
-                    "retained_state": False,
-                },
+                "status": {"installed": True, "integration_active": True},
             },
         )
         self.assertEqual(fixed.status_calls, 1)
         self.assertEqual(fixed.install_calls, 1)
-        self.assertEqual(fixed.activate_calls, 1)
-        self.assertEqual(fixed.remove_calls, 1)
-        self.assertEqual(fixed.purge_calls, 1)
+        self.assertEqual(fixed.start_calls, 1)
+        self.assertEqual(fixed.setup_calls, 1)
+        self.assertEqual(fixed.remove_calls, 0)
+        self.assertEqual(fixed.purge_calls, 0)
 
     async def test_plugin_unload_only_closes_the_socket_relay(self) -> None:
         fixed = FakeBootstrap()
@@ -148,6 +141,12 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(unloading.done())
         plugin._bootstrap_lock.release()
         await unloading
+
+    def test_loader_uninstall_hook_is_not_used_for_persistent_cleanup(self) -> None:
+        # Decky Loader calls the same hook while replacing a plugin version.
+        # Persistent state is therefore removed only by the explicit module
+        # lifecycle action, never by a backend self-uninstall hook.
+        self.assertFalse(hasattr(main.Plugin(), "_uninstall"))
 
 
 if __name__ == "__main__":

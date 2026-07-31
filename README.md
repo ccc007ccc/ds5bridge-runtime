@@ -72,9 +72,12 @@ signed kernel releases. No Decky ZIP or ordinary Linux package may contain a
   contract and verified manifest.
 - Modules load after boot and are never placed in the initramfs or made
   boot-critical.
-- Install does not start services, restart Bluetooth or load modules.
-- Activation is a separate confirmation because restarting Bluetooth
-  disconnects every Bluetooth device.
+- Decky installation starts only the management daemon; it does not restart
+  Bluetooth or WirePlumber and does not load modules. Ordinary Linux packages
+  still only enable the service for a later boot.
+- First-time setup is offered only after module load and separately confirms a
+  WirePlumber refresh plus Bluetooth restart, which disconnects every Bluetooth
+  device.
 - Runtime and cleanup operate only on exact project-owned objects. Ambiguous or
   foreign ConfigFS, UDC, udev or state objects fail closed.
 - A failed teardown blocks automatic retry until exact recovery succeeds.

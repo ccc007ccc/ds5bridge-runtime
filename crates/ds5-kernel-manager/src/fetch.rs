@@ -1,4 +1,4 @@
-//! Bounded acquisition of signed release metadata and compressed modules.
+//! Bounded acquisition of release metadata and compressed modules.
 //!
 //! Public methods construct every URL from the embedded repository contract.
 //! Redirects are followed manually so every hop is checked before a connection
@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
-    artifact, local_build, Contract, Error, IndexArtifact, Target, ValidatedBundle,
-    ValidatedModule, VerifiedIndex,
+    artifact, local_build, Contract, Error, IndexArtifact, MetadataSignaturePolicy, Target,
+    ValidatedBundle, ValidatedModule, VerifiedIndex,
 };
 
 pub const MAX_INDEX_SIZE: u64 = 4 * 1024 * 1024;
@@ -289,10 +289,15 @@ impl ReleaseFetcher {
         let payload = self
             .client
             .fetch_bytes(payload_url, payload_limit, timeout)?;
-        let signature = self
-            .client
-            .fetch_bytes(signature_url, MAX_SIGNATURE_SIZE, timeout)?;
-        let signature = String::from_utf8(signature).map_err(|_| FetchError::SignatureEncoding)?;
+        let signature = match self.contract.trust.metadata_signatures {
+            MetadataSignaturePolicy::Disabled => String::new(),
+            MetadataSignaturePolicy::Required => {
+                let signature =
+                    self.client
+                        .fetch_bytes(signature_url, MAX_SIGNATURE_SIZE, timeout)?;
+                String::from_utf8(signature).map_err(|_| FetchError::SignatureEncoding)?
+            }
+        };
         Ok(FetchedSignedDocument { payload, signature })
     }
 
@@ -946,7 +951,8 @@ mod tests {
 
     #[test]
     fn signed_index_and_manifest_are_bounded_and_hash_bound() {
-        let contract = contract();
+        let mut contract = contract();
+        contract.trust.metadata_signatures = MetadataSignaturePolicy::Required;
         let index_path = release_path(&format!(
             "latest/download/{}",
             contract.release.stable_index_asset
@@ -990,8 +996,29 @@ mod tests {
     }
 
     #[test]
+    fn default_metadata_policy_does_not_request_signature_assets() {
+        let contract = contract();
+        assert_eq!(
+            contract.trust.metadata_signatures,
+            MetadataSignaturePolicy::Disabled
+        );
+        let index_path = release_path(&format!(
+            "latest/download/{}",
+            contract.release.stable_index_asset
+        ));
+        let (base_url, handle) = server(vec![Reply::ok(index_path, b"index")]);
+        let fetcher =
+            ReleaseFetcher::for_test(&contract, base_url, Duration::from_secs(2)).unwrap();
+        let index = fetcher.fetch_stable_index_document().unwrap();
+        assert_eq!(index.payload, b"index");
+        assert!(index.signature.is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn public_metadata_api_never_returns_unverified_remote_bytes() {
         let mut contract = contract();
+        contract.trust.metadata_signatures = MetadataSignaturePolicy::Required;
         contract.trusted_public_keys.clear();
         let index_path = release_path(&format!(
             "latest/download/{}",

@@ -1,5 +1,8 @@
 {
-  "schema": 2,
+  "schema": 3,
+  "trust": {
+    "metadata_signatures": "disabled"
+  },
   "bundle": {
     "name": "ds5bridge-native-usb",
     "minimum_implementation_stage": 8,
@@ -35,7 +38,7 @@
     "stable_index_signature_asset": "ds5bridge-kernel-stable-index.json.minisig"
   },
   "local_build": {
-    "release_tag": "kernel-local-build-source-0002",
+    "release_tag": "kernel-local-build-source-0003",
     "plan_asset": "ds5bridge-local-build-plan.json",
     "plan_signature_asset": "ds5bridge-local-build-plan.json.minisig",
     "source_asset": "ds5bridge-kernel-source.tar.zst"

@@ -31,13 +31,13 @@
     "intervals": "到达间隔",
     "diagnostics": "诊断信息",
     "audio": "音频",
-    "system": "系统"
+    "system": "SteamOS 与内核模块"
   },
   "nav": {
     "overview": "概览",
-    "input": "输入",
+    "input": "反馈与输入",
     "audio": "音频",
-    "system": "系统",
+    "system": "内核模块",
     "diagnostics": "诊断"
   },
   "decky": {
@@ -45,10 +45,8 @@
     "settings": "设置与工具",
     "inputDescription": "USB 轮询、三类反馈力度和闲置断连",
     "audioDescription": "路由、麦克风、硬件增益、时序与声道调校",
-    "systemDescription": "内核模块生命周期与 Decky 系统集成",
+    "systemDescription": "安装、加载、停止或删除当前 Linux 内核模块",
     "diagnosticsDescription": "用于排查问题的完整运行状态",
-    "integration": "Decky 系统集成",
-    "integrationDescription": "查看安装包校验、安装、激活和清理状态",
     "kernelActions": "内核模块操作"
   },
   "defaults": {
@@ -63,7 +61,7 @@
     "confirm": {
       "input": "要把输入页的所有设置恢复为默认值吗？",
       "audio": "要把音频页的所有设置恢复为默认值吗？",
-      "system": "要把系统页的加载策略恢复为默认值吗？"
+      "system": "要把内核模块页的加载策略恢复为默认值吗？"
     }
   },
   "system": {
@@ -78,9 +76,17 @@
     },
     "distribution": "发行版",
     "kernel": "运行中的内核",
+    "installedSource": "安装来源",
+    "moduleStatus": {
+      "label": "模块状态",
+      "missing": "未安装",
+      "installed": "已安装，尚未加载",
+      "loaded": "已加载",
+      "foreign": "检测到外来或无法验证的模块"
+    },
     "provider": "适配来源",
     "security": "模块安全策略",
-    "release": "签名发布版",
+    "release": "网络发布版",
     "ownership": "管理器所有权",
     "modules": "内核模块包",
     "modulesUnknown": "暂时无法读取模块状态。",
@@ -112,11 +118,11 @@
       "invalid": "验证失败"
     },
     "origin": {
-      "signed_release": "签名发布版",
-      "explicit_local_build": "本地构建"
+      "signed_release": "网络下载",
+      "explicit_local_build": "本地可复现构建"
     },
     "releaseState": {
-      "unconfigured": "未配置信任公钥",
+      "unconfigured": "发布元数据不可用",
       "not_refreshed": "尚未检查",
       "exact": "存在精确匹配模块包",
       "no_exact": "没有精确匹配的预编译包",
@@ -126,18 +132,64 @@
     "job": {
       "label": "内核操作",
       "kind": {
-        "refresh_releases": "检查签名发布版",
+        "refresh_releases": "检查网络发布版",
         "install_prebuilt": "安装预编译模块包",
         "build_local": "构建当前内核模块包",
         "load_selected": "加载候选版本",
         "load_last_known_good": "加载已验收版本",
-        "unload": "卸载模块"
+        "unload": "停止模块",
+        "remove": "删除模块"
       },
       "state": {
         "idle": "空闲",
         "running": "执行中",
         "succeeded": "已完成",
         "failed": "失败"
+      },
+      "preparing": "正在准备…",
+      "elapsed": "已用 {seconds} 秒",
+      "steps": "进度 {completed} / {total}",
+      "resultManifest": "结果清单：{manifest}",
+      "showDetails": "展开任务记录",
+      "hideDetails": "收起任务记录",
+      "detailsHint": "查看阶段历史和有界的实时日志尾部。",
+      "stage": {
+        "probing_platform": "探测 SteamOS 与运行中的内核",
+        "fetching_release_index": "下载发布索引",
+        "validating_release_index": "验证发布索引",
+        "validating_snapshot": "验证当前发布快照",
+        "fetching_manifest": "下载模块包清单",
+        "checking_cache": "检查本地模块缓存",
+        "downloading_modules": "下载精确内核模块",
+        "publishing_cache": "发布已验证模块缓存",
+        "selecting_candidate": "选择可加载模块包",
+        "fetching_build_plan": "下载本地构建源码计划",
+        "selecting_build_target": "解析当前运行内核与 headers",
+        "creating_build_workspace": "创建隔离构建工作区",
+        "downloading_source": "下载内核源码",
+        "verifying_source": "验证内核源码",
+        "preparing_container": "准备 rootless Podman 容器",
+        "building_container_image": "下载并准备临时编译链",
+        "compiling_first": "第一次编译内核模块",
+        "compiling_second": "第二次编译内核模块",
+        "cleaning_container": "清理构建容器",
+        "comparing_builds": "比较两次构建产物",
+        "cleaning_workspace": "清理构建工作区",
+        "validating_candidate": "验证候选模块包",
+        "recording_attempt": "记录模块事务",
+        "loading_dependencies": "加载内核依赖",
+        "loading_modules": "加载 DS5Bridge 模块",
+        "qualifying_runtime": "验证模块运行状态",
+        "recording_loaded": "记录已加载状态",
+        "stopping_bridge": "停止桥接",
+        "unloading_modules": "卸载 DS5Bridge 模块",
+        "recording_stopped": "记录已停止状态",
+        "validating_kernel_state": "验证模块管理状态",
+        "validating_kernel_cache": "验证模块缓存",
+        "validating_kernel_residue": "验证构建与下载残留",
+        "removing_build_storage": "清理本地构建存储",
+        "removing_kernel_files": "删除模块文件与缓存",
+        "finalizing_cleanup": "确认模块环境已清理"
       }
     },
     "providerName": {
@@ -160,41 +212,78 @@
     },
     "appliesWhenIdle": "当前桥接停止后应用此策略。",
     "action": {
-      "refresh": "刷新",
-      "install": "安装",
-      "build": "本地构建",
-      "load": "加载",
-      "unload": "卸载",
-      "remove": "移除"
+      "refresh": "重新探测",
+      "refreshHint": "仅重新检查当前内核、Podman、headers 和模块签名策略，不访问网络。",
+      "install": "网络下载安装",
+      "build": "本地构建并安装",
+      "load": "加载模块",
+      "unload": "停止模块",
+      "remove": "删除模块",
+      "installModules": "安装模块",
+      "installModulesHint": "选择为当前完整内核版本本地构建，或检查精确匹配的网络下载。",
+      "loadModules": "加载模块",
+      "loadModulesHint": "加载已验证且精确匹配当前运行内核的模块包。",
+      "stopModules": "停止模块",
+      "stopModulesHint": "停止桥接并卸载模块；保留模块文件，以后可以再次加载。",
+      "deleteModules": "删除模块",
+      "deleteModulesHint": "自动停止并卸载模块，再清除模块文件、缓存、下载、构建和管理状态。",
+      "openDiagnostics": "打开诊断"
+    },
+    "recovery": {
+      "runtimeBlocked": "当前内核运行状态不能被安全替换。",
+      "openDiagnosticsHint": "先核对已加载模块、原生 USB/音频对象、所有权证据和具体失败原因。",
+      "useDiagnostics": "请打开诊断查看精确的所有权和运行状态证据；DS5Bridge 不会覆盖或删除无法验证的运行环境。",
+      "deleteStaleHint": "当前没有模块运行，但旧启动或旧内核记录仍阻止干净安装。请先删除 DS5Bridge 已验证的模块状态。"
     },
     "confirm": {
       "build": "要为当前这个精确内核版本本地构建模块吗？",
-      "remove": "要移除缓存的 DS5Bridge 内核模块吗？"
+      "stop": "停止桥接并卸载当前由 DS5Bridge 管理的内核模块吗？模块文件和缓存会保留。",
+      "remove": "删除模块会先停止桥接并卸载由 DS5Bridge 管理的模块，然后清除模块文件、已验证缓存、下载、本地构建和模块管理状态。不会删除 Decky 插件，也不会删除普通用户设置。是否继续？"
     },
+    "installSource": {
+      "title": "安装内核模块",
+      "description": "DS5Bridge 不在插件中捆绑内核模块。请选择一种适配当前完整内核版本的来源。",
+      "local": "本地构建并安装",
+      "localHint": "使用 rootless Podman、验证过的源码和匹配 headers，为当前完整运行内核构建。",
+      "network": "下载并安装模块",
+      "networkHint": "只下载架构和完整内核版本精确匹配且通过完整校验的模块包。",
+      "loadBlockedHint": "仍可先准备模块包，但在当前内核允许之前，DS5Bridge 无法加载它。",
+      "check": "检查网络下载",
+      "checking": "正在检查网络下载",
+      "exactFound": "已找到精确匹配。现在可以选择下载并安装。",
+      "noExact": "没有适配当前完整内核版本的模块包；请使用本地构建。",
+      "checkFailed": "检查失败。请查看页面错误或诊断信息。",
+      "close": "关闭"
+    },
+    "moduleLoaded": "已加载",
+    "moduleStopped": "未加载",
     "confirmAction": "确认",
     "cancelAction": "取消",
     "reason": {
       "status_not_probed": "正在等待系统服务状态。",
       "not_implemented": "当前开发版本尚未开放此操作。",
-      "release_key_not_configured": "尚未配置正式的内核发布签名公钥，远程安装已禁用。",
-      "release_not_refreshed": "安装预编译模块包前请先检查签名发布版。",
-      "release_no_exact_artifact": "没有签名预编译包精确匹配当前架构和完整内核版本。",
-      "release_artifact_revoked": "精确匹配的签名模块包已被撤销，不能安装或再次加载。",
-      "release_refresh_failed": "无法刷新签名发布状态。",
-      "release_fetch_failed": "无法下载或验证签名发布版。",
-      "release_index_rejected": "签名发布索引因回滚或内容冲突被拒绝。",
+      "release_key_not_configured": "已启用严格元数据验证，但没有配置受信任的发布公钥。",
+      "release_not_refreshed": "安装预编译模块包前请先检查网络发布版。",
+      "release_no_exact_artifact": "没有预编译模块包精确匹配当前架构和完整内核版本。",
+      "release_artifact_revoked": "精确匹配的网络模块包已被撤销，不能安装或再次加载。",
+      "release_refresh_failed": "无法刷新网络发布状态。",
+      "release_fetch_failed": "无法下载或验证网络发布元数据。",
+      "release_index_rejected": "发布索引因回滚或内容冲突被拒绝。",
       "release_install_blocked": "已有记录中的内核事务，当前不能更改所选模块包。",
       "release_not_installable": "当前发布快照中没有可安装的精确模块包。",
       "release_snapshot_stale": "发布快照已不匹配当前内核或已接受索引，请重新刷新。",
       "release_install_failed": "无法安全准备或缓存预编译模块包。",
       "kernel_state_invalid": "持久化内核管理器状态无效或路径不安全。",
-      "local_build_fetch_failed": "无法下载并验证签名的本地构建计划或源码。",
-      "local_build_no_exact_target": "签名本地构建计划中没有精确匹配当前架构和完整内核版本的目标。",
-      "local_build_requires_podman": "SteamOS 的规范构建流程需要 rootless Podman。",
+      "local_build_fetch_failed": "无法下载或验证本地构建计划与源码。",
+      "local_build_source_unpublished": "项目尚未发布此版本所需的本地构建计划或源码附件；这不是本机 Podman、headers 或编译器配置错误。",
+      "local_build_requires_podman": "一键本地构建需要 rootless Podman；编译链会在临时容器内准备。",
+      "local_build_missing_headers": "缺少当前内核的 headers。SteamOS 请刷新系统探测；其他 Linux 请先安装与 uname -r 完全对应的内核 headers。",
+      "local_build_missing_executor_tools": "缺少受信任的本地构建执行器（setpriv 或 rm）。请安装/修复系统基础工具后重新探测；构建不会修改宿主工具链。",
+      "local_build_architecture_unsupported": "当前 CPU 架构没有可用的本地构建器。",
+      "local_build_headers_unsafe": "当前内核 headers 路径或内容不可信，已拒绝挂载。",
       "local_build_user_unavailable": "没有可用于 rootless 构建的已授权桌面用户。",
-      "local_build_provider_unsupported": "当前发行版没有 DS5Bridge 规范本地构建 provider。",
-      "local_build_stage_too_low": "构建出的模块包低于当前用户态版本要求的实现阶段。",
-      "local_build_output_rejected": "本地构建产物未满足签名计划和内核模块包合同。",
+      "local_build_stage_too_low": "项目发布的内核源码尚未达到当前用户态要求的实现阶段；这不是本机编译失败，也不需要用户补跑资格测试。",
+      "local_build_output_rejected": "本地构建产物未满足源码计划和内核模块包合同。",
       "local_build_not_reproducible": "两次隔离构建生成了不同的产物。",
       "local_build_failed": "隔离的本地内核构建失败。",
       "module_lifecycle_not_implemented": "当前开发版本尚未启用安全的模块移除。",
@@ -203,6 +292,7 @@
       "module_signature_required": "当前内核要求受信任的模块签名。",
       "module_already_loaded": "所选模块包已经加载。",
       "module_runtime_not_empty": "加载新模块前必须先处理当前存在的 DS5Bridge 模块或 USB/音频对象。",
+      "candidate_already_installed": "当前内核的精确模块包已经安装；请先加载或删除，再选择其他来源。",
       "candidate_missing": "请先安装或构建当前内核的精确模块包。",
       "candidate_stale": "所选模块包属于另一个内核版本。",
       "candidate_invalid": "所选缓存未通过完整性验证。",
@@ -256,82 +346,69 @@
   "connection": {
     "connecting": "正在连接桥接守护进程…",
     "unreachable": "桥接守护进程未运行。启动 ds5bridged 后，本面板会自动连上。",
-    "incompatible": "守护进程使用协议 {theirs}，本界面使用 {ours}。请更新其中较旧的一方。"
+    "incompatible": "守护进程使用协议 {theirs}，本界面使用 {ours}。请更新其中较旧的一方。",
+    "badge": {
+      "connecting": "正在连接",
+      "unreachable": "后台未连接",
+      "incompatible": "需要更新"
+    }
   },
   "bootstrap": {
-    "title": "安装 DS5Bridge 系统服务",
+    "title": "DS5Bridge 系统组件",
     "checking": "正在校验插件内置的用户态文件并检查系统安装状态…",
     "error": "固定 bootstrap 无法验证插件包或当前安装状态。",
     "retry": "重新检查",
     "missing": "系统服务尚未安装。",
+    "damaged": "已记录 DS5Bridge 版本 {release}，但它管理的系统集成不完整或已与该版本不一致。",
     "installed": "系统文件已从版本 {release} 安装。",
     "package": "插件内置用户态版本：{version}",
-    "activation": "安装已经完成。你可以重启 Steam Deck，或在查看下方影响后立即显式激活。安装过程本身没有重启蓝牙，也没有加载内核模块。",
-    "active": "蓝牙与 DS5Bridge 系统服务已经激活，本面板会自动连接守护进程。",
-    "activationConfirm": "激活会立即重启系统服务并中断蓝牙连接。请确认以下固定动作：",
+    "serviceReady": "DS5Bridge 管理后台已就绪；蓝牙和音频服务尚未因安装而重启。",
+    "recovery": "系统组件已经安装，但 DS5Bridge 管理后台没有运行。恢复它不会重启蓝牙。",
+    "kernelBlocked": "请先在概览完成 DS5Bridge 用户态组件的安装、更新或后台恢复，再操作内核模块。",
     "confirm": "请确认以下固定的 root 系统改动：",
     "working": "正在安装…",
-    "workingActivate": "正在激活…",
-    "workingRemove": "正在移除系统集成…",
-    "workingPurge": "正在清除保留数据…",
-    "activationChange": {
-      "bluetooth": "重启 bluetooth.service，让 BlueZ 加载已验证的 DS5Bridge hook；所有已连接的蓝牙设备（包括手柄）都会断开。",
-      "service": "在蓝牙之后重启 ds5bridge.service；当前 DS5Bridge 会话会先停止，随后重新启动控制守护进程。",
-      "module": "守护进程可能依照已保存的开机策略加载由管理器精确验证并拥有的内核模块包；不会接受未验证模块。"
-    },
+    "workingRepair": "正在修复…",
+    "workingStart": "正在恢复…",
+    "workingSetup": "正在完成设置…",
     "change": {
       "versioned": "把已验证的守护进程和蓝牙 hook 复制到 /var/lib/ds5bridge/versions/，并原子更新 /var/lib/ds5bridge/current。",
       "service": "写入 /etc/systemd/system/ds5bridge.service 与 /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf，并为下次开机创建 /etc/systemd/system/multi-user.target.wants/ds5bridge.service。",
       "audio": "写入 /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf。",
-      "noStart": "安装时不启动或重启服务，也不加载内核模块。"
+      "startsService": "安装完成后只启动 DS5Bridge 管理后台；不重启蓝牙，也不加载内核模块。",
+      "updateStopsBridge": "如果当前正在桥接，更新会先停止桥接和旧管理后台，再切换到新版本；手柄会交还系统，但 Bluetooth 不会在这一步重启。",
+      "updateRequiresSetup": "更新后会重新进入“集成待生效”状态；已加载模块可以保留，但必须再次完成服务刷新后才允许桥接。",
+      "repairStopsBridge": "修复会先停止旧桥接和管理后台，再恢复经验证的系统组件；手柄会交还系统，但 Bluetooth 不会在这一步重启。",
+      "repairRequiresSetup": "修复后会重新进入“集成待生效”状态；已加载模块可以保留，但必须再次完成服务刷新后才允许桥接。"
     },
-    "maintenance": {
-      "title": "Decky 系统集成",
-      "installed": "Decky 管理的系统集成已从版本 {release} 安装。",
-      "notInstalled": "没有已验证的 Decky 系统集成。",
-      "removed": "系统集成已移除；/var/lib/ds5bridge 下的版本化用户态文件、设置、管理器状态与已验证内核缓存均已保留。",
-      "purged": "已永久清除通过验证的 DS5Bridge 保留数据。",
-      "refresh": "重新检查移除条件",
-      "confirm": "移除系统集成会停止守护进程并中断蓝牙。请确认以下固定动作：",
-      "purgeConfirm": "Purge 会永久删除通过验证的 DS5Bridge 数据。请单独确认这项固定操作：",
-      "retainedData": "已验证的保留数据：{data}",
-      "blocked": {
-        "runtime_not_empty": "请先停止桥接并卸载由管理器拥有的项目内核模块包，再移除系统集成。",
-        "not_installed": "没有可移除的已验证系统集成。"
-      },
-      "purgeBlocked": {
-        "retained_state_unsafe": "/var/lib/ds5bridge 下存在未知 schema、额外文件、链接、异常所有者或权限，Purge 已被阻止。",
-        "no_retained_state": "没有可清除的 DS5Bridge 保留数据。",
-        "system_integration_present": "请先完整移除已验证的 DS5Bridge 系统集成，再清除保留数据。",
-        "daemon_running": "请先停止 DS5Bridge 守护进程，再清除保留数据。",
-        "runtime_not_empty": "请先卸载由管理器拥有的内核模块包并清空项目运行时对象，再清除保留数据。"
-      },
+    "overview": {
+      "installHint": "安装经插件清单验证的用户态组件并启动管理后台；不会捆绑、加载内核模块或重启蓝牙。",
+      "repairHint": "恢复经验证的用户态组件并重启管理后台。这可能会停止旧桥接；此时不会重启蓝牙或音频，之后需要重新完成首次设置。",
+      "startHint": "只恢复管理后台，不重启蓝牙或音频服务。",
+      "setupHint": "在模块已经加载后刷新音频策略与蓝牙 hook；所有蓝牙设备会暂时断开。"
+    },
+    "setup": {
+      "title": "完成首次设置",
+      "required": "内核模块已经加载。还需让当前 WirePlumber 与 BlueZ 实例读取新集成，之后才能开始桥接。",
+      "completed": "系统集成已经生效。请重新连接 DualSense；手柄出现后 DS5Bridge 会自动开始桥接，下方开关可用于停止或再次启动。",
+      "confirm": "这一步会短暂刷新桌面音频策略并断开所有蓝牙设备。请确认以下固定动作：",
       "change": {
-        "daemon": "停止 ds5bridge.service；只有桥接已停止且项目内核/运行时对象均已清空时才能移除。",
-        "files": "只移除已验证的 ds5bridge.service 单元、蓝牙 hook drop-in、multi-user.target.wants 链接与 WirePlumber 规则。",
-        "bluetooth": "重新加载 systemd 后重启 bluetooth.service，让 BlueZ 卸载 hook；所有已连接的蓝牙设备都会断开。",
-        "retain": "保留 /var/lib/ds5bridge，包括版本化用户态文件、设置、管理器状态与已验证内核缓存；Purge 是独立操作，本次不会执行。"
-      },
-      "purgeChange": {
-        "versions": "删除已验证的 /var/lib/ds5bridge/current 链接及所有 schema 1 版本化用户态发布。",
-        "settings": "删除受支持的 settings.json 与 lifecycle.json 数据。",
-        "kernel": "删除受支持的内核管理器状态、已验证缓存、有界下载目录与有收据的本地构建工作区。",
-        "safety": "遇到未知 schema 或额外路径就拒绝；不重启服务、不触碰蓝牙，也不加载或卸载模块。rootless Podman 存储只会以收据记录的用户身份删除。"
+        "wireplumber": "重启当前 SteamOS 用户的 wireplumber.service，让 DS5Bridge USB 音频规则生效；桌面音频路由会短暂刷新。",
+        "bluetooth": "随后重启 bluetooth.service，让 BlueZ 加载已验证的 DS5Bridge hook；所有已连接蓝牙设备都会断开。",
+        "reconnect": "服务恢复后重新连接 DualSense；系统会验证两个新服务实例都在本次安装之后启动。"
       }
     },
     "action": {
-      "install": "查看安装内容",
-      "update": "查看更新内容",
-      "activate": "查看激活影响",
-      "remove": "查看系统移除影响",
-      "purge": "查看永久清除影响",
+      "install": "安装 DS5Bridge",
+      "repair": "修复 DS5Bridge",
+      "update": "更新 DS5Bridge",
+      "start": "恢复 DS5Bridge",
+      "completeSetup": "刷新服务并完成设置",
       "cancel": "取消",
       "confirm": {
         "install": "确认安装",
+        "repair": "确认修复",
         "update": "确认更新",
-        "activate": "重启蓝牙并激活",
-        "remove": "停止服务并移除系统集成",
-        "purge": "永久清除已验证数据"
+        "completeSetup": "确认刷新并完成设置"
       }
     }
   },
@@ -362,7 +439,7 @@
     "connection": "连接",
     "protocol": "协议版本",
     "loadPolicy": "加载策略",
-    "release": "签名发布版",
+    "release": "网络发布版",
     "releaseDetail": "发布详情",
     "selectedCandidate": "已选候选版本",
     "selectedCandidateDetail": "候选版本详情",

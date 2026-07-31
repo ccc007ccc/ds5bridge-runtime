@@ -1,13 +1,13 @@
 //! Read-only host facts used by every distribution provider.
 //!
 //! This module never executes a command and never decides that a module is
-//! compatible. It reports bounded, typed inputs; the signed release selector
-//! and provider-specific build planner make the later decisions.
+//! compatible. It reports bounded, typed inputs; the release selector and
+//! provider-specific build planner make the later decisions.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -120,18 +120,24 @@ pub enum ContainerEngine {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeadersSource {
-    ProviderArchive,
-    Installed { path: String },
+    ProviderArchive {
+        package: String,
+        version: String,
+        repository_suffix: String,
+    },
+    Installed {
+        path: String,
+    },
     Missing,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildReadiness {
-    ProviderTargetRequired,
     CandidateInputsPresent,
     MissingContainer,
     MissingHeaders,
+    MissingExecutorTools,
     UnsupportedArchitecture,
 }
 
@@ -145,6 +151,8 @@ pub struct ProbePaths {
     pub cmdline: PathBuf,
     pub efi_vars: PathBuf,
     pub modules_root: PathBuf,
+    pub pacman_conf: PathBuf,
+    pub filesystem_root: PathBuf,
     pub systemd_runtime: PathBuf,
     pub openrc_runtime: PathBuf,
     pub command_dirs: Vec<PathBuf>,
@@ -161,6 +169,8 @@ impl Default for ProbePaths {
             cmdline: "/proc/cmdline".into(),
             efi_vars: "/sys/firmware/efi/efivars".into(),
             modules_root: "/lib/modules".into(),
+            pacman_conf: "/etc/pacman.conf".into(),
+            filesystem_root: "/".into(),
             systemd_runtime: "/run/systemd/system".into(),
             openrc_runtime: "/run/openrc".into(),
             command_dirs: vec!["/usr/bin".into(), "/usr/local/bin".into(), "/bin".into()],
@@ -181,6 +191,8 @@ impl ProbePaths {
             cmdline: at("/proc/cmdline"),
             efi_vars: at("/sys/firmware/efi/efivars"),
             modules_root: at("/lib/modules"),
+            pacman_conf: at("/etc/pacman.conf"),
+            filesystem_root: root.to_owned(),
             systemd_runtime: at("/run/systemd/system"),
             openrc_runtime: at("/run/openrc"),
             command_dirs: vec![at("/usr/bin"), at("/usr/local/bin"), at("/bin")],
@@ -254,13 +266,27 @@ pub fn probe(paths: &ProbePaths, raw_architecture: &str) -> Result<HostPlatform>
     } else {
         InitSystem::Unknown
     };
-    let container_engine = find_executable(&paths.command_dirs, "podman")
-        .then_some(ContainerEngine::Podman)
-        .or_else(|| {
-            find_executable(&paths.command_dirs, "docker").then_some(ContainerEngine::Docker)
-        });
+    let trusted_uid = trusted_filesystem_uid(&paths.filesystem_root);
+    let container_engine = trusted_uid.and_then(|trusted_uid| {
+        find_trusted_executable(&paths.command_dirs, "podman", trusted_uid)
+            .then_some(ContainerEngine::Podman)
+            .or_else(|| {
+                find_trusted_executable(&paths.command_dirs, "docker", trusted_uid)
+                    .then_some(ContainerEngine::Docker)
+            })
+    });
+    let executor_tools_ready = trusted_uid.is_some_and(|trusted_uid| {
+        ["setpriv", "rm"]
+            .into_iter()
+            .all(|name| find_trusted_executable(&paths.command_dirs, name, trusted_uid))
+    });
     let headers = detect_headers(paths, &kernel_release, provider);
-    let readiness = build_readiness(provider, architecture_supported, container_engine, &headers);
+    let readiness = build_readiness(
+        architecture_supported,
+        container_engine,
+        &headers,
+        executor_tools_ready,
+    );
 
     Ok(HostPlatform {
         target: Target {
@@ -561,32 +587,228 @@ fn unsigned_policy(
     }
 }
 
-fn find_executable(directories: &[PathBuf], name: &str) -> bool {
-    directories.iter().any(|directory| {
-        fs::metadata(directory.join(name))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    })
+fn trusted_filesystem_uid(root: &Path) -> Option<u32> {
+    let metadata = fs::symlink_metadata(root).ok()?;
+    (metadata.is_dir() && !metadata.file_type().is_symlink()).then(|| metadata.uid())
+}
+
+fn find_trusted_executable(directories: &[PathBuf], name: &str, trusted_uid: u32) -> bool {
+    for directory in directories {
+        let path = directory.join(name);
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        return metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == trusted_uid
+            && metadata.mode() & 0o022 == 0
+            && metadata.mode() & 0o111 != 0;
+    }
+    false
 }
 
 fn detect_headers(paths: &ProbePaths, kernel_release: &str, provider: Provider) -> HeadersSource {
     if provider == Provider::SteamOs {
-        return HeadersSource::ProviderArchive;
+        return detect_steamos_headers(paths, kernel_release).unwrap_or(HeadersSource::Missing);
     }
     let path = paths.modules_root.join(kernel_release).join("build");
-    if path.is_dir() {
-        HeadersSource::Installed {
-            path: path.display().to_string(),
+    if let Ok(canonical) = fs::canonicalize(&path) {
+        if canonical.is_dir() && installed_headers_path_allowed(paths, kernel_release, &canonical) {
+            return HeadersSource::Installed {
+                path: canonical.display().to_string(),
+            };
         }
-    } else {
-        HeadersSource::Missing
     }
+    HeadersSource::Missing
+}
+
+fn detect_steamos_headers(paths: &ProbePaths, kernel_release: &str) -> Option<HeadersSource> {
+    let trusted_uid = fs::symlink_metadata(&paths.filesystem_root).ok()?.uid();
+    let package = read_trusted_text_optional(
+        trusted_uid,
+        &paths.modules_root.join(kernel_release).join("pkgbase"),
+        MAX_SMALL_FILE,
+    )?;
+    let package = package.trim();
+    if !safe_package_name(package) {
+        return None;
+    }
+    let pacman_conf = read_trusted_text_optional(trusted_uid, &paths.pacman_conf, MAX_OS_RELEASE)?;
+    let database = pacman_database_path(paths, &pacman_conf)?;
+    let version = installed_pacman_version(&database.join("local"), package, trusted_uid)?;
+    let repository_suffix = steamos_repository_suffix(&pacman_conf)?;
+    Some(HeadersSource::ProviderArchive {
+        package: format!("{package}-headers"),
+        version,
+        repository_suffix,
+    })
+}
+
+fn pacman_database_path(paths: &ProbePaths, config: &str) -> Option<PathBuf> {
+    let configured = config.lines().find_map(|source| {
+        let line = source.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "DBPath").then(|| value.trim())
+    });
+    let value = configured.unwrap_or("/var/lib/pacman");
+    if !value.starts_with('/')
+        || value.len() > 4096
+        || value.contains(char::is_whitespace)
+        || value.split('/').any(|part| part == "..")
+    {
+        return None;
+    }
+    let relative = value.trim_start_matches('/');
+    let path = paths.filesystem_root.join(relative);
+    let canonical = fs::canonicalize(path).ok()?;
+    let root = fs::canonicalize(&paths.filesystem_root).ok()?;
+    (canonical.starts_with(root) && canonical.is_dir()).then_some(canonical)
+}
+
+fn installed_pacman_version(
+    local_database: &Path,
+    package: &str,
+    trusted_uid: u32,
+) -> Option<String> {
+    let mut found = None;
+    let database_metadata = fs::symlink_metadata(local_database).ok()?;
+    if !database_metadata.is_dir()
+        || database_metadata.file_type().is_symlink()
+        || database_metadata.uid() != trusted_uid
+        || database_metadata.mode() & 0o022 != 0
+    {
+        return None;
+    }
+    let entries = fs::read_dir(local_database).ok()?;
+    for entry in entries.take(4096) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != trusted_uid
+            || metadata.mode() & 0o022 != 0
+        {
+            continue;
+        }
+        let Some(desc) =
+            read_trusted_text_optional(trusted_uid, &entry.path().join("desc"), MAX_SMALL_FILE)
+        else {
+            continue;
+        };
+        let Some(fields) = pacman_desc_fields(&desc) else {
+            continue;
+        };
+        if fields.get("NAME").map(String::as_str) != Some(package) {
+            continue;
+        }
+        let version = fields.get("VERSION")?.to_owned();
+        if !safe_value(&version, 256) || version.contains(char::is_whitespace) || found.is_some() {
+            return None;
+        }
+        found = Some(version);
+    }
+    found
+}
+
+fn read_trusted_text_optional(trusted_uid: u32, path: &Path, maximum: u64) -> Option<String> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != trusted_uid
+        || metadata.mode() & 0o022 != 0
+    {
+        return None;
+    }
+    let bytes = read_bounded(path, maximum).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn pacman_desc_fields(input: &str) -> Option<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    let mut lines = input.lines();
+    while let Some(line) = lines.next() {
+        if !(line.starts_with('%') && line.ends_with('%') && line.len() > 2) {
+            continue;
+        }
+        let key = &line[1..line.len() - 1];
+        let value = lines.next()?.trim();
+        if !value.is_empty() && fields.insert(key.to_owned(), value.to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+fn steamos_repository_suffix(config: &str) -> Option<String> {
+    let mut found = None;
+    for source in config.lines() {
+        let line = source.trim();
+        let Some(repository) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        else {
+            continue;
+        };
+        let Some(suffix) = repository.strip_prefix("jupiter-") else {
+            continue;
+        };
+        if !safe_repository_suffix(suffix) || found.as_deref().is_some_and(|value| value != suffix)
+        {
+            return None;
+        }
+        found = Some(suffix.to_owned());
+    }
+    found
+}
+
+fn installed_headers_path_allowed(
+    paths: &ProbePaths,
+    kernel_release: &str,
+    canonical: &Path,
+) -> bool {
+    let root = fs::canonicalize(&paths.filesystem_root).unwrap_or_else(|_| PathBuf::from("/"));
+    let allowed = [
+        root.join("usr/src"),
+        root.join("usr/lib/modules").join(kernel_release),
+        root.join("lib/modules").join(kernel_release),
+    ];
+    allowed.into_iter().any(|prefix| {
+        fs::canonicalize(prefix)
+            .ok()
+            .is_some_and(|prefix| canonical.starts_with(prefix))
+    })
+}
+
+fn safe_package_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn safe_repository_suffix(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn build_readiness(
-    provider: Provider,
     architecture_supported: bool,
     engine: Option<ContainerEngine>,
     headers: &HeadersSource,
+    executor_tools_ready: bool,
 ) -> BuildReadiness {
     if !architecture_supported {
         return BuildReadiness::UnsupportedArchitecture;
@@ -594,19 +816,19 @@ fn build_readiness(
     if engine.is_none() {
         return BuildReadiness::MissingContainer;
     }
-    if provider == Provider::SteamOs {
-        return BuildReadiness::ProviderTargetRequired;
-    }
     if matches!(headers, HeadersSource::Missing) {
-        BuildReadiness::MissingHeaders
-    } else {
-        BuildReadiness::CandidateInputsPresent
+        return BuildReadiness::MissingHeaders;
     }
+    if !executor_tools_ready {
+        return BuildReadiness::MissingExecutorTools;
+    }
+    BuildReadiness::CandidateInputsPresent
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -665,7 +887,21 @@ mod tests {
         );
         fixture.write("sys/module/module/parameters/sig_enforce", b"N\n");
         fixture.write("sys/firmware/efi/efivars/SecureBoot-test", &[7, 0, 0, 0, 0]);
+        fixture.write(
+            "lib/modules/6.16.12-test-exact/pkgbase",
+            b"linux-neptune-test\n",
+        );
+        fixture.write(
+            "etc/pacman.conf",
+            b"[options]\nDBPath = /usr/lib/holo/pacmandb/\n[jupiter-3.8]\n",
+        );
+        fixture.write(
+            "usr/lib/holo/pacmandb/local/linux-neptune-test-6.16.12-1/desc",
+            b"%NAME%\nlinux-neptune-test\n\n%VERSION%\n6.16.12-1\n",
+        );
         fixture.executable("usr/bin/podman");
+        fixture.executable("usr/bin/setpriv");
+        fixture.executable("usr/bin/rm");
         fs::create_dir_all(&fixture.paths.systemd_runtime).unwrap();
 
         let platform = probe(&fixture.paths, "amd64").unwrap();
@@ -681,10 +917,50 @@ mod tests {
             platform.build.container_engine,
             Some(ContainerEngine::Podman)
         );
-        assert_eq!(platform.build.headers, HeadersSource::ProviderArchive);
+        assert_eq!(
+            platform.build.headers,
+            HeadersSource::ProviderArchive {
+                package: "linux-neptune-test-headers".into(),
+                version: "6.16.12-1".into(),
+                repository_suffix: "3.8".into(),
+            }
+        );
         assert_eq!(
             platform.build.readiness,
-            BuildReadiness::ProviderTargetRequired
+            BuildReadiness::CandidateInputsPresent
+        );
+    }
+
+    #[test]
+    fn steamos_missing_package_metadata_is_not_build_ready() {
+        let fixture = Fixture::new("NAME=SteamOS\nID=steamos\nID_LIKE=arch\n");
+        fixture.executable("usr/bin/podman");
+        let platform = probe(&fixture.paths, "x86_64").unwrap();
+        assert_eq!(platform.build.headers, HeadersSource::Missing);
+        assert_eq!(platform.build.readiness, BuildReadiness::MissingHeaders);
+    }
+
+    #[test]
+    fn local_build_requires_the_fixed_executor_tools() {
+        let fixture = Fixture::new("NAME=SteamOS\nID=steamos\nID_LIKE=arch\nVERSION_ID=3.8.24\n");
+        fixture.write(
+            "lib/modules/6.16.12-test-exact/pkgbase",
+            b"linux-neptune-test\n",
+        );
+        fixture.write(
+            "etc/pacman.conf",
+            b"[options]\nDBPath = /usr/lib/holo/pacmandb/\n[jupiter-3.8]\n",
+        );
+        fixture.write(
+            "usr/lib/holo/pacmandb/local/linux-neptune-test-6.16.12-1/desc",
+            b"%NAME%\nlinux-neptune-test\n\n%VERSION%\n6.16.12-1\n",
+        );
+        fixture.executable("usr/bin/podman");
+
+        let platform = probe(&fixture.paths, "x86_64").unwrap();
+        assert_eq!(
+            platform.build.readiness,
+            BuildReadiness::MissingExecutorTools
         );
     }
 
@@ -694,6 +970,8 @@ mod tests {
             "NAME=\"Ubuntu Linux\"\nID=ubuntu\nID_LIKE=\"debian linux\"\nVERSION_ID=\"26.04\"\n",
         );
         fs::create_dir_all(fixture.paths.modules_root.join("6.16.12-test-exact/build")).unwrap();
+        fixture.executable("usr/bin/setpriv");
+        fixture.executable("usr/bin/rm");
         let platform = probe(&fixture.paths, "x86_64").unwrap();
         assert_eq!(platform.provider, Provider::Debian);
         assert!(matches!(
@@ -705,6 +983,24 @@ mod tests {
             platform.security.unsigned_module_policy,
             UnsignedModulePolicy::Unknown
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_headers_symlink_outside_standard_roots_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("NAME=Ubuntu\nID=ubuntu\nID_LIKE=debian\n");
+        let outside = fixture.root.join("opt/untrusted-headers");
+        fs::create_dir_all(&outside).unwrap();
+        let link = fixture.paths.modules_root.join("6.16.12-test-exact/build");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+        fixture.executable("usr/bin/podman");
+
+        let platform = probe(&fixture.paths, "x86_64").unwrap();
+        assert_eq!(platform.build.headers, HeadersSource::Missing);
+        assert_eq!(platform.build.readiness, BuildReadiness::MissingHeaders);
     }
 
     #[test]

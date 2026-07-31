@@ -8,6 +8,7 @@ import {
   showModal,
 } from "@decky/ui";
 import {
+  Children,
   useEffect,
   useRef,
   useState,
@@ -26,7 +27,9 @@ export function PageSection({
 }) {
   return (
     <PanelSection {...(title === undefined ? {} : { title })}>
-      <PanelSectionRow>{children}</PanelSectionRow>
+      {Children.map(children, (child) => (
+        <PanelSectionRow>{child}</PanelSectionRow>
+      ))}
     </PanelSection>
   );
 }
@@ -115,11 +118,17 @@ export function PageBack({ onBack }: { onBack: () => void }) {
 export function Notice({
   children,
   tone = "warn",
+  testId,
 }: {
   children: ReactNode;
   tone?: "warn" | "bad" | "good";
+  testId?: string;
 }) {
-  return <div className={`ds5b-note ds5b-note--${tone}`}>{children}</div>;
+  return (
+    <div className={`ds5b-note ds5b-note--${tone}`} {...(testId ? { "data-testid": testId } : {})}>
+      {children}
+    </div>
+  );
 }
 
 export function Rows({

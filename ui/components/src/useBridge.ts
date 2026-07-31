@@ -38,14 +38,22 @@ export interface Bridge {
   busy: boolean;
   /** The last command that failed, cleared by the next one. */
   lastError: string | null;
+  /** Read the newest pushed status from UI that outlives the rendering tree. */
+  currentStatus: () => Status;
+  /** Read the live connection state from a modal outside the rendering tree. */
+  currentConnection: () => Connection;
+  /** Bypass reconnect backoff after an explicit daemon install or recovery. */
+  reconnect: () => void;
   toggle: (on: boolean) => void;
-  refreshSystem: () => void;
+  /** Refresh only host kernel, Podman and headers facts; never uses the network. */
+  refreshPlatform: () => Promise<Status | undefined>;
+  refreshSystem: () => Promise<Status | undefined>;
   setLoadPolicy: (policy: LoadPolicy) => void;
-  installKernel: () => void;
-  buildKernel: () => void;
-  loadKernel: () => void;
-  unloadKernel: () => void;
-  removeKernel: () => void;
+  installKernel: () => Promise<Status | undefined>;
+  buildKernel: () => Promise<Status | undefined>;
+  loadKernel: () => Promise<Status | undefined>;
+  unloadKernel: () => Promise<Status | undefined>;
+  removeKernel: () => Promise<Status | undefined>;
   resetSettings: (scope: SettingsScope) => void;
   setOutputRoute: (route: AudioOutputRoute) => void;
   setHaptics: (on: boolean) => void;
@@ -92,17 +100,29 @@ export function useBridge(
 
   const smoothed = useMemo(() => new Smoothed(), []);
   const clientRef = useRef<BridgeClient | null>(null);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const connectionRef = useRef(connection);
+  connectionRef.current = connection;
+  const acceptStatus = useCallback((next: Status) => {
+    // Keep imperative readers current in the same turn as a response or push.
+    // React may render later, but a modal waiting for a terminal daemon job
+    // must not inspect the previous snapshot in that gap.
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
 
   useEffect(() => {
     const client = new BridgeClient(
       connect,
       {
-        onStatus: setStatus,
+        onStatus: acceptStatus,
         onTelemetry: (value) => {
           setTelemetry(value);
           setRateHz(smoothed.push(value.rate_hz));
         },
         onConnection: (value) => {
+          connectionRef.current = value;
           setConnection(value);
           // Numbers from a connection that has ended are stale, and leaving
           // them on screen makes a dead daemon look like a working one.
@@ -369,25 +389,45 @@ export function useBridge(
     }
   }, []);
 
-  const runSystem = useCallback((request: (client: BridgeClient) => Promise<Status>) => {
+  const reconnect = useCallback(() => {
+    clientRef.current?.reconnectNow();
+  }, []);
+
+  const currentStatus = useCallback(() => statusRef.current, []);
+  const currentConnection = useCallback(() => connectionRef.current, []);
+
+  const runSystem = useCallback(async (request: (client: BridgeClient) => Promise<Status>) => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client) return undefined;
     setBusy(true);
     setLastError(null);
-    request(client).then(
-      (next) => {
-        setStatus(next);
-        setBusy(false);
-      },
-      (error: unknown) => {
-        setLastError(error instanceof Error ? error.message : String(error));
-        setBusy(false);
-      },
-    );
-  }, []);
+    try {
+      const next = await request(client);
+      acceptStatus(next);
+      return next;
+    } catch (error: unknown) {
+      setLastError(error instanceof Error ? error.message : String(error));
+      // Lifecycle RPCs are synchronous: when one rejects, the daemon has
+      // already committed the failed job snapshot. Read it explicitly instead
+      // of depending on the next subscription tick to expose stage/reason/log.
+      try {
+        acceptStatus(await client.getStatus());
+      } catch {
+        // The original operation error remains the useful one. A dropped
+        // connection is independently reflected by the connection listener.
+      }
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  }, [acceptStatus]);
 
   const refreshSystem = useCallback(
     () => runSystem((client) => client.refreshSystem()),
+    [runSystem],
+  );
+  const refreshPlatform = useCallback(
+    () => runSystem((client) => client.refreshPlatform()),
     [runSystem],
   );
   const setLoadPolicy = useCallback(
@@ -432,7 +472,11 @@ export function useBridge(
     rateHz,
     busy,
     lastError,
+    currentStatus,
+    currentConnection,
+    reconnect,
     toggle,
+    refreshPlatform,
     refreshSystem,
     setLoadPolicy,
     installKernel,

@@ -28,6 +28,8 @@ PRODUCT = "ds5bridge"
 PAYLOAD_MANIFEST_SCHEMA = 1
 SETTINGS_VERSIONS = {1, 2}
 LIFECYCLE_SCHEMA = 1
+INTEGRATION_ACTIVATION_SCHEMA = 1
+INTEGRATION_READINESS_SCHEMA = 1
 KERNEL_STATE_SCHEMA = 5
 CACHE_RECEIPT_SCHEMA = 1
 BUILD_WORKSPACE_SCHEMA = 1
@@ -45,6 +47,10 @@ MAX_BUILD_TREE_SIZE = 256 * 1024 * 1024
 MAX_BUILD_ENTRIES = 16 * 1024
 
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
+INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
+BOOT_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
 DOWNLOAD_RE = re.compile(r"\.download-[0-9]+-[0-9]+")
 INCOMING_RE = re.compile(r"\.incoming-[0-9]+-[0-9]+")
@@ -491,6 +497,55 @@ def _validate_lifecycle(value: object) -> None:
         raise PurgeError("unsupported lifecycle.json schema or policy")
 
 
+def _validate_integration_activation(value: object) -> None:
+    activation = _require_keys(
+        value,
+        {
+            "schema",
+            "release_id",
+            "boot_id",
+            "bluetooth_invocation_id",
+            "wireplumber_invocation_id",
+        },
+        "integration activation",
+    )
+    invocation_ids = (
+        activation["bluetooth_invocation_id"],
+        activation["wireplumber_invocation_id"],
+    )
+    if (
+        not _is_int(activation["schema"])
+        or activation["schema"] != INTEGRATION_ACTIVATION_SCHEMA
+        or not _hex64(activation["release_id"])
+        or not isinstance(activation["boot_id"], str)
+        or BOOT_ID_RE.fullmatch(activation["boot_id"]) is None
+        or any(
+            value is not None
+            and (
+                not isinstance(value, str)
+                or INVOCATION_ID_RE.fullmatch(value) is None
+            )
+            for value in invocation_ids
+        )
+    ):
+        raise PurgeError("unsupported integration activation state")
+
+
+def _validate_integration_readiness(value: object) -> None:
+    readiness = _require_keys(
+        value,
+        {"schema", "release_id", "ready"},
+        "integration readiness",
+    )
+    if (
+        not _is_int(readiness["schema"])
+        or readiness["schema"] != INTEGRATION_READINESS_SCHEMA
+        or not _hex64(readiness["release_id"])
+        or type(readiness["ready"]) is not bool
+    ):
+        raise PurgeError("unsupported integration readiness state")
+
+
 def _validate_attempt(value: object, description: str) -> dict[str, object]:
     attempt = _require_keys(value, {"boot_id", "kernel_release", "manifest_sha256"}, description)
     if (
@@ -504,7 +559,7 @@ def _validate_attempt(value: object, description: str) -> dict[str, object]:
     return attempt
 
 
-def _validate_kernel_state(value: object) -> None:
+def _validate_kernel_state(value: object) -> dict[str, object] | None:
     state = _require_keys(
         value,
         {
@@ -574,6 +629,7 @@ def _validate_kernel_state(value: object) -> None:
         loaded != attempts["last_known_good"] or attempts["pending_attempt"] is not None
     ):
         raise PurgeError("invalid loaded-attempt invariant")
+    return loaded
 
 
 def _validated_bundle(value: object) -> tuple[str, list[dict[str, object]]]:
@@ -884,6 +940,8 @@ def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
         PURGE_REQUEST_FILE,
         "current",
         "versions",
+        "integration-activation.json",
+        "integration-readiness.json",
         "settings.json",
         "lifecycle.json",
         "kernel",
@@ -925,6 +983,28 @@ def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
         _validate_settings(_json_without_duplicates(contents, "settings.json"))
         planner.categories.add("settings")
 
+    if "integration-activation.json" in entries:
+        contents, _ = planner.regular(
+            entries["integration-activation.json"],
+            modes={0o600},
+            maximum=MAX_SETTINGS_SIZE,
+        )
+        _validate_integration_activation(
+            _json_without_duplicates(contents, "integration activation")
+        )
+        planner.categories.add("integration_activation")
+
+    if "integration-readiness.json" in entries:
+        contents, _ = planner.regular(
+            entries["integration-readiness.json"],
+            modes={0o600},
+            maximum=MAX_SETTINGS_SIZE,
+        )
+        _validate_integration_readiness(
+            _json_without_duplicates(contents, "integration readiness")
+        )
+        planner.categories.add("integration_readiness")
+
     if "lifecycle.json" in entries:
         contents, _ = planner.regular(
             entries["lifecycle.json"], modes={0o600}, maximum=MAX_SETTINGS_SIZE
@@ -956,6 +1036,46 @@ def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
         directories=directories,
         opaque_trees=tuple(sorted(planner.opaque_trees, key=lambda item: str(item.node.path))),
         categories=tuple(sorted(planner.categories)),
+    )
+
+
+def inspect_loaded_attempt(
+    root: Path, owner: int = 0
+) -> dict[str, object] | None:
+    """Return only a fully validated manager-owned current load record."""
+
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return None
+    planner = _Planner(root, owner)
+    planner.directory(root, modes={0o700, 0o755})
+    kernel = root / "kernel"
+    try:
+        kernel.lstat()
+    except FileNotFoundError:
+        return None
+    planner.directory(kernel, modes={0o700, 0o755})
+    state_directory = kernel / "state"
+    try:
+        state_directory.lstat()
+    except FileNotFoundError:
+        return None
+    planner.directory(state_directory, modes={0o700})
+    entries = planner.entries(state_directory)
+    if not set(entries).issubset({"state.json", ".state.json.lock"}):
+        raise PurgeError(
+            f"kernel manager state has an unexpected entry at {state_directory}"
+        )
+    if ".state.json.lock" in entries:
+        planner.empty_lock(entries[".state.json.lock"])
+    if "state.json" not in entries:
+        return None
+    contents, _ = planner.regular(
+        entries["state.json"], modes={0o600}, maximum=MAX_JSON_SIZE
+    )
+    return _validate_kernel_state(
+        _json_without_duplicates(contents, "kernel manager state")
     )
 
 

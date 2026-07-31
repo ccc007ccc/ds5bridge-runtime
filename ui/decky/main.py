@@ -1,17 +1,16 @@
 """Decky's backend: a pipe to the control socket plus fixed first-run bootstrap.
 
-After installation this file parses no product messages and knows no daemon
-method names. The desktop shell's native half does the same job in Rust for the
-same reason: if either side understood the protocol there would be two
-implementations of it, and they would drift. Independently of the daemon socket,
-Decky also exposes fixed argument-free verbs for the bundled, manifest-verified
-bootstrap: status, install, explicit activation, confirmed system removal and
-separately confirmed schema-aware state purge.
-Decky's Loader unload callback still never impersonates removal.
+During normal use this file is only a byte pipe and knows no daemon method
+names. Independently of that socket, Decky exposes fixed argument-free verbs
+for the bundled manifest-verified bootstrap: status, install, daemon recovery
+and first-setup completion. Plugin removal belongs exclusively to Decky Loader.
+Loader uses the same backend uninstall hook during updates, so the plugin must
+not use that hook to remove persistent host state.
 
 Decky runs this as root, so opening the socket needs no escalation. The daemon
-is never started implicitly on panel load; only the separately confirmed fixed
-activation verb may restart it -- see `docs/ARCHITECTURE.md` for why.
+is never started implicitly on panel load. A confirmed install starts only the
+management daemon; the separately confirmed setup verb is the only normal UI
+path that refreshes Bluetooth and WirePlumber -- see `docs/ARCHITECTURE.md`.
 """
 
 import asyncio
@@ -63,41 +62,28 @@ class Plugin:
                 }
         return {"ok": True, "status": status}
 
-    async def bootstrap_activate(self) -> dict:
-        """Explicitly restart the fixed Bluetooth and daemon units together."""
+    async def bootstrap_start(self) -> dict:
+        """Start only the fixed management daemon; do not touch Bluetooth."""
         async with self._bootstrap_lock:
             try:
-                status = await asyncio.to_thread(default_bootstrap().activate)
+                status = await asyncio.to_thread(default_bootstrap().start)
             except (BootstrapError, OSError, ValueError) as error:
                 return {
                     "ok": False,
-                    "error_code": "bootstrap_activation_failed",
+                    "error_code": "bootstrap_start_failed",
                     "error": str(error),
                 }
         return {"ok": True, "status": status}
 
-    async def bootstrap_remove(self) -> dict:
-        """Remove fixed system integration while retaining verified state."""
+    async def bootstrap_complete_setup(self) -> dict:
+        """Refresh WirePlumber and Bluetooth after the modules are loaded."""
         async with self._bootstrap_lock:
             try:
-                status = await asyncio.to_thread(default_bootstrap().remove)
+                status = await asyncio.to_thread(default_bootstrap().complete_setup)
             except (BootstrapError, OSError, ValueError) as error:
                 return {
                     "ok": False,
-                    "error_code": "bootstrap_remove_failed",
-                    "error": str(error),
-                }
-        return {"ok": True, "status": status}
-
-    async def bootstrap_purge(self) -> dict:
-        """Purge only a completely validated fixed retained-state tree."""
-        async with self._bootstrap_lock:
-            try:
-                status = await asyncio.to_thread(default_bootstrap().purge)
-            except (BootstrapError, OSError, ValueError) as error:
-                return {
-                    "ok": False,
-                    "error_code": "bootstrap_purge_failed",
+                    "error_code": "bootstrap_setup_failed",
                     "error": str(error),
                 }
         return {"ok": True, "status": status}

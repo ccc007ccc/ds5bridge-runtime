@@ -1,17 +1,20 @@
-//! Signed-source, explicit local kernel-build orchestration.
+//! Explicit, current-kernel local-build orchestration.
 //!
-//! A local build is never an alternate trust bypass. The source archive and
-//! exact target plan are signed by the normal release key, the container build
-//! runs only after an explicit lifecycle request, and its output re-enters the
-//! same manifest, ELF and immutable-cache validation used for prebuilt bytes.
+//! The release plan fixes the source and rootless builder, while host probing
+//! derives the target from the running kernel. Locally built output re-enters
+//! the same manifest, ELF and immutable-cache validation used for prebuilt
+//! bytes. Metadata signatures remain an optional contract policy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,14 +23,15 @@ use serde::{Deserialize, Serialize};
 use crate::acquisition::{self, AcquisitionError, AcquisitionPaths};
 use crate::artifact::{self, CachedBundle};
 use crate::fetch::{DownloadedArtifact, FetchError, ReleaseFetcher};
-use crate::platform::ContainerEngine;
-use crate::{
-    ArtifactManifest, ArtifactOrigin, Contract, ManifestToolchain, Target, ValidatedBundle,
-};
+use crate::platform::{ContainerEngine, HeadersSource, HostPlatform, Provider};
+use crate::{ArtifactManifest, ArtifactOrigin, Contract, Target, ValidatedBundle};
 
-pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 1;
+pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 2;
 pub const MAX_LOCAL_BUILD_PLAN_SIZE: u64 = 4 * 1024 * 1024;
 pub const MAX_SOURCE_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024;
+const LOCAL_BUILD_SOURCE_BUNDLE_SCHEMA: u32 = 1;
+const MAX_SOURCE_BUNDLE_SIZE: u64 = 64 * 1024;
+const MAX_INSTALLED_HEADERS_ENTRIES: usize = 500_000;
 const MAX_SOURCE_UNPACKED_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_SOURCE_ENTRY_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_SOURCE_ENTRIES: usize = 16 * 1024;
@@ -36,6 +40,9 @@ const MAX_MANIFEST_SIZE: u64 = 2 * 1024 * 1024;
 const BUILD_IMAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PROCESS_TERMINATION_GRACE: Duration = Duration::from_secs(2);
+const DIAGNOSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_COMMAND_DIAGNOSTIC: usize = 32 * 1024;
 const MAX_BUILD_WORKSPACES: u64 = 64;
 static BUILD_WORKSPACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -46,7 +53,7 @@ pub struct LocalBuildPlan {
     pub repository: String,
     pub release_tag: String,
     pub source: LocalBuildSourcePlan,
-    pub targets: Vec<LocalBuildTargetPlan>,
+    pub builders: Vec<LocalBuildBuilderPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,48 +76,76 @@ pub struct LocalBuildArchive {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct LocalBuildTargetPlan {
-    pub id: String,
-    pub stream: String,
+pub struct LocalBuildBuilderPlan {
     pub architecture: String,
-    pub lock_sha256: String,
-    pub kernel: LocalBuildKernel,
-    pub toolchain: ManifestToolchain,
-    pub builder: LocalBuildBuilder,
-    pub builder_context_sha256: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct LocalBuildKernel {
-    pub package: String,
-    pub version: String,
-    pub release: String,
-    pub headers_package: String,
-    pub headers_version: String,
-    pub headers_sha256: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct LocalBuildBuilder {
     pub base_image: String,
     pub holo_keyring_url: String,
     pub holo_keyring_sha256: String,
+    pub context_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LocalBuildSourceBundle {
+    schema: u32,
+    name: String,
+    implementation_stage: u32,
+    descriptor_contract_revision: u32,
+    load_order: Vec<String>,
+    modules: Vec<LocalBuildSourceModule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LocalBuildSourceModule {
+    name: String,
+    role: String,
+    required_kernel_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocalBuildTarget {
+    pub id: String,
+    pub architecture: String,
+    pub lock_sha256: String,
+    pub kernel: ResolvedLocalBuildKernel,
+    pub headers: ResolvedLocalBuildHeaders,
+    pub input: ResolvedHeadersInput,
+    pub builder: LocalBuildBuilderPlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocalBuildKernel {
+    pub package: String,
+    pub version: String,
+    pub release: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocalBuildHeaders {
+    pub package: String,
+    pub version: String,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedHeadersInput {
+    SteamOsArchive { repository_suffix: String },
+    Installed { path: PathBuf },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedLocalBuildPlan {
     pub plan: LocalBuildPlan,
     pub sha256: String,
-    pub signing_key_id: String,
+    pub signing_key_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalBuildError {
     #[error(transparent)]
     Validation(#[from] crate::Error),
-    #[error("invalid local-build plan JSON: {0}")]
+    #[error("invalid local-build JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("local-build release fetch failed: {0}")]
     Fetch(Box<FetchError>),
@@ -122,15 +157,24 @@ pub enum LocalBuildError {
     PlanSchema(u32),
     #[error("local-build plan field {0} is invalid")]
     InvalidPlan(&'static str),
-    #[error("local-build plan has duplicate target {0}")]
-    DuplicateTarget(String),
-    #[error("no signed local-build target exists for {architecture}/{kernel_release}")]
-    NoTarget {
-        architecture: String,
-        kernel_release: String,
-    },
+    #[error("local-build plan has duplicate builder for {0}")]
+    DuplicateBuilder(String),
+    #[error("no local-build builder exists for architecture {0}")]
+    NoBuilder(String),
+    #[error("headers for the running kernel are unavailable")]
+    HeadersUnavailable,
+    #[error("the installed kernel headers path is unsafe: {0}")]
+    UnsafeHeadersPath(PathBuf),
+    #[error("the installed kernel headers tree exceeds the {limit}-entry limit: {path}")]
+    HeadersTreeTooLarge { path: PathBuf, limit: usize },
     #[error("local-build source archive is unsafe: {0}")]
     UnsafeArchive(PathBuf),
+    #[error("unsupported local-build source bundle schema {0}")]
+    SourceBundleSchema(u32),
+    #[error("local-build source bundle Stage {0} is outside the supported range 0..=9")]
+    SourceBundleStage(u32),
+    #[error("local-build source bundle size {actual} is outside the 1..={limit}-byte limit")]
+    SourceBundleSize { actual: u64, limit: u64 },
     #[error("local-build output directory is unsafe: {0}")]
     UnsafeDirectory(PathBuf),
     #[error("local-build archive contains an invalid tar header")]
@@ -151,22 +195,21 @@ pub enum LocalBuildError {
     MissingSourcePath(String),
     #[error("local-build provider requires rootless Podman")]
     UnsupportedContainerEngine,
-    #[error("the current distribution provider has no canonical local-build plan")]
-    UnsupportedProvider,
     #[error("no authorized desktop build user is available")]
     BuildUserUnavailable,
     #[error("local-build executable is unsafe or unavailable: {0}")]
     UnsafeExecutable(PathBuf),
-    #[error("local-build command {phase} failed with {status}")]
+    #[error("local-build command {phase} failed with {status}: {detail}")]
     CommandFailed {
         phase: &'static str,
         status: ExitStatus,
+        detail: String,
     },
-    #[error("local-build command {0} exceeded its deadline")]
-    CommandTimeout(&'static str),
+    #[error("local-build command {phase} exceeded its deadline: {detail}")]
+    CommandTimeout { phase: &'static str, detail: String },
     #[error("the two local builds produced different artifact {0}")]
     NonReproducible(String),
-    #[error("local-build manifest does not equal signed plan field {0}")]
+    #[error("local-build manifest does not equal source-plan field {0}")]
     ManifestPlanMismatch(&'static str),
     #[error("local-build I/O at {path}: {source}")]
     Io {
@@ -201,20 +244,30 @@ impl LocalBuildError {
             {
                 "release_key_not_configured"
             }
+            Self::Fetch(error) if matches!(error.as_ref(), FetchError::HttpStatus(404)) => {
+                "local_build_source_unpublished"
+            }
             Self::Fetch(_) => "local_build_fetch_failed",
-            Self::NoTarget { .. } => "local_build_no_exact_target",
+            Self::NoBuilder(_) => "local_build_architecture_unsupported",
+            Self::HeadersUnavailable => "local_build_missing_headers",
+            Self::UnsafeHeadersPath(_) | Self::HeadersTreeTooLarge { .. } => {
+                "local_build_headers_unsafe"
+            }
             Self::UnsupportedContainerEngine => "local_build_requires_podman",
-            Self::UnsupportedProvider => "local_build_provider_unsupported",
             Self::BuildUserUnavailable => "local_build_user_unavailable",
             Self::Validation(crate::Error::BundleStage { .. }) => "local_build_stage_too_low",
             Self::Validation(_) | Self::ManifestPlanMismatch(_) => "local_build_output_rejected",
             Self::NonReproducible(_) => "local_build_not_reproducible",
-            Self::CommandTimeout(_) | Self::CommandFailed { .. } => "local_build_failed",
+            Self::CommandTimeout { .. } | Self::CommandFailed { .. } => "local_build_failed",
+            Self::UnsafeExecutable(_) => "local_build_missing_executor_tools",
             Self::Acquisition(error) => error.code(),
             Self::PlanSchema(_)
             | Self::InvalidPlan(_)
-            | Self::DuplicateTarget(_)
+            | Self::DuplicateBuilder(_)
             | Self::UnsafeArchive(_)
+            | Self::SourceBundleSchema(_)
+            | Self::SourceBundleStage(_)
+            | Self::SourceBundleSize { .. }
             | Self::UnsafeDirectory(_)
             | Self::TarHeader
             | Self::TarPath(_)
@@ -224,7 +277,6 @@ impl LocalBuildError {
             | Self::TarTooManyEntries { .. }
             | Self::Pax
             | Self::MissingSourcePath(_)
-            | Self::UnsafeExecutable(_)
             | Self::Preparation(_)
             | Self::Json(_)
             | Self::Io { .. } => "local_build_failed",
@@ -294,13 +346,69 @@ impl BuildUser {
 
 pub fn install_local_build(
     fetcher: &ReleaseFetcher,
-    target: &Target,
+    platform: &HostPlatform,
     engine: ContainerEngine,
     user: &BuildUser,
     paths: &LocalBuildPaths,
 ) -> LocalBuildResult<CachedBundle> {
+    install_local_build_with_progress(fetcher, platform, engine, user, paths, |_| {})
+}
+
+pub fn install_local_build_with_progress(
+    fetcher: &ReleaseFetcher,
+    platform: &HostPlatform,
+    engine: ContainerEngine,
+    user: &BuildUser,
+    paths: &LocalBuildPaths,
+    mut progress: impl FnMut(LocalBuildProgress),
+) -> LocalBuildResult<CachedBundle> {
+    install_local_build_with_updates(
+        fetcher,
+        platform,
+        engine,
+        user,
+        paths,
+        &mut progress,
+        |_| {},
+    )
+}
+
+pub fn install_local_build_with_updates(
+    fetcher: &ReleaseFetcher,
+    platform: &HostPlatform,
+    engine: ContainerEngine,
+    user: &BuildUser,
+    paths: &LocalBuildPaths,
+    mut progress: impl FnMut(LocalBuildProgress),
+    mut diagnostic: impl FnMut(String),
+) -> LocalBuildResult<CachedBundle> {
     let mut executor = OciBuildExecutor::new(engine, user.clone())?;
-    install_local_build_with(fetcher, &mut executor, fetcher.contract(), target, paths)
+    install_local_build_from_source(
+        fetcher,
+        &mut executor,
+        fetcher.contract(),
+        platform,
+        paths,
+        &mut progress,
+        &mut diagnostic,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalBuildProgress {
+    FetchingPlan,
+    SelectingTarget,
+    CreatingWorkspace,
+    DownloadingSource,
+    VerifyingSource,
+    PreparingContainer,
+    BuildingImage,
+    CompilingFirst,
+    CompilingSecond,
+    CleaningContainer,
+    ComparingOutputs,
+    PublishingCache,
+    CleaningWorkspace,
 }
 
 trait LocalBuildSource {
@@ -327,7 +435,12 @@ impl LocalBuildSource for ReleaseFetcher {
 }
 
 pub trait BuildExecutor {
-    fn build_twice(&mut self, request: &BuildRequest<'_>) -> LocalBuildResult<()>;
+    fn build_twice(
+        &mut self,
+        request: &BuildRequest<'_>,
+        progress: &mut dyn FnMut(LocalBuildProgress),
+        diagnostic: &mut dyn FnMut(String),
+    ) -> LocalBuildResult<()>;
 
     fn purge_identity(&self) -> (u32, u32) {
         (
@@ -343,20 +456,46 @@ pub struct BuildRequest<'a> {
     pub output_a: &'a Path,
     pub output_b: &'a Path,
     pub plan: &'a LocalBuildPlan,
-    pub target: &'a LocalBuildTargetPlan,
+    pub target: &'a ResolvedLocalBuildTarget,
 }
 
+#[cfg(test)]
 fn install_local_build_with(
     source: &impl LocalBuildSource,
     executor: &mut impl BuildExecutor,
     contract: &Contract,
-    target: &Target,
+    platform: &HostPlatform,
     paths: &LocalBuildPaths,
 ) -> LocalBuildResult<CachedBundle> {
+    install_local_build_from_source(
+        source,
+        executor,
+        contract,
+        platform,
+        paths,
+        &mut |_| {},
+        &mut |_| {},
+    )
+}
+
+fn install_local_build_from_source(
+    source: &impl LocalBuildSource,
+    executor: &mut impl BuildExecutor,
+    contract: &Contract,
+    platform: &HostPlatform,
+    paths: &LocalBuildPaths,
+    progress: &mut dyn FnMut(LocalBuildProgress),
+    diagnostic: &mut dyn FnMut(String),
+) -> LocalBuildResult<CachedBundle> {
+    progress(LocalBuildProgress::FetchingPlan);
     let plan = source.fetch_plan()?;
-    let selected = select_target(&plan, target)?.clone();
+    progress(LocalBuildProgress::SelectingTarget);
+    let selected = resolve_target(&plan, platform)?;
+    progress(LocalBuildProgress::CreatingWorkspace);
     let workspace = BuildWorkspace::create(&paths.work_root, executor.purge_identity())?;
+    progress(LocalBuildProgress::DownloadingSource);
     source.fetch_source(&plan, &workspace.download)?;
+    progress(LocalBuildProgress::VerifyingSource);
     let archive = workspace.download.join(&plan.plan.source.archive.file);
     crate::verify_artifact(
         File::open(&archive).map_err(|source| io_error(&archive, source))?,
@@ -365,29 +504,42 @@ fn install_local_build_with(
     )?;
     let source_root = extract_source_archive(&archive, &workspace.source, &plan.plan)?;
     let actual_context = builder_context_sha256(&source_root)?;
-    if actual_context != selected.builder_context_sha256 {
+    if actual_context != selected.builder.context_sha256 {
         return Err(LocalBuildError::ManifestPlanMismatch(
             "builder.context_sha256",
         ));
     }
-    executor.build_twice(&BuildRequest {
-        workspace_root: &workspace.root,
-        source_root: &source_root,
-        output_a: &workspace.output_a,
-        output_b: &workspace.output_b,
-        plan: &plan.plan,
-        target: &selected,
-    })?;
+    validate_source_bundle(contract, &source_root)?;
+    executor.build_twice(
+        &BuildRequest {
+            workspace_root: &workspace.root,
+            source_root: &source_root,
+            output_a: &workspace.output_a,
+            output_b: &workspace.output_b,
+            plan: &plan.plan,
+            target: &selected,
+        },
+        progress,
+        diagnostic,
+    )?;
+    progress(LocalBuildProgress::ComparingOutputs);
     compare_build_outputs(&workspace.output_a, &workspace.output_b)?;
-    let bundle =
-        validated_local_bundle(contract, target, &plan.plan, &selected, &workspace.output_a)?;
+    let bundle = validated_local_bundle(
+        contract,
+        &platform.target,
+        &plan.plan,
+        &selected,
+        &workspace.output_a,
+    )?;
+    progress(LocalBuildProgress::PublishingCache);
     let cached = acquisition::publish_local_build(
         &bundle,
         &workspace.output_a,
         contract,
-        target,
+        &platform.target,
         &paths.acquisition,
     )?;
+    progress(LocalBuildProgress::CleaningWorkspace);
     workspace.cleanup()?;
     Ok(cached)
 }
@@ -410,6 +562,104 @@ fn builder_context_sha256(source_root: &Path) -> LocalBuildResult<String> {
     }
     crate::sha256_hex(Cursor::new(lines))
         .map_err(|source| io_error(Path::new("builder-context"), source))
+}
+
+fn validate_source_bundle(contract: &Contract, source_root: &Path) -> LocalBuildResult<()> {
+    contract.validate()?;
+    let path = source_root.join("kernel/bundle.json");
+    let metadata = private_regular_metadata(&path)?;
+    if metadata.len() == 0 || metadata.len() > MAX_SOURCE_BUNDLE_SIZE {
+        return Err(LocalBuildError::SourceBundleSize {
+            actual: metadata.len(),
+            limit: MAX_SOURCE_BUNDLE_SIZE,
+        });
+    }
+    let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+    let bundle: LocalBuildSourceBundle = serde_json::from_slice(&bytes)?;
+
+    if bundle.schema != LOCAL_BUILD_SOURCE_BUNDLE_SCHEMA {
+        return Err(LocalBuildError::SourceBundleSchema(bundle.schema));
+    }
+    if bundle.implementation_stage > 9 {
+        return Err(LocalBuildError::SourceBundleStage(
+            bundle.implementation_stage,
+        ));
+    }
+    if bundle.name != contract.bundle.name {
+        return Err(crate::Error::BundleName {
+            expected: contract.bundle.name.clone(),
+            actual: bundle.name,
+        }
+        .into());
+    }
+    if bundle.implementation_stage < contract.bundle.minimum_implementation_stage {
+        return Err(crate::Error::BundleStage {
+            minimum: contract.bundle.minimum_implementation_stage,
+            actual: bundle.implementation_stage,
+        }
+        .into());
+    }
+    if bundle.descriptor_contract_revision != contract.bundle.descriptor_contract_revision {
+        return Err(crate::Error::DescriptorContractRevision {
+            expected: contract.bundle.descriptor_contract_revision,
+            actual: bundle.descriptor_contract_revision,
+        }
+        .into());
+    }
+    if bundle.load_order != contract.bundle.load_order
+        || bundle.modules.len() != contract.bundle.modules.len()
+        || bundle
+            .modules
+            .iter()
+            .map(|module| module.name.as_str())
+            .ne(contract.bundle.load_order.iter().map(String::as_str))
+    {
+        return Err(crate::Error::LoadOrder.into());
+    }
+
+    let mut module_names = BTreeSet::new();
+    for module in &bundle.modules {
+        crate::require_safe_name("source_bundle.modules.name", &module.name)?;
+        crate::require_safe_name("source_bundle.modules.role", &module.role)?;
+        if !module_names.insert(module.name.as_str()) {
+            return Err(crate::Error::ModuleSet.into());
+        }
+        let expected = contract
+            .bundle
+            .modules
+            .iter()
+            .find(|expected| expected.name == module.name)
+            .ok_or(crate::Error::ModuleSet)?;
+        if module.role != expected.role {
+            return Err(crate::Error::ModuleRole {
+                module: module.name.clone(),
+                expected: expected.role.clone(),
+                actual: module.role.clone(),
+            }
+            .into());
+        }
+
+        let mut dependencies = BTreeSet::new();
+        for dependency in &module.required_kernel_dependencies {
+            crate::require_safe_name(
+                "source_bundle.modules.required_kernel_dependencies",
+                dependency,
+            )?;
+            if !dependencies.insert(dependency.as_str()) {
+                return Err(crate::Error::ModuleDependencies(module.name.clone()).into());
+            }
+        }
+        let expected_dependencies: BTreeSet<_> = expected
+            .required_kernel_dependencies
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if dependencies != expected_dependencies {
+            return Err(crate::Error::ModuleDependencies(module.name.clone()).into());
+        }
+    }
+
+    Ok(())
 }
 
 fn compare_build_outputs(a: &Path, b: &Path) -> LocalBuildResult<()> {
@@ -443,7 +693,7 @@ fn validated_local_bundle(
     contract: &Contract,
     target: &Target,
     plan: &LocalBuildPlan,
-    selected: &LocalBuildTargetPlan,
+    selected: &ResolvedLocalBuildTarget,
     output: &Path,
 ) -> LocalBuildResult<ValidatedBundle> {
     let manifest_path = output.join("manifest.json");
@@ -468,7 +718,7 @@ fn validated_local_bundle(
 fn validate_manifest_plan(
     manifest: &ArtifactManifest,
     plan: &LocalBuildPlan,
-    selected: &LocalBuildTargetPlan,
+    selected: &ResolvedLocalBuildTarget,
 ) -> LocalBuildResult<()> {
     let exact = [
         (manifest.target.id == selected.id, "target.id"),
@@ -493,15 +743,19 @@ fn validate_manifest_plan(
             "target.kernel.version",
         ),
         (
-            manifest.target.headers.package == selected.kernel.headers_package,
+            manifest.target.headers.package == selected.headers.package,
             "target.headers.package",
         ),
         (
-            manifest.target.headers.version == selected.kernel.headers_version,
+            manifest.target.headers.version == selected.headers.version,
             "target.headers.version",
         ),
         (
-            manifest.target.headers.sha256 == selected.kernel.headers_sha256,
+            selected
+                .headers
+                .sha256
+                .as_ref()
+                .is_none_or(|sha256| manifest.target.headers.sha256 == *sha256),
             "target.headers.sha256",
         ),
         (
@@ -513,13 +767,12 @@ fn validate_manifest_plan(
             "source.date_epoch",
         ),
         (!manifest.source.dirty, "source.dirty"),
-        (manifest.toolchain == selected.toolchain, "toolchain"),
         (
             manifest.builder.base_image == selected.builder.base_image,
             "builder.base_image",
         ),
         (
-            manifest.builder.context_sha256 == selected.builder_context_sha256,
+            manifest.builder.context_sha256 == selected.builder.context_sha256,
             "builder.context_sha256",
         ),
     ];
@@ -538,6 +791,21 @@ struct BuildWorkspace {
     active: bool,
 }
 
+struct BuildWorkspaceInitialization {
+    root: PathBuf,
+    active: bool,
+}
+
+impl Drop for BuildWorkspaceInitialization {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = require_root_owned_tree(&self.root).and_then(|()| {
+                fs::remove_dir_all(&self.root).map_err(|source| io_error(&self.root, source))
+            });
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct BuildWorkspaceReceipt {
     schema: u32,
@@ -554,6 +822,15 @@ impl BuildWorkspace {
             let root = work_root.join(format!(".build-{}-{sequence}", std::process::id()));
             match DirBuilder::new().mode(0o700).create(&root) {
                 Ok(()) => {
+                    let mut initialization = BuildWorkspaceInitialization {
+                        root: root.clone(),
+                        active: true,
+                    };
+                    // The receipt is the ownership proof used by interrupted
+                    // build cleanup. Publish it before creating the optional
+                    // workspace children so every later partial state remains
+                    // safely recognizable.
+                    write_workspace_receipt(&root, purge_identity)?;
                     let download = root.join("download");
                     let source = root.join("source");
                     let output_a = root.join("output-a");
@@ -564,7 +841,7 @@ impl BuildWorkspace {
                             .create(path)
                             .map_err(|source| io_error(path, source))?;
                     }
-                    write_workspace_receipt(&root, purge_identity)?;
+                    initialization.active = false;
                     return Ok(Self {
                         root,
                         download,
@@ -675,10 +952,21 @@ impl OciBuildExecutor {
         command
     }
 
-    fn build_image(&self, request: &BuildRequest<'_>, oci_root: &Path) -> LocalBuildResult<String> {
+    fn build_image(
+        &self,
+        request: &BuildRequest<'_>,
+        oci_root: &Path,
+        diagnostic: &mut dyn FnMut(String),
+    ) -> LocalBuildResult<String> {
         let target = request.target;
         let image_tag = format!("localhost/ds5bridge-kernel-builder:{}", target.id);
         let context = request.source_root.join("tools/kernel-builder");
+        let (headers_mode, repository_suffix) = match &target.input {
+            ResolvedHeadersInput::SteamOsArchive { repository_suffix } => {
+                ("steamos_archive", repository_suffix.as_str())
+            }
+            ResolvedHeadersInput::Installed { .. } => ("installed", "none"),
+        };
         let mut command = self.command(oci_root);
         command
             .arg("build")
@@ -698,21 +986,13 @@ impl OciBuildExecutor {
                 target.builder.holo_keyring_sha256
             ))
             .arg("--build-arg")
-            .arg(format!("GCC_VERSION={}", target.toolchain.gcc))
+            .arg(format!("HEADERS_MODE={headers_mode}"))
             .arg("--build-arg")
-            .arg(format!("BINUTILS_VERSION={}", target.toolchain.binutils))
+            .arg(format!("REPOSITORY_SUFFIX={repository_suffix}"))
             .arg("--build-arg")
-            .arg(format!("MAKE_VERSION={}", target.toolchain.make))
+            .arg(format!("HEADERS_PACKAGE={}", target.headers.package))
             .arg("--build-arg")
-            .arg(format!("PAHOLE_VERSION={}", target.toolchain.pahole))
-            .arg("--build-arg")
-            .arg(format!("PYTHON_VERSION={}", target.toolchain.python))
-            .arg("--build-arg")
-            .arg(format!("HEADERS_PACKAGE={}", target.kernel.headers_package))
-            .arg("--build-arg")
-            .arg(format!("HEADERS_VERSION={}", target.kernel.headers_version))
-            .arg("--build-arg")
-            .arg(format!("HEADERS_SHA256={}", target.kernel.headers_sha256))
+            .arg(format!("HEADERS_VERSION={}", target.headers.version))
             .arg("--build-arg")
             .arg(format!("KERNEL_RELEASE={}", target.kernel.release))
             .arg("--label")
@@ -725,13 +1005,18 @@ impl OciBuildExecutor {
             .arg("--label")
             .arg(format!(
                 "org.ds5bridge.builder-context-sha256={}",
-                target.builder_context_sha256
+                target.builder.context_sha256
             ))
             .arg("--tag")
             .arg(&image_tag)
             .arg(&context)
-            .stdout(Stdio::inherit());
-        run_bounded(&mut command, "builder-image", BUILD_IMAGE_TIMEOUT)?;
+            .stdout(Stdio::piped());
+        run_bounded_with_diagnostic(
+            &mut command,
+            "builder-image",
+            BUILD_IMAGE_TIMEOUT,
+            diagnostic,
+        )?;
         Ok(image_tag)
     }
 
@@ -742,6 +1027,7 @@ impl OciBuildExecutor {
         image: &str,
         stream_path: &Path,
         output_directory: &Path,
+        diagnostic: &mut dyn FnMut(String),
     ) -> LocalBuildResult<()> {
         let stream = OpenOptions::new()
             .write(true)
@@ -759,6 +1045,7 @@ impl OciBuildExecutor {
             .arg("--read-only")
             .arg("--cap-drop=all")
             .arg("--security-opt=no-new-privileges")
+            .arg("--security-opt=label=disable")
             .arg("--pids-limit=4096")
             .arg("--memory=8g")
             .arg("--tmpfs")
@@ -779,11 +1066,16 @@ impl OciBuildExecutor {
             .arg("--env")
             .arg(format!("KERNEL_VERSION={}", target.kernel.version))
             .arg("--env")
-            .arg(format!("HEADERS_PACKAGE={}", target.kernel.headers_package))
+            .arg(format!("HEADERS_PACKAGE={}", target.headers.package))
             .arg("--env")
-            .arg(format!("HEADERS_VERSION={}", target.kernel.headers_version))
+            .arg(format!("HEADERS_VERSION={}", target.headers.version))
             .arg("--env")
-            .arg(format!("HEADERS_SHA256={}", target.kernel.headers_sha256))
+            .arg(format!(
+                "HEADERS_SHA256={}",
+                target.headers.sha256.as_deref().unwrap_or_default()
+            ))
+            .arg("--env")
+            .arg(format!("TARGET_ARCHITECTURE={}", target.architecture))
             .arg("--env")
             .arg(format!("TARGET_SHA256={}", target.lock_sha256))
             .arg("--env")
@@ -791,7 +1083,7 @@ impl OciBuildExecutor {
             .arg("--env")
             .arg(format!(
                 "BUILDER_CONTEXT_SHA256={}",
-                target.builder_context_sha256
+                target.builder.context_sha256
             ))
             .arg("--env")
             .arg(format!("SOURCE_REVISION={}", request.plan.source.revision))
@@ -806,9 +1098,22 @@ impl OciBuildExecutor {
             .arg("OUTPUT_ROOT=/build/output")
             .arg("--env")
             .arg("DS5BRIDGE_ARTIFACT_STREAM=true")
-            .arg(image)
-            .stdout(Stdio::from(stream));
-        run_bounded(&mut command, "offline-compile", COMPILE_TIMEOUT)?;
+            .arg("--env")
+            .arg("MODULE_SIGNING=disabled");
+        if let ResolvedHeadersInput::Installed { path } = &target.input {
+            let (host_root, container_root) = installed_headers_mount(path)?;
+            command
+                .arg("--volume")
+                .arg(format!(
+                    "{}:{}:ro",
+                    host_root.display(),
+                    container_root.display()
+                ))
+                .arg("--env")
+                .arg(format!("KERNEL_TREE={}", path.display()));
+        }
+        command.arg(image).stdout(Stdio::from(stream));
+        run_bounded_with_diagnostic(&mut command, "offline-compile", COMPILE_TIMEOUT, diagnostic)?;
         File::open(stream_path)
             .and_then(|file| file.sync_all())
             .map_err(|source| io_error(stream_path, source))?;
@@ -898,25 +1203,37 @@ impl BuildExecutor for OciBuildExecutor {
         (self.user.uid, self.user.gid)
     }
 
-    fn build_twice(&mut self, request: &BuildRequest<'_>) -> LocalBuildResult<()> {
+    fn build_twice(
+        &mut self,
+        request: &BuildRequest<'_>,
+        progress: &mut dyn FnMut(LocalBuildProgress),
+        diagnostic: &mut dyn FnMut(String),
+    ) -> LocalBuildResult<()> {
+        progress(LocalBuildProgress::PreparingContainer);
         let oci_root = self.prepare_user_storage(request)?;
         let result = (|| {
-            let image = self.build_image(request, &oci_root)?;
+            progress(LocalBuildProgress::BuildingImage);
+            let image = self.build_image(request, &oci_root, diagnostic)?;
+            progress(LocalBuildProgress::CompilingFirst);
             self.compile_once(
                 request,
                 &oci_root,
                 &image,
                 &request.workspace_root.join("artifact-a.tar"),
                 request.output_a,
+                diagnostic,
             )?;
+            progress(LocalBuildProgress::CompilingSecond);
             self.compile_once(
                 request,
                 &oci_root,
                 &image,
                 &request.workspace_root.join("artifact-b.tar"),
                 request.output_b,
+                diagnostic,
             )
         })();
+        progress(LocalBuildProgress::CleaningContainer);
         let cleanup = self.cleanup_user_storage(request.workspace_root, &oci_root);
         match (result, cleanup) {
             (Err(error), _) => Err(error),
@@ -931,28 +1248,224 @@ fn run_bounded(
     phase: &'static str,
     timeout: Duration,
 ) -> LocalBuildResult<()> {
+    let mut ignore_diagnostic = |_| {};
+    run_bounded_with_diagnostic(command, phase, timeout, &mut ignore_diagnostic)
+}
+
+fn run_bounded_with_diagnostic(
+    command: &mut Command,
+    phase: &'static str,
+    timeout: Duration,
+    on_diagnostic: &mut dyn FnMut(String),
+) -> LocalBuildResult<()> {
+    command.process_group(0).stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .map_err(|source| io_error(command.get_program().as_ref(), source))?;
+    let mut readers: Vec<Box<dyn Read + Send>> = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(Box::new(stdout));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(Box::new(stderr));
+    }
+    let mut diagnostic = capture_command_diagnostics(readers);
     let deadline = Instant::now() + timeout;
     loop {
+        if let Some(capture) = diagnostic.as_mut() {
+            capture.publish_if_changed(phase, on_diagnostic);
+        }
         if let Some(status) = child
             .try_wait()
             .map_err(|source| io_error(command.get_program().as_ref(), source))?
         {
+            let detail = diagnostic
+                .take()
+                .and_then(|capture| capture.finish(phase, on_diagnostic));
             return if status.success() {
                 Ok(())
             } else {
-                Err(LocalBuildError::CommandFailed { phase, status })
+                Err(LocalBuildError::CommandFailed {
+                    phase,
+                    status,
+                    detail: detail.unwrap_or_else(missing_command_diagnostic),
+                })
             };
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(LocalBuildError::CommandTimeout(phase));
+            terminate_process_group(&mut child);
+            let detail = diagnostic
+                .take()
+                .and_then(|capture| capture.finish(phase, on_diagnostic));
+            return Err(LocalBuildError::CommandTimeout {
+                phase,
+                detail: detail.unwrap_or_else(missing_command_diagnostic),
+            });
         }
         thread::sleep(PROCESS_POLL_INTERVAL);
     }
+}
+
+#[derive(Default)]
+struct CommandDiagnosticState {
+    tail: VecDeque<u8>,
+    generation: u64,
+}
+
+impl CommandDiagnosticState {
+    fn append(&mut self, bytes: &[u8]) {
+        self.tail.extend(bytes);
+        let excess = self.tail.len().saturating_sub(MAX_COMMAND_DIAGNOSTIC);
+        if excess > 0 {
+            self.tail.drain(..excess);
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+struct CommandDiagnosticCapture {
+    state: Arc<Mutex<CommandDiagnosticState>>,
+    finished: Receiver<()>,
+    readers: usize,
+    published_generation: u64,
+}
+
+impl CommandDiagnosticCapture {
+    fn snapshot(&self) -> (u64, Option<String>) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let generation = state.generation;
+        let bytes = state.tail.iter().copied().collect::<Vec<_>>();
+        drop(state);
+        let detail = sanitize_command_diagnostic(&bytes);
+        (generation, (!detail.is_empty()).then_some(detail))
+    }
+
+    fn publish_if_changed(&mut self, phase: &'static str, on_diagnostic: &mut dyn FnMut(String)) {
+        let (generation, detail) = self.snapshot();
+        if generation == self.published_generation {
+            return;
+        }
+        self.published_generation = generation;
+        if let Some(detail) = detail {
+            on_diagnostic(format!("{phase}:\n{detail}"));
+        }
+    }
+
+    fn finish(
+        mut self,
+        phase: &'static str,
+        on_diagnostic: &mut dyn FnMut(String),
+    ) -> Option<String> {
+        let deadline = Instant::now() + DIAGNOSTIC_DRAIN_TIMEOUT;
+        for _ in 0..self.readers {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.finished.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+        self.publish_if_changed(phase, on_diagnostic);
+        self.snapshot().1
+    }
+}
+
+fn capture_command_diagnostics(
+    readers: Vec<Box<dyn Read + Send>>,
+) -> Option<CommandDiagnosticCapture> {
+    if readers.is_empty() {
+        return None;
+    }
+    let reader_count = readers.len();
+    let state = Arc::new(Mutex::new(CommandDiagnosticState::default()));
+    let (sender, receiver) = mpsc::sync_channel(reader_count);
+    for mut reader in readers {
+        let state = Arc::clone(&state);
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            let mut journal = io::stderr();
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        let bytes = &buffer[..count];
+                        let _ = journal.write_all(bytes);
+                        state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .append(bytes);
+                    }
+                    Err(error) => {
+                        let message = format!("\ncould not read command diagnostics: {error}\n");
+                        state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .append(message.as_bytes());
+                        break;
+                    }
+                }
+            }
+            let _ = journal.flush();
+            let _ = sender.send(());
+        });
+    }
+    drop(sender);
+    Some(CommandDiagnosticCapture {
+        state,
+        finished: receiver,
+        readers: reader_count,
+        published_generation: 0,
+    })
+}
+
+fn missing_command_diagnostic() -> String {
+    "no bounded command diagnostics were available".into()
+}
+
+fn sanitize_command_diagnostic(bytes: &[u8]) -> String {
+    let value = String::from_utf8_lossy(bytes);
+    let safe: String = value
+        .chars()
+        .filter_map(|character| match character {
+            '\n' | '\t' => Some(character),
+            '\r' => Some('\n'),
+            character if character.is_control() => None,
+            character => Some(character),
+        })
+        .collect();
+    let safe = safe.trim();
+    if safe.len() <= MAX_COMMAND_DIAGNOSTIC {
+        return safe.to_owned();
+    }
+    let mut start = safe.len() - MAX_COMMAND_DIAGNOSTIC;
+    while !safe.is_char_boundary(start) {
+        start += 1;
+    }
+    safe[start..].to_owned()
+}
+
+fn terminate_process_group(child: &mut Child) {
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    if let Some(group) = group {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+    }
+    let deadline = Instant::now() + PROCESS_TERMINATION_GRACE;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(PROCESS_POLL_INTERVAL),
+            Err(_) => break,
+        }
+    }
+    if let Some(group) = group {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn secure_executable(name: &str) -> LocalBuildResult<PathBuf> {
@@ -1059,7 +1572,8 @@ pub fn parse_verified_plan(
     if payload.len() as u64 > MAX_LOCAL_BUILD_PLAN_SIZE {
         return Err(LocalBuildError::InvalidPlan("size"));
     }
-    let key = crate::verify_with_trusted_key(contract, payload, encoded_signature)?.to_owned();
+    let key =
+        crate::verify_metadata_signature(contract, payload, encoded_signature)?.map(str::to_owned);
     let plan: LocalBuildPlan = serde_json::from_slice(payload)?;
     validate_plan(contract, &plan)?;
     Ok(VerifiedLocalBuildPlan {
@@ -1093,84 +1607,349 @@ pub fn validate_plan(contract: &Contract, plan: &LocalBuildPlan) -> LocalBuildRe
     {
         return Err(LocalBuildError::InvalidPlan("source.archive"));
     }
-    if plan.targets.is_empty() {
-        return Err(LocalBuildError::InvalidPlan("targets"));
+    if plan.builders.is_empty() {
+        return Err(LocalBuildError::InvalidPlan("builders"));
     }
-    let mut ids = BTreeSet::new();
-    let mut identities = BTreeSet::new();
-    for target in &plan.targets {
-        if !safe_name(&target.id) || !safe_name(&target.stream) {
-            return Err(LocalBuildError::InvalidPlan("targets.name"));
+    let mut architectures = BTreeSet::new();
+    for builder in &plan.builders {
+        validate_builder(builder)?;
+        if !architectures.insert(builder.architecture.as_str()) {
+            return Err(LocalBuildError::DuplicateBuilder(
+                builder.architecture.clone(),
+            ));
         }
-        if !ids.insert(target.id.as_str()) {
-            return Err(LocalBuildError::DuplicateTarget(target.id.clone()));
-        }
-        if !identities.insert((target.architecture.as_str(), target.kernel.release.as_str())) {
-            return Err(LocalBuildError::DuplicateTarget(format!(
-                "{}/{}",
-                target.architecture, target.kernel.release
-            )));
-        }
-        validate_target(target)?;
     }
     Ok(())
 }
 
-pub fn select_target<'a>(
-    verified: &'a VerifiedLocalBuildPlan,
-    target: &Target,
-) -> LocalBuildResult<&'a LocalBuildTargetPlan> {
-    let mut matches = verified.plan.targets.iter().filter(|candidate| {
-        candidate.architecture == target.architecture
-            && candidate.kernel.release == target.kernel_release
-    });
-    let selected = matches.next().ok_or_else(|| LocalBuildError::NoTarget {
-        architecture: target.architecture.clone(),
-        kernel_release: target.kernel_release.clone(),
-    })?;
-    if matches.next().is_some() {
-        return Err(LocalBuildError::DuplicateTarget(format!(
-            "{}/{}",
-            target.architecture, target.kernel_release
-        )));
-    }
-    Ok(selected)
+pub fn resolve_target(
+    verified: &VerifiedLocalBuildPlan,
+    platform: &HostPlatform,
+) -> LocalBuildResult<ResolvedLocalBuildTarget> {
+    let builder = verified
+        .plan
+        .builders
+        .iter()
+        .find(|builder| builder.architecture == platform.target.architecture)
+        .cloned()
+        .ok_or_else(|| LocalBuildError::NoBuilder(platform.target.architecture.clone()))?;
+    let release = platform.target.kernel_release.clone();
+    let (kernel, headers, input) = match &platform.build.headers {
+        HeadersSource::ProviderArchive {
+            package,
+            version,
+            repository_suffix,
+        } if platform.provider == Provider::SteamOs => {
+            let kernel_package = package
+                .strip_suffix("-headers")
+                .filter(|value| safe_name(value))
+                .ok_or(LocalBuildError::InvalidPlan("host.headers.package"))?;
+            if !safe_name(package)
+                || !safe_value(version, 256)
+                || !safe_repository_suffix(repository_suffix)
+            {
+                return Err(LocalBuildError::InvalidPlan("host.headers"));
+            }
+            (
+                ResolvedLocalBuildKernel {
+                    package: kernel_package.to_owned(),
+                    version: version.clone(),
+                    release,
+                },
+                ResolvedLocalBuildHeaders {
+                    package: package.clone(),
+                    version: version.clone(),
+                    sha256: None,
+                },
+                ResolvedHeadersInput::SteamOsArchive {
+                    repository_suffix: repository_suffix.clone(),
+                },
+            )
+        }
+        HeadersSource::Installed { path } => {
+            let path = validate_installed_headers(Path::new(path), &release)?;
+            let sha256 = installed_headers_sha256(&path, &release)?;
+            (
+                ResolvedLocalBuildKernel {
+                    package: "running-kernel".into(),
+                    version: release.clone(),
+                    release: release.clone(),
+                },
+                ResolvedLocalBuildHeaders {
+                    package: "installed-headers".into(),
+                    version: release,
+                    sha256: Some(sha256),
+                },
+                ResolvedHeadersInput::Installed { path },
+            )
+        }
+        HeadersSource::Missing | HeadersSource::ProviderArchive { .. } => {
+            return Err(LocalBuildError::HeadersUnavailable);
+        }
+    };
+    let lock_sha256 = resolved_target_sha256(
+        &verified.plan.source,
+        &platform.target.architecture,
+        &kernel,
+        &headers,
+        &input,
+        &builder,
+    )?;
+    Ok(ResolvedLocalBuildTarget {
+        id: format!(
+            "local-{}-{}",
+            platform.target.architecture,
+            &lock_sha256[..16]
+        ),
+        architecture: platform.target.architecture.clone(),
+        lock_sha256,
+        kernel,
+        headers,
+        input,
+        builder,
+    })
 }
 
-fn validate_target(target: &LocalBuildTargetPlan) -> LocalBuildResult<()> {
-    if !matches!(target.architecture.as_str(), "x86_64" | "aarch64")
-        || !safe_value(&target.kernel.release, 256)
-        || target.kernel.release.chars().any(char::is_whitespace)
-        || !lower_hex(&target.lock_sha256, 64)
-        || !safe_name(&target.kernel.package)
-        || !safe_name(&target.kernel.headers_package)
-        || !safe_value(&target.kernel.version, 256)
-        || !safe_value(&target.kernel.headers_version, 256)
-        || !lower_hex(&target.kernel.headers_sha256, 64)
-        || !lower_hex(&target.builder.holo_keyring_sha256, 64)
-        || !lower_hex(&target.builder_context_sha256, 64)
+fn validate_builder(builder: &LocalBuildBuilderPlan) -> LocalBuildResult<()> {
+    if !matches!(builder.architecture.as_str(), "x86_64" | "aarch64")
+        || !lower_hex(&builder.holo_keyring_sha256, 64)
+        || !lower_hex(&builder.context_sha256, 64)
     {
-        return Err(LocalBuildError::InvalidPlan("targets"));
+        return Err(LocalBuildError::InvalidPlan("builders"));
     }
-    for value in [
-        target.toolchain.gcc.as_str(),
-        target.toolchain.binutils.as_str(),
-        target.toolchain.make.as_str(),
-        target.toolchain.pahole.as_str(),
-        target.toolchain.python.as_str(),
-    ] {
-        if !safe_value(value, 256) || value.is_empty() {
-            return Err(LocalBuildError::InvalidPlan("targets.toolchain"));
+    validate_builder_image(&builder.base_image)?;
+    validate_keyring_url(&builder.holo_keyring_url)?;
+    Ok(())
+}
+
+fn validate_installed_headers(path: &Path, kernel_release: &str) -> LocalBuildResult<PathBuf> {
+    let canonical =
+        fs::canonicalize(path).map_err(|_| LocalBuildError::UnsafeHeadersPath(path.to_owned()))?;
+    let metadata =
+        fs::symlink_metadata(&canonical).map_err(|source| io_error(&canonical, source))?;
+    let manager_uid = rustix::process::geteuid().as_raw();
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != manager_uid
+        || metadata.mode() & 0o022 != 0
+        || !runtime_headers_path_allowed(&canonical, kernel_release)
+    {
+        return Err(LocalBuildError::UnsafeHeadersPath(canonical));
+    }
+    let (mount_root, _) = installed_headers_mount(&canonical)?;
+    validate_installed_headers_tree(&canonical, &mount_root, manager_uid)?;
+    Ok(canonical)
+}
+
+fn validate_installed_headers_tree(
+    path: &Path,
+    mount_root: &Path,
+    trusted_uid: u32,
+) -> LocalBuildResult<()> {
+    let canonical_mount = fs::canonicalize(mount_root)
+        .map_err(|_| LocalBuildError::UnsafeHeadersPath(mount_root.to_owned()))?;
+    if !path.starts_with(&canonical_mount) {
+        return Err(LocalBuildError::UnsafeHeadersPath(path.to_owned()));
+    }
+    validate_headers_ancestor_chain(path, &canonical_mount, trusted_uid)?;
+
+    let mut pending = vec![path.to_owned()];
+    let mut visited = BTreeSet::new();
+    let mut entries = 0usize;
+    while let Some(current) = pending.pop() {
+        entries = entries.saturating_add(1);
+        if entries > MAX_INSTALLED_HEADERS_ENTRIES {
+            return Err(LocalBuildError::HeadersTreeTooLarge {
+                path: path.to_owned(),
+                limit: MAX_INSTALLED_HEADERS_ENTRIES,
+            });
+        }
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|source| io_error(&current, source))?;
+        if metadata.uid() != trusted_uid {
+            return Err(LocalBuildError::UnsafeHeadersPath(current));
+        }
+        if !visited.insert((metadata.dev(), metadata.ino())) {
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            let target = fs::canonicalize(&current)
+                .map_err(|_| LocalBuildError::UnsafeHeadersPath(current.clone()))?;
+            if !target.starts_with(&canonical_mount) {
+                return Err(LocalBuildError::UnsafeHeadersPath(current));
+            }
+            validate_headers_ancestor_chain(&target, &canonical_mount, trusted_uid)?;
+            pending.push(target);
+        } else if metadata.is_dir() {
+            if metadata.mode() & 0o022 != 0 || metadata.mode() & 0o005 != 0o005 {
+                return Err(LocalBuildError::UnsafeHeadersPath(current));
+            }
+            for entry in fs::read_dir(&current).map_err(|source| io_error(&current, source))? {
+                pending.push(entry.map_err(|source| io_error(&current, source))?.path());
+            }
+        } else if metadata.is_file() {
+            if metadata.mode() & 0o022 != 0 || metadata.mode() & 0o004 == 0 {
+                return Err(LocalBuildError::UnsafeHeadersPath(current));
+            }
+        } else {
+            return Err(LocalBuildError::UnsafeHeadersPath(current));
         }
     }
-    validate_builder_image(&target.builder.base_image)?;
-    validate_keyring_url(&target.builder.holo_keyring_url)?;
     Ok(())
+}
+
+fn validate_headers_ancestor_chain(
+    path: &Path,
+    mount_root: &Path,
+    trusted_uid: u32,
+) -> LocalBuildResult<()> {
+    let mut current = path.parent();
+    let mut reached_mount = path == mount_root;
+    while let Some(directory) = current {
+        if !directory.starts_with(mount_root) {
+            break;
+        }
+        let metadata =
+            fs::symlink_metadata(directory).map_err(|source| io_error(directory, source))?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != trusted_uid
+            || metadata.mode() & 0o022 != 0
+            || metadata.mode() & 0o005 != 0o005
+        {
+            return Err(LocalBuildError::UnsafeHeadersPath(directory.to_owned()));
+        }
+        if directory == mount_root {
+            reached_mount = true;
+            break;
+        }
+        current = directory.parent();
+    }
+    reached_mount
+        .then_some(())
+        .ok_or_else(|| LocalBuildError::UnsafeHeadersPath(path.to_owned()))
+}
+
+fn runtime_headers_path_allowed(path: &Path, kernel_release: &str) -> bool {
+    path.starts_with("/usr/src")
+        || path.starts_with(Path::new("/usr/lib/modules").join(kernel_release))
+        || path.starts_with(Path::new("/lib/modules").join(kernel_release))
+}
+
+fn installed_headers_mount(path: &Path) -> LocalBuildResult<(PathBuf, PathBuf)> {
+    if path.starts_with("/usr/src") {
+        Ok((PathBuf::from("/usr/src"), PathBuf::from("/usr/src")))
+    } else if path.starts_with("/usr/lib/modules") {
+        Ok((
+            PathBuf::from("/usr/lib/modules"),
+            PathBuf::from("/usr/lib/modules"),
+        ))
+    } else if path.starts_with("/lib/modules") {
+        Ok((PathBuf::from("/lib/modules"), PathBuf::from("/lib/modules")))
+    } else {
+        Err(LocalBuildError::UnsafeHeadersPath(path.to_owned()))
+    }
+}
+
+fn installed_headers_sha256(path: &Path, kernel_release: &str) -> LocalBuildResult<String> {
+    const IDENTITY_FILES: [&str; 5] = [
+        ".config",
+        "Module.symvers",
+        "include/config/kernel.release",
+        "include/generated/utsrelease.h",
+        "include/generated/autoconf.h",
+    ];
+    const MAX_IDENTITY_FILE: u64 = 64 * 1024 * 1024;
+
+    let manager_uid = rustix::process::geteuid().as_raw();
+    let mut identity = Vec::new();
+    let mut release_matches = false;
+    for relative in IDENTITY_FILES {
+        let candidate = path.join(relative);
+        let Ok(canonical) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !runtime_headers_path_allowed(&canonical, kernel_release) {
+            return Err(LocalBuildError::UnsafeHeadersPath(canonical));
+        }
+        let metadata =
+            fs::symlink_metadata(&canonical).map_err(|source| io_error(&canonical, source))?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != manager_uid
+            || metadata.mode() & 0o022 != 0
+            || metadata.len() == 0
+            || metadata.len() > MAX_IDENTITY_FILE
+        {
+            return Err(LocalBuildError::UnsafeHeadersPath(canonical));
+        }
+        if relative == "include/config/kernel.release" {
+            let value =
+                fs::read_to_string(&canonical).map_err(|source| io_error(&canonical, source))?;
+            release_matches = value.trim() == kernel_release;
+        } else if relative == "include/generated/utsrelease.h" && !release_matches {
+            let value =
+                fs::read_to_string(&canonical).map_err(|source| io_error(&canonical, source))?;
+            release_matches = value.contains(&format!("\"{kernel_release}\""));
+        }
+        let digest = crate::sha256_hex(
+            File::open(&canonical).map_err(|source| io_error(&canonical, source))?,
+        )
+        .map_err(|source| io_error(&canonical, source))?;
+        identity.extend_from_slice(format!("{digest}  {relative}\n").as_bytes());
+    }
+    if !release_matches || identity.is_empty() {
+        return Err(LocalBuildError::UnsafeHeadersPath(path.to_owned()));
+    }
+    crate::sha256_hex(Cursor::new(identity))
+        .map_err(|source| io_error(Path::new("installed-headers-identity"), source))
+}
+
+fn resolved_target_sha256(
+    source: &LocalBuildSourcePlan,
+    architecture: &str,
+    kernel: &ResolvedLocalBuildKernel,
+    headers: &ResolvedLocalBuildHeaders,
+    input: &ResolvedHeadersInput,
+    builder: &LocalBuildBuilderPlan,
+) -> LocalBuildResult<String> {
+    let (input_kind, input_value) = match input {
+        ResolvedHeadersInput::SteamOsArchive { repository_suffix } => {
+            ("steamos_archive", repository_suffix.as_str())
+        }
+        ResolvedHeadersInput::Installed { path } => (
+            "installed",
+            path.to_str()
+                .ok_or_else(|| LocalBuildError::UnsafeHeadersPath(path.clone()))?,
+        ),
+    };
+    let mut values = BTreeSet::new();
+    for (name, value) in [
+        ("source_revision", source.revision.as_str()),
+        ("architecture", architecture),
+        ("kernel_package", kernel.package.as_str()),
+        ("kernel_version", kernel.version.as_str()),
+        ("kernel_release", kernel.release.as_str()),
+        ("headers_package", headers.package.as_str()),
+        ("headers_version", headers.version.as_str()),
+        (
+            "headers_sha256",
+            headers.sha256.as_deref().unwrap_or("dynamic"),
+        ),
+        ("input_kind", input_kind),
+        ("input_value", input_value),
+        ("base_image", builder.base_image.as_str()),
+        ("builder_context", builder.context_sha256.as_str()),
+    ] {
+        values.insert(format!("{name}\0{value}\n"));
+    }
+    crate::sha256_hex(Cursor::new(values.into_iter().collect::<String>()))
+        .map_err(|source| io_error(Path::new("resolved-build-target"), source))
 }
 
 fn validate_builder_image(value: &str) -> LocalBuildResult<()> {
     let Some((name, digest)) = value.rsplit_once("@sha256:") else {
-        return Err(LocalBuildError::InvalidPlan("targets.builder.base_image"));
+        return Err(LocalBuildError::InvalidPlan("builders.base_image"));
     };
     if name.is_empty()
         || name.len() > 1024
@@ -1187,7 +1966,7 @@ fn validate_builder_image(value: &str) -> LocalBuildResult<()> {
 
 fn validate_keyring_url(value: &str) -> LocalBuildResult<()> {
     let url = url::Url::parse(value)
-        .map_err(|_| LocalBuildError::InvalidPlan("targets.builder.holo_keyring_url"))?;
+        .map_err(|_| LocalBuildError::InvalidPlan("builders.holo_keyring_url"))?;
     if url.scheme() != "https"
         || url.host_str() != Some("steamdeck-packages.steamos.cloud")
         || url.port().is_some()
@@ -1196,11 +1975,17 @@ fn validate_keyring_url(value: &str) -> LocalBuildResult<()> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(LocalBuildError::InvalidPlan(
-            "targets.builder.holo_keyring_url",
-        ));
+        return Err(LocalBuildError::InvalidPlan("builders.holo_keyring_url"));
     }
     Ok(())
+}
+
+fn safe_repository_suffix(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 pub fn extract_source_archive(
@@ -1218,7 +2003,6 @@ pub fn extract_source_archive(
     let source_root = output_directory.join(&plan.source.archive.root);
     for relative in [
         "kernel/bundle.json",
-        "kernel/targets/targets.json",
         "tools/kernel-builder/Containerfile",
         "tools/kernel-builder/build-module.sh",
         "tools/kernel-builder/pacman.conf",
@@ -1652,7 +2436,7 @@ mod tests {
 
     fn plan(contract: &Contract, archive: &Path, revision: &str) -> LocalBuildPlan {
         LocalBuildPlan {
-            schema: 1,
+            schema: LOCAL_BUILD_PLAN_SCHEMA,
             repository: contract.release.repository.clone(),
             release_tag: contract.local_build.release_tag.clone(),
             source: LocalBuildSourcePlan {
@@ -1666,42 +2450,89 @@ mod tests {
                     sha256: crate::sha256_hex(File::open(archive).unwrap()).unwrap(),
                 },
             },
-            targets: vec![LocalBuildTargetPlan {
-                id: "test-target".into(),
-                stream: "test".into(),
+            builders: vec![LocalBuildBuilderPlan {
                 architecture: "x86_64".into(),
-                lock_sha256: "a".repeat(64),
-                kernel: LocalBuildKernel {
-                    package: "linux-test".into(),
-                    version: "1-1".into(),
-                    release: "6.16.12-test".into(),
-                    headers_package: "linux-test-headers".into(),
-                    headers_version: "1-1".into(),
-                    headers_sha256: "b".repeat(64),
-                },
-                toolchain: ManifestToolchain {
-                    gcc: "15.1-1".into(),
-                    binutils: "2.45-1".into(),
-                    make: "4.4-1".into(),
-                    pahole: "1.30-1".into(),
-                    python: "3.13-1".into(),
-                },
-                builder: LocalBuildBuilder {
-                    base_image: format!("docker.io/library/archlinux@sha256:{}", "c".repeat(64)),
-                    holo_keyring_url:
-                        "https://steamdeck-packages.steamos.cloud/test/keyring.pkg.tar.zst".into(),
-                    holo_keyring_sha256: "d".repeat(64),
-                },
-                builder_context_sha256: "e".repeat(64),
+                base_image: format!("docker.io/library/archlinux@sha256:{}", "c".repeat(64)),
+                holo_keyring_url:
+                    "https://steamdeck-packages.steamos.cloud/test/keyring.pkg.tar.zst".into(),
+                holo_keyring_sha256: "d".repeat(64),
+                context_sha256: "e".repeat(64),
             }],
         }
     }
 
+    fn steamos_platform(kernel_release: &str) -> HostPlatform {
+        HostPlatform {
+            target: Target {
+                architecture: "x86_64".into(),
+                kernel_release: kernel_release.into(),
+            },
+            boot_id: "02be5b6c-3267-47d9-af65-3b3706066704".into(),
+            distribution: crate::platform::Distribution {
+                id: "steamos".into(),
+                name: "SteamOS".into(),
+                version_id: Some("3.8".into()),
+                build_id: None,
+                variant_id: None,
+                id_like: vec!["arch".into()],
+            },
+            provider: Provider::SteamOs,
+            init_system: crate::platform::InitSystem::Systemd,
+            security: crate::platform::KernelSecurity {
+                secure_boot: crate::platform::SecureBoot::Disabled,
+                lockdown: crate::platform::Lockdown::None,
+                module_signature_enforced: crate::platform::Detection::No,
+                unsigned_module_policy: crate::platform::UnsignedModulePolicy::Allowed,
+            },
+            build: crate::platform::BuildEnvironment {
+                container_engine: Some(ContainerEngine::Podman),
+                headers: HeadersSource::ProviderArchive {
+                    package: "linux-test-headers".into(),
+                    version: "1-1".into(),
+                    repository_suffix: "3.8".into(),
+                },
+                readiness: crate::platform::BuildReadiness::CandidateInputsPresent,
+            },
+        }
+    }
+
+    fn source_bundle_json(contract: &Contract, implementation_stage: u32) -> String {
+        serde_json::to_string_pretty(&LocalBuildSourceBundle {
+            schema: LOCAL_BUILD_SOURCE_BUNDLE_SCHEMA,
+            name: contract.bundle.name.clone(),
+            implementation_stage,
+            descriptor_contract_revision: contract.bundle.descriptor_contract_revision,
+            load_order: contract.bundle.load_order.clone(),
+            modules: contract
+                .bundle
+                .modules
+                .iter()
+                .map(|module| LocalBuildSourceModule {
+                    name: module.name.clone(),
+                    role: module.role.clone(),
+                    required_kernel_dependencies: module.required_kernel_dependencies.clone(),
+                })
+                .collect(),
+        })
+        .unwrap()
+    }
+
     fn source_package(root: &Path, contract: &Contract) -> (LocalBuildPlan, Vec<u8>) {
+        source_package_with_bundle(
+            root,
+            contract,
+            &source_bundle_json(contract, contract.bundle.minimum_implementation_stage),
+        )
+    }
+
+    fn source_package_with_bundle(
+        root: &Path,
+        contract: &Contract,
+        bundle_json: &str,
+    ) -> (LocalBuildPlan, Vec<u8>) {
         let repository = root.join("source-repository");
         let files = [
-            ("kernel/bundle.json", "{}"),
-            ("kernel/targets/targets.json", "{}"),
+            ("kernel/bundle.json", bundle_json),
             ("tools/kernel-builder/Containerfile", "FROM scratch\n"),
             ("tools/kernel-builder/build-module.sh", "#!/bin/sh\n"),
             ("tools/kernel-builder/pacman.conf", "[options]\n"),
@@ -1753,7 +2584,7 @@ mod tests {
         encoder.finish().unwrap();
         fs::set_permissions(&archive_path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut value = plan(contract, &archive_path, revision.trim());
-        value.targets[0].builder_context_sha256 = builder_context_sha256(&repository).unwrap();
+        value.builders[0].context_sha256 = builder_context_sha256(&repository).unwrap();
         (value, fs::read(archive_path).unwrap())
     }
 
@@ -1798,7 +2629,12 @@ mod tests {
     }
 
     impl BuildExecutor for FakeExecutor {
-        fn build_twice(&mut self, request: &BuildRequest<'_>) -> LocalBuildResult<()> {
+        fn build_twice(
+            &mut self,
+            request: &BuildRequest<'_>,
+            _progress: &mut dyn FnMut(LocalBuildProgress),
+            _diagnostic: &mut dyn FnMut(String),
+        ) -> LocalBuildResult<()> {
             self.calls.set(self.calls.get() + 1);
             write_fixture_build(request.output_a, request, self.stage);
             write_fixture_build(request.output_b, request, self.stage);
@@ -1911,9 +2747,13 @@ mod tests {
                     version: selected.kernel.version.clone(),
                 },
                 headers: crate::ManifestHeaders {
-                    package: selected.kernel.headers_package.clone(),
-                    version: selected.kernel.headers_version.clone(),
-                    sha256: selected.kernel.headers_sha256.clone(),
+                    package: selected.headers.package.clone(),
+                    version: selected.headers.version.clone(),
+                    sha256: selected
+                        .headers
+                        .sha256
+                        .clone()
+                        .unwrap_or_else(|| "b".repeat(64)),
                 },
             },
             bundle: crate::ManifestBundle {
@@ -1928,10 +2768,16 @@ mod tests {
                 date_epoch: request.plan.source.date_epoch,
                 dirty: false,
             },
-            toolchain: selected.toolchain.clone(),
+            toolchain: crate::ManifestToolchain {
+                gcc: "15.1".into(),
+                binutils: "2.45".into(),
+                make: "4.4".into(),
+                pahole: "1.30".into(),
+                python: "3.13".into(),
+            },
             builder: crate::ManifestBuilder {
                 base_image: selected.builder.base_image.clone(),
-                context_sha256: selected.builder_context_sha256.clone(),
+                context_sha256: selected.builder.context_sha256.clone(),
             },
         };
         let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
@@ -1952,7 +2798,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_signed_plan_target_is_selected_and_nearby_targets_are_rejected() {
+    fn one_plan_resolves_each_running_steamos_kernel_without_a_target_registry() {
         let contract = Contract::embedded().unwrap();
         let root = tempfile::tempdir().unwrap();
         let archive = root.path().join("source");
@@ -1963,29 +2809,66 @@ mod tests {
         let verified = VerifiedLocalBuildPlan {
             plan,
             sha256: "f".repeat(64),
-            signing_key_id: "release-2026-07".into(),
+            signing_key_id: Some("release-2026-07".into()),
         };
-        assert_eq!(
-            select_target(
-                &verified,
-                &Target {
-                    architecture: "x86_64".into(),
-                    kernel_release: "6.16.12-test".into(),
-                }
-            )
-            .unwrap()
-            .id,
-            "test-target"
-        );
+        let first = resolve_target(&verified, &steamos_platform("6.16.12-test")).unwrap();
+        let second = resolve_target(&verified, &steamos_platform("6.17.1-test")).unwrap();
+        assert_eq!(first.kernel.release, "6.16.12-test");
+        assert_eq!(second.kernel.release, "6.17.1-test");
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.lock_sha256, second.lock_sha256);
+    }
+
+    #[test]
+    fn installed_headers_tree_must_be_immutable_and_rootless_readable() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("usr-src");
+        let headers = mount.join("linux-headers-test");
+        let nested = headers.join("include/generated");
+        fs::create_dir_all(&nested).unwrap();
+        for directory in [&mount, &headers, &headers.join("include"), &nested] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let file = nested.join("autoconf.h");
+        fs::write(&file, b"#define CONFIG_TEST 1\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let uid = fs::symlink_metadata(&headers).unwrap().uid();
+
+        validate_installed_headers_tree(&headers, &mount, uid).unwrap();
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
         assert!(matches!(
-            select_target(
-                &verified,
-                &Target {
-                    architecture: "x86_64".into(),
-                    kernel_release: "6.16.12-test-extra".into(),
-                }
-            ),
-            Err(LocalBuildError::NoTarget { .. })
+            validate_installed_headers_tree(&headers, &mount, uid),
+            Err(LocalBuildError::UnsafeHeadersPath(path)) if path == file
+        ));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            validate_installed_headers_tree(&headers, &mount, uid),
+            Err(LocalBuildError::UnsafeHeadersPath(path)) if path == file
+        ));
+    }
+
+    #[test]
+    fn installed_headers_symlinks_cannot_escape_the_read_only_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("usr-src");
+        let headers = mount.join("linux-headers-test");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&headers).unwrap();
+        fs::create_dir(&outside).unwrap();
+        for directory in [&mount, &headers, &outside] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let target = outside.join("generated.h");
+        fs::write(&target, b"outside\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = headers.join("generated.h");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let uid = fs::symlink_metadata(&headers).unwrap().uid();
+
+        assert!(matches!(
+            validate_installed_headers_tree(&headers, &mount, uid),
+            Err(LocalBuildError::UnsafeHeadersPath(path)) if path == link
         ));
     }
 
@@ -2020,6 +2903,74 @@ mod tests {
             ]
         );
         assert!(!arguments.iter().any(|argument| argument == "--keep-groups"));
+    }
+
+    #[test]
+    fn failed_build_command_keeps_a_bounded_safe_diagnostic_tail() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r"printf '\033[31mactionable compiler failure\033[0m\n' >&2; exit 7",
+        ]);
+
+        let error = run_bounded(&mut command, "fixture-build", Duration::from_secs(2))
+            .expect_err("the fixture command must fail");
+        match error {
+            LocalBuildError::CommandFailed { phase, detail, .. } => {
+                assert_eq!(phase, "fixture-build");
+                assert!(detail.contains("actionable compiler failure"));
+                assert!(!detail.contains('\u{1b}'));
+                assert!(detail.len() <= MAX_COMMAND_DIAGNOSTIC);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn running_build_command_publishes_sanitized_stdout_and_stderr() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r"printf 'builder layer ready\n'; printf '\033[31mcompiler started\033[0m\n' >&2",
+            ])
+            .stdout(Stdio::piped());
+        let mut updates = Vec::new();
+
+        run_bounded_with_diagnostic(
+            &mut command,
+            "fixture-live",
+            Duration::from_secs(2),
+            &mut |detail| updates.push(detail),
+        )
+        .unwrap();
+
+        let detail = updates
+            .last()
+            .expect("the live diagnostic must be published");
+        assert!(detail.starts_with("fixture-live:\n"));
+        assert!(detail.contains("builder layer ready"));
+        assert!(detail.contains("compiler started"));
+        assert!(!detail.contains('\u{1b}'));
+        assert!(detail.len() <= MAX_COMMAND_DIAGNOSTIC + "fixture-live:\n".len());
+    }
+
+    #[test]
+    fn timed_out_build_command_terminates_its_process_group_and_keeps_diagnostics() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'build stalled\n' >&2; sleep 30"]);
+        let started = Instant::now();
+
+        let error = run_bounded(&mut command, "fixture-timeout", Duration::from_millis(50))
+            .expect_err("the fixture command must time out");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        match error {
+            LocalBuildError::CommandTimeout { phase, detail } => {
+                assert_eq!(phase, "fixture-timeout");
+                assert!(detail.contains("build stalled"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
@@ -2121,19 +3072,122 @@ mod tests {
     }
 
     #[test]
-    fn canonical_local_build_is_reproduced_published_and_selected() {
+    fn failed_workspace_initialization_removes_its_partial_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let partial = root.path().join(".build-partial");
+        DirBuilder::new().mode(0o700).create(&partial).unwrap();
+        fs::write(partial.join("partial"), b"partial").unwrap();
+
+        {
+            let _initialization = BuildWorkspaceInitialization {
+                root: partial.clone(),
+                active: true,
+            };
+        }
+
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn source_bundle_json_rejects_unknown_and_duplicate_fields() {
         let root = tempfile::tempdir().unwrap();
         let contract = Contract::embedded().unwrap();
-        let (plan, archive) = source_package(root.path(), &contract);
-        let target = Target {
-            architecture: plan.targets[0].architecture.clone(),
-            kernel_release: plan.targets[0].kernel.release.clone(),
-        };
+        let kernel = root.path().join("kernel");
+        fs::create_dir(&kernel).unwrap();
+        let path = kernel.join("bundle.json");
+        let valid = source_bundle_json(&contract, contract.bundle.minimum_implementation_stage);
+        let mut unknown: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::Value::Bool(true));
+        let duplicate = valid.replacen('{', "{\n  \"schema\": 1,", 1);
+
+        for (contents, expected) in [
+            (serde_json::to_string(&unknown).unwrap(), "unknown field"),
+            (duplicate, "duplicate field"),
+        ] {
+            fs::write(&path, contents).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let error = validate_source_bundle(&contract, root.path()).unwrap_err();
+            match error {
+                LocalBuildError::Json(error) => {
+                    assert!(error.to_string().contains(expected), "{error}");
+                }
+                other => panic!("unexpected error: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn source_stage_is_rejected_before_the_build_executor_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let contract = Contract::embedded().unwrap();
+        let source_stage = contract.bundle.minimum_implementation_stage - 1;
+        let source_bundle = source_bundle_json(&contract, source_stage);
+        let (plan, archive) = source_package_with_bundle(root.path(), &contract, &source_bundle);
+        let platform = steamos_platform("6.16.12-test");
         let source = FakeSource {
             plan: VerifiedLocalBuildPlan {
                 plan,
                 sha256: "f".repeat(64),
-                signing_key_id: "release-2026-07".into(),
+                signing_key_id: Some("release-2026-07".into()),
+            },
+            archive,
+        };
+        let calls = Rc::new(Cell::new(0));
+        let mut executor = FakeExecutor {
+            stage: contract.bundle.minimum_implementation_stage,
+            change_second: false,
+            calls: Rc::clone(&calls),
+        };
+        let paths = LocalBuildPaths::new(
+            AcquisitionPaths::new(
+                root.path().join("state/state.json"),
+                root.path().join("cache"),
+                root.path().join("downloads"),
+            ),
+            root.path().join("work"),
+        );
+
+        let error = install_local_build_with(&source, &mut executor, &contract, &platform, &paths)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "local_build_stage_too_low");
+        assert!(matches!(
+            error,
+            LocalBuildError::Validation(crate::Error::BundleStage {
+                minimum,
+                actual
+            }) if minimum == contract.bundle.minimum_implementation_stage && actual == source_stage
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(!paths.acquisition.cache_root.exists());
+    }
+
+    #[test]
+    fn missing_published_source_and_host_executor_failures_are_distinct() {
+        let unpublished = LocalBuildError::Fetch(Box::new(FetchError::HttpStatus(404)));
+        assert_eq!(unpublished.code(), "local_build_source_unpublished");
+
+        let missing_executor = LocalBuildError::UnsafeExecutable(PathBuf::from("setpriv"));
+        assert_eq!(
+            missing_executor.code(),
+            "local_build_missing_executor_tools"
+        );
+    }
+
+    #[test]
+    fn canonical_local_build_is_reproduced_published_and_selected() {
+        let root = tempfile::tempdir().unwrap();
+        let contract = Contract::embedded().unwrap();
+        let (plan, archive) = source_package(root.path(), &contract);
+        let platform = steamos_platform("6.16.12-test");
+        let source = FakeSource {
+            plan: VerifiedLocalBuildPlan {
+                plan,
+                sha256: "f".repeat(64),
+                signing_key_id: Some("release-2026-07".into()),
             },
             archive,
         };
@@ -2153,7 +3207,7 @@ mod tests {
         );
 
         let cached =
-            install_local_build_with(&source, &mut executor, &contract, &target, &paths).unwrap();
+            install_local_build_with(&source, &mut executor, &contract, &platform, &paths).unwrap();
 
         assert_eq!(calls.get(), 1);
         assert_eq!(cached.bundle.origin, ArtifactOrigin::ExplicitLocalBuild);
@@ -2216,15 +3270,12 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let contract = Contract::embedded().unwrap();
             let (plan, archive) = source_package(root.path(), &contract);
-            let target = Target {
-                architecture: plan.targets[0].architecture.clone(),
-                kernel_release: plan.targets[0].kernel.release.clone(),
-            };
+            let platform = steamos_platform("6.16.12-test");
             let source = FakeSource {
                 plan: VerifiedLocalBuildPlan {
                     plan,
                     sha256: "f".repeat(64),
-                    signing_key_id: "release-2026-07".into(),
+                    signing_key_id: Some("release-2026-07".into()),
                 },
                 archive,
             };
@@ -2243,7 +3294,7 @@ mod tests {
             );
 
             let error =
-                install_local_build_with(&source, &mut executor, &contract, &target, &paths)
+                install_local_build_with(&source, &mut executor, &contract, &platform, &paths)
                     .unwrap_err();
             assert_eq!(error.code(), expected_code);
             assert!(!paths.acquisition.cache_root.exists());

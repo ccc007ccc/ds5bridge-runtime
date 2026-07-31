@@ -952,6 +952,14 @@ fn handle(
             subscription.store(0, Ordering::Relaxed);
             Response::ok(id.unwrap_or(0), serde_json::json!({"hz": 0}))
         }
+        "system.refresh_platform" => match lifecycle.refresh_platform_only() {
+            Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
         "system.refresh" if lifecycle.operation_running() => Response::failed(
             id.unwrap_or(0),
             "lifecycle_busy",
@@ -1015,6 +1023,23 @@ fn handle(
         },
         "system.unload" => match lifecycle.unload_kernel(supervisor) {
             Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
+        "system.remove" => match lifecycle.remove_kernel(supervisor) {
+            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+                .map(|value| Response::ok(id.unwrap_or(0), value))
+                .unwrap_or_else(|error| {
+                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                }),
+            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+        },
+        #[cfg(test)]
+        "test.lifecycle_progress" => match lifecycle.run_progress_probe_for_test() {
+            Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -1386,14 +1411,19 @@ mod tests {
             false
         );
 
-        let refreshed = request(r#"{"id":4,"method":"system.refresh"}"#);
+        let reprobed = request(r#"{"id":4,"method":"system.refresh_platform"}"#);
+        assert_eq!(
+            reprobed["result"]["system"]["release"]["state"],
+            "unconfigured"
+        );
+        let refreshed = request(r#"{"id":5,"method":"system.refresh"}"#);
         assert_eq!(
             refreshed["result"]["system"]["release"]["state"],
             "unconfigured"
         );
-        let install = request(r#"{"id":5,"method":"system.install"}"#);
+        let install = request(r#"{"id":6,"method":"system.install"}"#);
         assert_eq!(install["error"]["code"], "release_key_not_configured");
-        let build = request(r#"{"id":6,"method":"system.build_local"}"#);
+        let build = request(r#"{"id":7,"method":"system.build_local"}"#);
         assert_eq!(build["error"]["code"], "release_key_not_configured");
 
         let invalid =
@@ -1750,6 +1780,37 @@ mod tests {
         // No request at all: the first status is pushed.
         let event = read_until(&mut reader, |value| value["event"] == "status");
         assert!(event["data"]["state"].is_string());
+    }
+
+    #[test]
+    fn a_blocked_lifecycle_request_still_streams_each_job_stage() {
+        let harness = Harness::start("lifecycle-progress");
+        let stream = harness.connect();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        (&stream)
+            .write_all(b"{\"id\":41,\"method\":\"test.lifecycle_progress\"}\n")
+            .unwrap();
+
+        let preparing = read_until(&mut reader, |value| {
+            value["event"] == "status"
+                && value["data"]["system"]["job"]["state"] == "running"
+                && value["data"]["system"]["job"]["stage"] == "creating_build_workspace"
+        });
+        assert_eq!(preparing["data"]["system"]["job"]["completed_steps"], 0);
+
+        let compiling = read_until(&mut reader, |value| {
+            value["event"] == "status"
+                && value["data"]["system"]["job"]["state"] == "running"
+                && value["data"]["system"]["job"]["stage"] == "compiling_first"
+        });
+        assert_eq!(compiling["data"]["system"]["job"]["completed_steps"], 1);
+
+        let response = read_until(&mut reader, |value| value["id"] == 41);
+        assert_eq!(response["result"]["system"]["job"]["state"], "succeeded");
+        assert_eq!(response["result"]["system"]["job"]["completed_steps"], 2);
     }
 
     #[test]

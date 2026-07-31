@@ -20,6 +20,7 @@ const css = `
 .ds5b-action-item, .ds5b-action-field { width: 100%; max-width: 100%; }
 .ds5b-action-field { min-height: 48px; overflow-wrap: anywhere; }
 .ds5b-action-item + .ds5b-action-item { margin-top: 4px; }
+.ds5b-modal-actions { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .ds5b-action-trailing { display: inline-flex; flex: 0 0 auto; align-items: center; margin-left: 8px; }
 .ds5b-page-back { margin-bottom: 4px; }
 .ds5b-helper { color: rgba(255,255,255,.66); font-size: 12px; line-height: 17px; padding: 0 4px 8px; overflow-wrap: anywhere; }
@@ -33,6 +34,8 @@ const css = `
 .ds5b-row-label { flex: 1 1 44%; color: rgba(255,255,255,.58); overflow-wrap: anywhere; }
 .ds5b-row-value { flex: 1 1 56%; color: rgba(255,255,255,.78); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .ds5b-code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; line-height: 16px; }
+.ds5b-progress { width: 100%; padding: 4px; }
+.ds5b-progress-history { margin: 4px 4px 8px 22px; padding: 0; color: rgba(255,255,255,.66); font-size: 12px; line-height: 17px; }
 .ds5b-meter { height: 6px; margin: 4px; border-radius: 3px; background: rgba(255,255,255,.08); overflow: hidden; }
 .ds5b-meter > span { display: block; height: 100%; background: #67c587; transition: width 80ms linear; }
 @keyframes ds5b-enter { from { opacity: .55; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }

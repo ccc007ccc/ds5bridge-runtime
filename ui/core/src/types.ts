@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 13;
+export const PROTOCOL_VERSION = 14;
 
 export type BridgeState =
   | "no_controller"
@@ -57,6 +57,7 @@ export interface LifecycleStatus {
   load_policy_choices: LoadPolicy[];
   applies_when_idle: boolean;
   bundle: RuntimeBundleStatus;
+  managed_state_present: boolean;
   candidates: CandidateStatuses;
   release: ReleaseStatus;
   job: LifecycleJobStatus;
@@ -106,12 +107,57 @@ export type LifecycleJobKind =
   | "build_local"
   | "load_selected"
   | "load_last_known_good"
-  | "unload";
+  | "unload"
+  | "remove";
+
+export type LifecycleJobStage =
+  | "probing_platform"
+  | "fetching_release_index"
+  | "validating_release_index"
+  | "validating_snapshot"
+  | "fetching_manifest"
+  | "checking_cache"
+  | "downloading_modules"
+  | "publishing_cache"
+  | "selecting_candidate"
+  | "fetching_build_plan"
+  | "selecting_build_target"
+  | "creating_build_workspace"
+  | "downloading_source"
+  | "verifying_source"
+  | "preparing_container"
+  | "building_container_image"
+  | "compiling_first"
+  | "compiling_second"
+  | "cleaning_container"
+  | "comparing_builds"
+  | "cleaning_workspace"
+  | "validating_candidate"
+  | "recording_attempt"
+  | "loading_dependencies"
+  | "loading_modules"
+  | "qualifying_runtime"
+  | "recording_loaded"
+  | "stopping_bridge"
+  | "unloading_modules"
+  | "recording_stopped"
+  | "validating_kernel_state"
+  | "validating_kernel_cache"
+  | "validating_kernel_residue"
+  | "removing_build_storage"
+  | "removing_kernel_files"
+  | "finalizing_cleanup";
 
 export interface LifecycleJobStatus {
   id: number;
   state: LifecycleJobState;
   kind?: LifecycleJobKind;
+  stage?: LifecycleJobStage;
+  completed_steps: number;
+  total_steps: number;
+  started_at_ms?: number;
+  updated_at_ms?: number;
+  history: LifecycleJobStage[];
   manifest_sha256?: string;
   reason?: string;
   detail?: string;
@@ -139,14 +185,19 @@ export interface HostPlatform {
   build: {
     container_engine?: "podman" | "docker";
     headers:
-      | { kind: "provider_archive" }
+      | {
+          kind: "provider_archive";
+          package: string;
+          version: string;
+          repository_suffix: string;
+        }
       | { kind: "installed"; path: string }
       | { kind: "missing" };
     readiness:
-      | "provider_target_required"
       | "candidate_inputs_present"
       | "missing_container"
       | "missing_headers"
+      | "missing_executor_tools"
       | "unsupported_architecture";
   };
 }
@@ -226,12 +277,19 @@ export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
     uac_device_present: false,
     ownership: { state: "missing", current_boot_recorded: false },
   },
+  managed_state_present: false,
   candidates: {
     selected: { state: "missing" },
     last_known_good: { state: "missing" },
   },
   release: { state: "unconfigured", reason: "release_key_not_configured" },
-  job: { id: 0, state: "idle" },
+  job: {
+    id: 0,
+    state: "idle",
+    completed_steps: 0,
+    total_steps: 0,
+    history: [],
+  },
   release_trust_configured: false,
   actions: {
     set_load_policy: UNAVAILABLE_ACTION,

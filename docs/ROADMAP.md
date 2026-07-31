@@ -5,7 +5,7 @@
 This roadmap records evidence and remaining gates for the single native USB
 backend. It does not list abandoned fallback implementations.
 
-## Verified by 2026-07-30
+## Verified by 2026-07-31
 
 - Production uses one `NativeSession`: measured UAC1, FunctionFS HID and the
   project virtual HCD/UDC under one Sony USB parent.
@@ -18,12 +18,14 @@ backend. It does not list abandoned fallback implementations.
   retry must first prove exact stale recovery.
 - Settings, load policies, candidate/LKG/quarantine records and schema-aware
   purge are versioned and tested.
-- Kernel release authentication uses the protected `release-2026-07` public
-  key and an append-only signed schema-2 index. The stable index is deliberately
-  empty.
-- Signed local-build source and a pinned rootless Podman build plan are
-  published. The public source still reports product Stage 7, below the
-  userspace Stage 8 gate.
+- Kernel release metadata has an explicit `disabled|required` signature policy.
+  Default publication is checksum-bound and does not require Minisign; strict
+  publication retains the protected `release-2026-07` key. The stable index is
+  deliberately empty.
+- Schema-2 local-build source binds clean source plus one reviewed rootless
+  Podman builder per architecture and derives the complete target from the
+  running kernel instead of pre-registering kernel versions. The public source
+  still reports product Stage 7, below the userspace Stage 8 gate.
 - Decky, deb, RPM and Arch Preview assets are released with checksums and GitHub
   provenance. Packages and ZIPs contain no kernel module.
 - Ordinary packages build reproducibly and share one exact payload. They have
@@ -41,12 +43,14 @@ backend. It does not list abandoned fallback implementations.
 2. Confirm no request UAF/leak, lockup, Oops or stale USB/audio object.
 3. Complete the Stage 8 product gates instead of changing the stage number by
    assertion.
-4. Publish a clean signed source plan and/or immutable candidate for the same
-   qualified revision.
-5. Promote the exact architecture + full kernel release into a newer signed
-   stable index.
+4. Publish an immutable schema-2 source plan and/or candidate for the same
+   qualified revision, always with `SHA256SUMS` and optionally with strict
+   Minisign metadata.
+5. Promote the exact architecture + full kernel release into a newer
+   checksum-bound stable index; strict signing remains an optional policy.
 
-Until this closes, public installers must keep activation blocked.
+Until this closes, public installers must keep module installation and bridge
+startup blocked.
 
 ## Gate 2: fresh SteamOS installation
 
@@ -55,11 +59,17 @@ or retained state:
 
 1. download the public Decky ZIP;
 2. install through Decky Loader;
-3. verify Install makes only the documented userspace changes;
-4. obtain/build the exact accepted kernel bundle;
-5. separately confirm Activate and its Bluetooth restart;
-6. use the controller, then test Remove and schema-aware Purge;
-7. prove the final host state equals the baseline except for kernel taint that
+3. verify **Install DS5Bridge** makes only the documented userspace changes and
+   starts only the management daemon;
+4. build for the complete current kernel or download an exact accepted bundle,
+   then load it explicitly without an early Bluetooth restart;
+5. confirm **Complete first-time setup** refreshes WirePlumber and Bluetooth
+   only after module load, then reconnect the controller;
+6. use the controller, then test Stop and the schema-aware **Delete modules**
+   transaction;
+7. verify Decky Loader removes only the plugin directory and define a safe
+   userspace-integration removal path that cannot also run during plugin update;
+8. prove the final host state equals the baseline except for kernel taint that
    can clear only at reboot.
 
 ## Gate 3: human feature acceptance
@@ -91,14 +101,16 @@ patch community programs one by one to recognize a project-specific identity.
 - Retain a natural-enumeration raw UAC `GET_RES` trace.
 - Resolve or continue to guard the documented `g_audio_setup()` failure-path
   pointer concern.
-- Add a new exact SteamOS kernel target only after signed headers, toolchain,
-  double build and runtime qualification.
+- Keep end-user current-kernel builds bound to a rechecked headers identity and
+  byte-identical double build. Stable candidates still require separate
+  exact-target runtime qualification for the same bytes.
 - Treat Debian/Ubuntu, Fedora/RPM and Arch as theoretical/package-compatible
   until a real host completes installation and runtime qualification.
 
 ## Completion condition
 
-A fresh supported SteamOS host can download, install, obtain an exact verified
-kernel bundle, activate, survive a kernel mismatch or daemon failure, update,
-remove and purge without manual system repair, while representative games and
-human audio/headset tests behave close enough to a cabled DualSense.
+A fresh supported SteamOS host can download, install userspace, prepare and load
+an exact verified current-kernel bundle, bridge, survive a kernel mismatch or
+daemon failure, update, delete modules and remove all documented integration
+without manual system repair, while representative games and human
+audio/headset tests behave close enough to a cabled DualSense.

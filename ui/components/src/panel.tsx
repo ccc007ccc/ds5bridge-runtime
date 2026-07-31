@@ -27,6 +27,7 @@ import {
   type ControllerStatus,
   type HidPollMode,
   type InputStatus,
+  type LifecycleJobStatus,
   type LifecycleStatus,
   type LoadPolicy,
   type MicrophoneSource,
@@ -42,6 +43,7 @@ import {
   stateAdvice,
   stateLabel,
   t,
+  tOptional,
   uptime,
   type Connection,
   type Status,
@@ -111,7 +113,23 @@ function systemColour(status: LifecycleStatus, tokens: Tokens): string {
 }
 
 function capabilityReason(reason: string | undefined): string | null {
-  return reason ? t(`system.reason.${reason}`) : null;
+  return reason ? tOptional(`system.reason.${reason}`) ?? reason : null;
+}
+
+function runtimeEmpty(system: LifecycleStatus): boolean {
+  return (
+    system.bundle.state === "missing" &&
+    !system.bundle.udc_present &&
+    !system.bundle.uac_state_present &&
+    !system.bundle.uac_device_present
+  );
+}
+
+function runtimeBlocked(system: LifecycleStatus): boolean {
+  if (system.bundle.ownership.current_boot_recorded) return false;
+  if (system.bundle.ownership.state === "missing") return !runtimeEmpty(system);
+  if (system.bundle.ownership.state === "stale") return !runtimeEmpty(system);
+  return true;
 }
 
 function candidateColour(state: LifecycleStatus["candidates"]["selected"]["state"], tokens: Tokens) {
@@ -128,7 +146,8 @@ function candidateColour(state: LifecycleStatus["candidates"]["selected"]["state
 }
 
 function candidateDiagnostic(candidate: LifecycleStatus["candidates"]["selected"]): string {
-  return [candidate.state, candidate.origin, candidate.manifest_sha256, candidate.reason]
+  const origin = candidate.origin ? t(`system.origin.${candidate.origin}`) : undefined;
+  return [candidate.state, origin, candidate.manifest_sha256, candidate.reason]
     .filter(Boolean)
     .join(" ");
 }
@@ -160,6 +179,125 @@ function releaseDiagnostic(release: LifecycleStatus["release"]): string {
     .join(" ");
 }
 
+function jobElapsed(startedAtMs: number | undefined, endedAtMs: number): string {
+  if (startedAtMs === undefined) return "";
+  return t("system.job.elapsed", {
+    seconds: Math.max(0, Math.floor((endedAtMs - startedAtMs) / 1000)),
+  });
+}
+
+function SystemJobProgress({
+  job,
+  tokens,
+}: {
+  job: LifecycleJobStatus;
+  tokens: Tokens;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (job.state !== "running") return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [job.state]);
+  const percent = job.total_steps > 0
+    ? Math.round((job.completed_steps / job.total_steps) * 100)
+    : 0;
+  const stage = job.stage
+    ? t(`system.job.stage.${job.stage}`)
+    : t("system.job.preparing");
+  const elapsed = jobElapsed(
+    job.started_at_ms,
+    job.state === "running" ? now : (job.updated_at_ms ?? now),
+  );
+  const colour = job.state === "failed"
+    ? tokens.poor
+    : job.state === "succeeded"
+      ? tokens.good
+      : tokens.fair;
+  return (
+    <div
+      role="status"
+      data-testid="system-job-progress"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: tokens.gap / 2,
+        paddingTop: tokens.gap / 2,
+        borderTop: `1px solid ${tokens.border}`,
+        fontSize: tokens.fontSize * 0.84,
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", gap: tokens.gap }}>
+        <strong style={{ color: tokens.text }}>
+          {job.kind ? t(`system.job.kind.${job.kind}`) : t("system.job.label")}
+        </strong>
+        <span style={{ color: colour }}>{t(`system.job.state.${job.state}`)}</span>
+      </div>
+      <span style={{ color: tokens.textDim }}>{stage}</span>
+      <div
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+        style={{
+          height: 8,
+          overflow: "hidden",
+          borderRadius: 4,
+          background: tokens.surfaceRaised,
+          border: `1px solid ${tokens.border}`,
+        }}
+      >
+        <span
+          style={{
+            display: "block",
+            width: `${percent}%`,
+            height: "100%",
+            background: colour,
+          }}
+        />
+      </div>
+      <span style={{ color: tokens.textDim }}>
+        {t("system.job.steps", {
+          completed: job.completed_steps,
+          total: job.total_steps,
+        })}
+        {elapsed ? ` · ${elapsed}` : ""}
+      </span>
+      {job.state === "succeeded" && job.manifest_sha256 ? (
+        <span title={job.manifest_sha256} style={{ color: tokens.textDim }}>
+          {t("system.job.resultManifest", { manifest: job.manifest_sha256.slice(0, 12) })}
+        </span>
+      ) : null}
+      {job.reason ? (
+        <span style={{ color: tokens.poor, overflowWrap: "anywhere" }}>
+          {capabilityReason(job.reason) ?? job.reason}
+        </span>
+      ) : null}
+      {job.history.length > 0 || job.detail ? (
+        <Disclosure
+          summary={t("system.job.showDetails")}
+          testId="system-job-details"
+          tokens={tokens}
+          style={{ color: tokens.textDim }}
+        >
+          {job.history.length > 0 ? (
+            <ol style={{ margin: `${tokens.gap / 2}px 0`, paddingLeft: 22 }}>
+              {job.history.map((entry, index) => (
+                <li key={`${entry}-${index}`}>{t(`system.job.stage.${entry}`)}</li>
+              ))}
+            </ol>
+          ) : null}
+          {job.detail ? (
+            <code style={{ display: "block", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+              {job.detail}
+            </code>
+          ) : null}
+        </Disclosure>
+      ) : null}
+    </div>
+  );
+}
+
 export function SystemSection({
   system,
   busy = false,
@@ -187,6 +325,7 @@ export function SystemSection({
   const operationBusy = busy || system.job.state === "running";
   const bundleOwned = system.bundle.ownership.state === "owned";
   const bundleRecorded = system.bundle.ownership.current_boot_recorded;
+  const unsafeRuntime = runtimeBlocked(system);
   const candidates = [
     ["selected", system.candidates.selected],
     ["lastKnownGood", system.candidates.last_known_good],
@@ -197,6 +336,7 @@ export function SystemSection({
       label: t("system.action.install"),
       icon: FaDownload,
       capability: system.actions.install_prebuilt,
+      blockedByRuntime: true,
       run: onInstall,
     },
     {
@@ -204,6 +344,7 @@ export function SystemSection({
       label: t("system.action.build"),
       icon: FaTools,
       capability: system.actions.build_local,
+      blockedByRuntime: true,
       run: () => setConfirming("build"),
     },
     {
@@ -211,6 +352,7 @@ export function SystemSection({
       label: bundleRecorded ? t("system.action.unload") : t("system.action.load"),
       icon: bundleRecorded ? FaStop : FaPlay,
       capability: bundleRecorded ? system.actions.unload : system.actions.load,
+      blockedByRuntime: !bundleRecorded,
       run: bundleRecorded ? onUnload : onLoad,
     },
     {
@@ -218,6 +360,7 @@ export function SystemSection({
       label: t("system.action.remove"),
       icon: FaTrashAlt,
       capability: system.actions.remove,
+      blockedByRuntime: true,
       run: () => setConfirming("remove"),
     },
   ] as const;
@@ -370,40 +513,7 @@ export function SystemSection({
       </div>
 
       {system.job.state !== "idle" ? (
-        <div
-          role="status"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(92px, auto) minmax(0, 1fr)",
-            gap: `${tokens.gap / 2}px ${tokens.gap}px`,
-            paddingTop: tokens.gap / 2,
-            borderTop: `1px solid ${tokens.border}`,
-            fontSize: tokens.fontSize * 0.84,
-          }}
-        >
-          <span style={{ color: tokens.textDim }}>
-            {system.job.kind ? t(`system.job.kind.${system.job.kind}`) : t("system.job.label")}
-          </span>
-          <span
-            style={{
-              color:
-                system.job.state === "failed"
-                  ? tokens.poor
-                  : system.job.state === "succeeded"
-                    ? tokens.good
-                    : tokens.fair,
-            }}
-          >
-            {t(`system.job.state.${system.job.state}`)}
-          </span>
-          {system.job.reason ? (
-            <span
-              style={{ gridColumn: "1 / -1", color: tokens.poor, overflowWrap: "anywhere" }}
-            >
-              {capabilityReason(system.job.reason) ?? system.job.reason}
-            </span>
-          ) : null}
-        </div>
+        <SystemJobProgress job={system.job} tokens={tokens} />
       ) : null}
 
       <div style={{ display: "flex", flexDirection: "column", gap: tokens.gap / 2 }}>
@@ -469,11 +579,11 @@ export function SystemSection({
           <FaSyncAlt aria-hidden="true" style={{ marginRight: tokens.gap / 2 }} />
           {t("system.action.refresh")}
         </ActionButton>
-        {actions.map(({ id, label, icon: Icon, capability, run }) => (
+        {actions.map(({ id, label, icon: Icon, capability, blockedByRuntime, run }) => (
           <ActionButton
             key={id}
             testId={id}
-            disabled={operationBusy || !capability.available}
+            disabled={operationBusy || !capability.available || (unsafeRuntime && blockedByRuntime)}
             onClick={run}
             style={{
               minHeight: 38,
@@ -482,7 +592,7 @@ export function SystemSection({
               border: `1px solid ${tokens.border}`,
               background: tokens.surfaceRaised,
               color: tokens.text,
-              opacity: capability.available ? 1 : 0.45,
+              opacity: capability.available && !(unsafeRuntime && blockedByRuntime) ? 1 : 0.45,
             }}
           >
             <Icon aria-hidden="true" style={{ marginRight: tokens.gap / 2 }} />
@@ -490,6 +600,15 @@ export function SystemSection({
           </ActionButton>
         ))}
       </div>
+
+      {unsafeRuntime ? (
+        <span
+          data-testid="system-runtime-blocked"
+          style={{ color: tokens.poor, fontSize: tokens.fontSize * 0.82 }}
+        >
+          {t("system.recovery.runtimeBlocked")} {t("system.recovery.useDiagnostics")}
+        </span>
+      ) : null}
 
       {confirming ? (
         <div
@@ -510,6 +629,7 @@ export function SystemSection({
               testId={`system-confirm-${confirming}-accept`}
               disabled={
                 operationBusy ||
+                (confirming === "build" && unsafeRuntime) ||
                 !(confirming === "build"
                   ? system.actions.build_local.available
                   : system.actions.remove.available)

@@ -33,7 +33,7 @@ pub mod ring;
 pub mod uac_state;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use ds5_telemetry::Metrics;
@@ -53,6 +53,15 @@ pub use gain::{AudioTrim, MAX_TRIM_MILLIBELS, MIN_TRIM_MILLIBELS, TRIM_STEP_MILL
 pub use ring::{ByteRing, MicRing, Waker};
 
 use engine::{Command, Engine};
+
+/// Mixed producer messages waiting for the single controller writer.
+///
+/// The transmitter drains consecutive audio into its own drop-oldest queue,
+/// so this is a memory/backpressure bound rather than an extra latency target.
+/// Thirty-two entries cover the measured eight-pair ALSA burst plus ample
+/// interactive control traffic without allowing a blocked hidraw write to
+/// accumulate indefinitely.
+const TRANSMITTER_INBOX_CAPACITY: usize = 32;
 use ring::ByteRing as Ring;
 
 pub const MIN_HAPTICS_GAIN_PERCENT: u16 = 0;
@@ -134,12 +143,12 @@ struct MicGateState {
 /// Turns the controller microphone stream on only while the USB host consumes
 /// it. The user's switch is permission; USB capture activity is demand.
 pub(crate) struct MicGate {
-    outbox: Sender<Message>,
+    outbox: SyncSender<Message>,
     state: Mutex<MicGateState>,
 }
 
 impl MicGate {
-    fn new(outbox: Sender<Message>) -> Self {
+    fn new(outbox: SyncSender<Message>) -> Self {
         Self {
             outbox,
             state: Mutex::new(MicGateState::default()),
@@ -205,7 +214,7 @@ pub enum StartError {
 /// The audio pipeline: one host backend, an encoder/decoder thread, and the
 /// transmitter that every output report leaves through.
 pub struct Audio {
-    outbox: Sender<Message>,
+    outbox: SyncSender<Message>,
     speaker: Sender<Command>,
     mic: Arc<MicGate>,
     stop: Arc<AtomicBool>,
@@ -229,7 +238,7 @@ impl Audio {
         let speaker_pcm = Arc::new(Ring::new(256 * 1024));
         let mic_pcm = Arc::new(Ring::new(64 * 1024));
 
-        let (outbox, inbox) = std::sync::mpsc::channel();
+        let (outbox, inbox) = std::sync::mpsc::sync_channel(TRANSMITTER_INBOX_CAPACITY);
         let mic = Arc::new(MicGate::new(outbox.clone()));
 
         // One doorbell, two producers: ALSA playback and the microphone input
@@ -488,7 +497,7 @@ impl Drop for Audio {
 /// Control-plane access to a running pipeline.
 #[derive(Clone)]
 pub struct AudioHandle {
-    outbox: Sender<Message>,
+    outbox: SyncSender<Message>,
     speaker: Sender<Command>,
     mic: Arc<MicGate>,
     engine: Option<std::thread::Thread>,
@@ -575,11 +584,13 @@ impl AudioHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::mpsc::{self, TrySendError};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{tone_frames, AudioHandle, AudioOutputRoute, Command};
+    use ds5_transport::Message;
+
+    use super::{tone_frames, AudioHandle, AudioOutputRoute, Command, TRANSMITTER_INBOX_CAPACITY};
 
     #[test]
     fn a_sixty_second_tone_is_not_capped_or_left_as_a_half_pair() {
@@ -589,8 +600,22 @@ mod tests {
     }
 
     #[test]
+    fn controller_output_inbox_has_a_hard_memory_bound() {
+        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_INBOX_CAPACITY);
+        for _ in 0..TRANSMITTER_INBOX_CAPACITY {
+            outbox
+                .try_send(Message::SetMic(false))
+                .expect("the advertised capacity must be usable");
+        }
+        assert!(matches!(
+            outbox.try_send(Message::SetMic(false)),
+            Err(TrySendError::Full(Message::SetMic(false)))
+        ));
+    }
+
+    #[test]
     fn control_handle_wakes_an_idle_audio_engine() {
-        let (outbox, _inbox) = mpsc::channel();
+        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_INBOX_CAPACITY);
         let (speaker, commands) = mpsc::channel();
         // Consume any unrelated permit before measuring this handle's wake.
         std::thread::park_timeout(Duration::ZERO);

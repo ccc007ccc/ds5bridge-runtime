@@ -109,6 +109,19 @@ pub enum CandidateSource {
     LastKnownGood,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionProgress {
+    ValidatingCandidate,
+    RecordingAttempt,
+    LoadingDependencies,
+    LoadingModules,
+    QualifyingRuntime,
+    RecordingLoaded,
+    StoppingBridge,
+    UnloadingModules,
+    RecordingStopped,
+}
+
 impl fmt::Display for CandidateSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -413,6 +426,16 @@ pub fn load_recorded_transaction(
     kernel: &mut impl KernelModules,
     health: &mut impl BundleHealth,
 ) -> Result<Attempt> {
+    load_recorded_transaction_with_progress(request, kernel, health, |_| {})
+}
+
+pub fn load_recorded_transaction_with_progress(
+    request: RecordedLoad<'_>,
+    kernel: &mut impl KernelModules,
+    health: &mut impl BundleHealth,
+    mut progress: impl FnMut(TransactionProgress),
+) -> Result<Attempt> {
+    progress(TransactionProgress::ValidatingCandidate);
     let cached = match request.source {
         CandidateSource::Selected => load_selected_cached_bundle(
             request.state_path,
@@ -428,14 +451,14 @@ pub fn load_recorded_transaction(
         )?,
     }
     .ok_or(Error::NoRecordedCandidate(request.source))?;
-    load_validated_recorded_transaction(
+    load_validated_transaction_inner(
         request.state_path,
         &cached,
-        request.target,
         request.boot_id,
-        request.source,
+        Some((request.source, request.target)),
         kernel,
         health,
+        &mut progress,
     )
 }
 
@@ -446,9 +469,18 @@ fn load_validated_transaction(
     kernel: &mut impl KernelModules,
     health: &mut impl BundleHealth,
 ) -> Result<Attempt> {
-    load_validated_transaction_inner(state_path, cached, boot_id, None, kernel, health)
+    load_validated_transaction_inner(
+        state_path,
+        cached,
+        boot_id,
+        None,
+        kernel,
+        health,
+        &mut |_| {},
+    )
 }
 
+#[cfg(test)]
 fn load_validated_recorded_transaction(
     state_path: &Path,
     cached: &CachedBundle,
@@ -465,6 +497,7 @@ fn load_validated_recorded_transaction(
         Some((source, target)),
         kernel,
         health,
+        &mut |_| {},
     )
 }
 
@@ -475,6 +508,7 @@ fn load_validated_transaction_inner(
     authorization: Option<(CandidateSource, &Target)>,
     kernel: &mut impl KernelModules,
     health: &mut impl BundleHealth,
+    progress: &mut dyn FnMut(TransactionProgress),
 ) -> Result<Attempt> {
     validate_prepared_topology(cached)?;
     let attempt = Attempt {
@@ -483,6 +517,7 @@ fn load_validated_transaction_inner(
         manifest_sha256: cached.bundle.manifest_sha256.clone(),
     };
 
+    progress(TransactionProgress::RecordingAttempt);
     let _lock = StateLock::acquire(state_path)?;
     let mut state = load_state(state_path)?;
     if state.recover_previous_boot(boot_id)? {
@@ -511,12 +546,14 @@ fn load_validated_transaction_inner(
         }
     }
 
+    progress(TransactionProgress::LoadingDependencies);
     let dependencies = ordered_dependencies(cached);
     if let Err(error) = kernel.ensure_dependencies(&dependencies) {
         cancel_before_insertion(state_path, &mut state, &attempt)?;
         return Err(Error::Dependencies(error.to_string()));
     }
 
+    progress(TransactionProgress::LoadingModules);
     let mut inserted = Vec::with_capacity(cached.bundle.modules.len());
     for (module, prepared) in cached.bundle.modules.iter().zip(&cached.modules) {
         if let Err(error) = kernel.insert(module, &prepared.path) {
@@ -540,6 +577,7 @@ fn load_validated_transaction_inner(
         inserted.push(module.name.clone());
     }
 
+    progress(TransactionProgress::QualifyingRuntime);
     if let Err(reason) = health.qualify(cached) {
         let rollback = rollback_candidate(
             state_path,
@@ -558,6 +596,7 @@ fn load_validated_transaction_inner(
         });
     }
 
+    progress(TransactionProgress::RecordingLoaded);
     state.complete_attempt(&attempt)?;
     save_state_atomic(state_path, &state).map_err(|source| Error::CompletionState { source })?;
     Ok(attempt)
@@ -599,6 +638,26 @@ pub fn unload_owned_transaction(
     kernel: &mut impl KernelModules,
     quiesce: &mut impl BundleQuiesce,
 ) -> Result<Attempt> {
+    unload_owned_transaction_with_progress(
+        state_path,
+        contract,
+        target,
+        boot_id,
+        kernel,
+        quiesce,
+        |_| {},
+    )
+}
+
+pub fn unload_owned_transaction_with_progress(
+    state_path: &Path,
+    contract: &Contract,
+    target: &Target,
+    boot_id: &str,
+    kernel: &mut impl KernelModules,
+    quiesce: &mut impl BundleQuiesce,
+    mut progress: impl FnMut(TransactionProgress),
+) -> Result<Attempt> {
     contract.validate()?;
     let _lock = StateLock::acquire(state_path)?;
     let mut state = load_state(state_path)?;
@@ -629,10 +688,12 @@ pub fn unload_owned_transaction(
         }
     }
 
+    progress(TransactionProgress::StoppingBridge);
     quiesce
         .quiesce(&attempt)
         .map_err(|reason| Error::Quiesce(nonempty_reason(reason, "quiesce failed")))?;
 
+    progress(TransactionProgress::UnloadingModules);
     let mut removed = Vec::with_capacity(contract.bundle.load_order.len());
     for module in contract.bundle.load_order.iter().rev() {
         if let Err(error) = kernel.remove(module) {
@@ -645,6 +706,7 @@ pub fn unload_owned_transaction(
         removed.push(module.clone());
     }
 
+    progress(TransactionProgress::RecordingStopped);
     state.clear_loaded(&attempt)?;
     save_state_atomic(state_path, &state).map_err(|source| Error::UnloadState { source })?;
     Ok(attempt)

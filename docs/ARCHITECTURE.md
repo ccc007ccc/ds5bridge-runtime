@@ -41,11 +41,12 @@ The main repository owns:
 - the project-scoped WirePlumber compatibility rule;
 - module selection, verification, download and local-build orchestration.
 
-The separate `ds5bridge-kernel` repository owns the small exact-kernel module
-set and its build matrix. It publishes versioned module artifacts for SteamOS
-kernels. Main-repository packages do not embed `.ko` files; after installation
-they download a verified matching artifact or build the same source locally in
-the documented container environment.
+The separate `ds5bridge-kernel` repository owns the small module set, source
+release builders, exact-kernel qualification matrix and optional signing
+workflows. It may publish versioned prebuilt artifacts for reviewed kernels.
+Main-repository packages do not embed `.ko` files; after installation they
+download a verified exact match or build the same source for the currently
+running kernel in the documented container environment.
 
 ## Kernel boundary
 
@@ -149,7 +150,7 @@ atomically; it contains preferences, never claimed nodes or kernel/session
 state. Both front ends operate on the same daemon settings. Input and Audio
 page defaults are restored by one scope-aware daemon request, so a front end
 cannot leave a page half reset or overwrite settings owned by another page.
-The System page resets its separately persisted kernel load policy through the
+The Kernel Modules page resets its separately persisted load policy through the
 same versioned control protocol.
 
 Optional idle disconnect observes only meaningful controls (buttons, sticks,
@@ -205,28 +206,52 @@ The desktop Tauri shell is unprivileged. Both front ends use the same
 newline-delimited, versioned Unix-socket protocol. The daemon performs every
 authorization, ownership and state check; a UI button is not a trust boundary.
 
-Bootstrap exposes only fixed install, activate, remove, purge and status verbs.
-It accepts no shell fragments or arbitrary paths. Install writes an immutable
-version under `/var/lib/ds5bridge/versions`, verifies the exact manifest and
-atomically publishes owned integration. Activation is separate because it may
-restart Bluetooth. Remove deletes verified integration but retains settings
-and kernel state; purge validates the retained-state schema before deleting
-individual owned entries.
+The panel exposes only fixed status, install, daemon-start and setup-completion
+verbs. It accepts no shell fragments or arbitrary paths. Install writes an
+immutable version under `/var/lib/ds5bridge/versions`, verifies the exact
+manifest, atomically publishes owned integration and starts only the management
+daemon. It does not restart Bluetooth, refresh WirePlumber or load modules.
+
+The bootstrap records the current boot ID plus the active BlueZ and WirePlumber
+systemd invocation IDs in schema-validated
+`/var/lib/ds5bridge/integration-activation.json`, and publishes the separately
+validated `/var/lib/ds5bridge/integration-readiness.json` as pending. After the daemon has
+loaded and qualified the kernel bundle, setup completion restarts the current
+SteamOS user's WirePlumber service and then Bluetooth. Setup is active only when
+both current invocation IDs differ from the recorded installation baseline and
+readiness has been confirmed, or when both are active in a later boot. Both the
+explicit bridge entry point and the automatic attach loop enforce this gate, so
+a userspace update cannot bridge through a Bluetooth process that still carries
+the previous hook. They also compare the fixed systemd, Bluetooth and
+WirePlumber files with the current immutable version, so missing or changed
+integration fails closed and Overview can direct the user to repair. Thus
+reloads and reboots recover real state without trusting an in-memory UI flag.
+Bootstrap and every daemon kernel
+lifecycle transaction also share `/var/lib/ds5bridge/.bootstrap.lock`.
+Userspace update and service refresh therefore fail before stopping the daemon
+while a build, load, stop or delete transaction is active; long work cannot be
+cut off midway. Decky Loader uses the same backend
+uninstall hook while replacing a plugin version, so DS5Bridge does not implement
+self-uninstall cleanup there. The explicit **Delete modules** transaction stops
+and removes manager-owned modules and their managed build state; Loader alone
+removes the plugin directory.
 
 ## Kernel acquisition and rollback
 
 The embedded consumer contract pins the release repository, accepted schemas,
-public signing keys, bundle name, descriptor revision, module ABIs, load order
-and minimum product stage.
+metadata-signature policy, optional public keys, bundle name, descriptor
+revision, module ABIs, load order and minimum product stage.
 
 ```text
 request bridge
-  -> classify distribution and exact kernel target
-  -> verify cached or signed stable index
+  -> classify distribution and the complete running kernel
+  -> fetch and verify the stable index under the configured metadata policy
   -> select exact architecture + complete uname -r
-  -> verify manifest, signatures, hashes, ELF metadata and dependencies
-  -> otherwise offer the signed-source canonical local build
-  -> reproduce the build twice and validate the same contract
+  -> verify manifest, hashes, ELF metadata, dependencies and optional signatures
+  -> otherwise resolve a current-kernel local build from the source plan
+       SteamOS: derive and fetch exact Valve headers in the temporary container
+       other Linux: mount the installed uname -r build tree read-only
+  -> prepare the temporary toolchain, build twice offline and validate the same contract
   -> persist pending attempt
   -> load in fixed order and run health checks
        success: record current ownership and last-known-good
@@ -237,7 +262,10 @@ The cache and lifecycle records live below `/var/lib/ds5bridge/kernel`.
 Unknown state schemas fail closed. A pending attempt left across boot
 quarantines that exact manifest rather than retrying a potentially crashing
 bundle forever. Stable index entries are append-only by full architecture and
-kernel release; revocation is expressed by a newer signed index.
+kernel release; revocation is expressed by a newer index. Project metadata
+signatures default to disabled, while strict deployments can require the
+retained Minisign trust chain. Hash, ABI, Stage, vermagic and ownership checks
+do not become optional with metadata signing disabled.
 
 SteamOS is the primary provider. Debian/Ubuntu, RPM and Arch providers share
 probe and package contracts, but package-level logic does not imply runtime or

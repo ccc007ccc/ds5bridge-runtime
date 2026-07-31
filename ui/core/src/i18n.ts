@@ -69,20 +69,29 @@ function lookup(source: unknown, path: string): string | undefined {
  * `state.label.bridged` is obviously broken, whereas a blank space looks like a
  * value that happens to be empty and can survive for months.
  */
-function translate(
+export function tOptional(
   key: string,
   values?: Record<string, string | number>,
-): string {
+): string | undefined {
   const value = lookup(messages[locale], key) ?? lookup(messages["en-US"], key);
-  if (value === undefined) {
-    console.error(`[ds5bridge] missing translation key: ${key}`);
-    return key;
-  }
+  if (value === undefined) return undefined;
   return values
     ? value.replace(/\{(\w+)\}/g, (_, name: string) =>
         String(values[name] ?? `{${name}}`),
       )
     : value;
+}
+
+function translate(
+  key: string,
+  values?: Record<string, string | number>,
+): string {
+  const value = tOptional(key, values);
+  if (value === undefined) {
+    console.error(`[ds5bridge] missing translation key: ${key}`);
+    return key;
+  }
+  return value;
 }
 
 export const t = translate;

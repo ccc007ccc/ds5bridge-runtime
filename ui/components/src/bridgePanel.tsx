@@ -30,7 +30,6 @@ import {
   SystemSection,
 } from "./panel.js";
 import {
-  BootstrapMaintenance,
   BootstrapNotice,
   type BootstrapController,
 } from "./bootstrap.js";
@@ -163,6 +162,10 @@ export function BridgePanel({
   tokens?: Tokens;
 }) {
   const [page, setPage] = useState<Page>("overview");
+  const controlsDisabled = bridge.busy || bridge.connection.kind !== "connected";
+  const statusLabel = bridge.connection.kind === "connected"
+    ? stateLabel(bridge.status.state)
+    : t(`connection.badge.${bridge.connection.kind}`);
   const columns: CSSProperties =
     layout === "wide"
       ? {
@@ -234,7 +237,7 @@ export function BridgePanel({
             textAlign: "right",
           }}
         >
-          {stateLabel(bridge.status.state)}
+          {statusLabel}
         </span>
       </header>
 
@@ -295,7 +298,7 @@ export function BridgePanel({
         <div style={columns} role="tabpanel">
           <StatusHeader
             status={bridge.status}
-            busy={bridge.busy}
+            busy={controlsDisabled}
             onToggle={bridge.toggle}
             tokens={tokens}
           />
@@ -312,13 +315,13 @@ export function BridgePanel({
           <div style={columns}>
             <InputSection
               input={bridge.status.input}
-              busy={bridge.busy}
+              busy={controlsDisabled}
               onPollMode={bridge.setPollMode}
               tokens={tokens}
             />
             <ControllerSection
               controller={bridge.status.controller}
-              busy={bridge.busy}
+              busy={controlsDisabled}
               onRumbleIntensityAdjustment={bridge.setRumbleIntensityAdjustment}
               onHapticsIntensityAdjustment={bridge.setHapticsIntensityAdjustment}
               onTriggerIntensityAdjustment={bridge.setTriggerIntensityAdjustment}
@@ -335,8 +338,7 @@ export function BridgePanel({
           <RestoreDefaults
             scope="input"
             disabled={
-              bridge.busy ||
-              bridge.connection.kind !== "connected" ||
+              controlsDisabled ||
               inputUsesDefaults(bridge.status)
             }
             onReset={() => bridge.resetSettings("input")}
@@ -354,7 +356,7 @@ export function BridgePanel({
             audio={bridge.status.audio}
             bridged={bridge.status.state === "bridged"}
             micLevel={bridge.telemetry?.mic_level ?? 0}
-            busy={bridge.busy}
+            busy={controlsDisabled}
             onOutputRoute={bridge.setOutputRoute}
             onHaptics={bridge.setHaptics}
             onMic={bridge.setMic}
@@ -371,8 +373,7 @@ export function BridgePanel({
           <RestoreDefaults
             scope="audio"
             disabled={
-              bridge.busy ||
-              bridge.connection.kind !== "connected" ||
+              controlsDisabled ||
               audioUsesDefaults(bridge.status)
             }
             onReset={() => bridge.resetSettings("audio")}
@@ -388,7 +389,7 @@ export function BridgePanel({
         >
           <SystemSection
             system={bridge.status.system}
-            busy={bridge.busy}
+            busy={controlsDisabled}
             onRefresh={bridge.refreshSystem}
             onLoadPolicy={bridge.setLoadPolicy}
             onInstall={bridge.installKernel}
@@ -401,17 +402,13 @@ export function BridgePanel({
           <RestoreDefaults
             scope="system"
             disabled={
-              bridge.busy ||
-              bridge.connection.kind !== "connected" ||
+              controlsDisabled ||
               !bridge.status.system.actions.set_load_policy.available ||
               bridge.status.system.load_policy === "startup"
             }
             onReset={() => bridge.resetSettings("system")}
             tokens={tokens}
           />
-          {bootstrap ? (
-            <BootstrapMaintenance bootstrap={bootstrap} tokens={tokens} />
-          ) : null}
         </div>
       ) : null}
 

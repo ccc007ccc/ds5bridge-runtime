@@ -54,7 +54,7 @@ Decky Loader 按文件位置导入插件根目录的 `main.py`，Python module p
 呈现的纵向页面栈，使用 CommonUI 的 `Field`、`ToggleField`、`DropdownItem`、
 `SliderField` 和 `ConfirmModal`，两边仍共享同一个 `Bridge` hook 与 core type。
 概览不得拦截 B，每个子页通过 `Focusable.onCancelButton` 返回父页。Decky 不得出现
-横排的独立焦点目标：应改用下拉、滑杆或纵向全宽 action。测试必须覆盖激活、B
+横排的独立焦点目标：应改用下拉、滑杆或纵向全宽 action。测试必须覆盖启动、B
 导航，以及有符号滑杆的左右边界。
 
 ## Tauri 与普通包

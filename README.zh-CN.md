@@ -62,8 +62,10 @@ SteamOS 用户应下载带版本号的 `ds5bridge-decky-*.zip`，不要下载 Gi
 
 - 模块必须精确匹配完整 `uname -r`、架构、ABI、描述符契约和已验证 manifest。
 - 模块只在开机后加载，不进入 initramfs，也不成为启动关键路径。
-- “安装”不会启动服务、重启蓝牙或加载模块。
-- “激活”需要单独确认，因为重启蓝牙会断开所有蓝牙设备。
+- Decky 安装只启动管理 daemon，不重启 Bluetooth 或 WirePlumber，也不加载模块；
+  普通 Linux 包仍只把服务设为以后开机启用。
+- 只有模块加载后才显示“完成首次设置”，并单独确认刷新 WirePlumber 和重启
+  Bluetooth；所有蓝牙设备都会断开。
 - 运行与清理只处理能精确证明归属的项目对象；有歧义或属于其他程序的
   ConfigFS、UDC、udev 和状态对象一律 fail-closed。
 - 清理失败会阻止自动重试，直到精确恢复成功。

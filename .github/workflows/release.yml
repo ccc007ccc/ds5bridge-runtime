@@ -39,6 +39,46 @@ jobs:
           jq --exit-status . config/kernel-contract.schema.json >/dev/null
           printf 'version=%s\n' "${version}" >>"${GITHUB_OUTPUT}"
 
+      - name: Verify referenced kernel delivery assets exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          contract=config/kernel-contract.json
+          repository=$(jq -r '.release.repository' "$contract")
+          stable_index=$(jq -r '.release.stable_index_asset' "$contract")
+          stable_signature=$(jq -r '.release.stable_index_signature_asset' "$contract")
+          local_tag=$(jq -r '.local_build.release_tag' "$contract")
+          local_plan=$(jq -r '.local_build.plan_asset' "$contract")
+          local_signature=$(jq -r '.local_build.plan_signature_asset' "$contract")
+          local_source=$(jq -r '.local_build.source_asset' "$contract")
+          signature_policy=$(jq -r '.trust.metadata_signatures' "$contract")
+          [[ $repository =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+          [[ $local_tag =~ ^[A-Za-z0-9._-]+$ ]]
+          for asset in \
+            "$stable_index" "$stable_signature" \
+            "$local_plan" "$local_signature" "$local_source"; do
+            [[ $asset =~ ^[A-Za-z0-9._-]+$ ]]
+          done
+          case "$signature_policy" in
+            disabled|required) ;;
+            *) exit 2 ;;
+          esac
+          urls=(
+            "https://github.com/$repository/releases/latest/download/$stable_index"
+            "https://github.com/$repository/releases/download/$local_tag/$local_plan"
+            "https://github.com/$repository/releases/download/$local_tag/$local_source"
+          )
+          if [[ $signature_policy == required ]]; then
+            urls+=(
+              "https://github.com/$repository/releases/latest/download/$stable_signature"
+              "https://github.com/$repository/releases/download/$local_tag/$local_signature"
+            )
+          fi
+          for url in "${urls[@]}"; do
+            curl --fail --silent --show-error --location --head \
+              --retry 3 --retry-all-errors "$url" >/dev/null
+          done
+
   rust:
     needs: validate
     runs-on: ubuntu-24.04

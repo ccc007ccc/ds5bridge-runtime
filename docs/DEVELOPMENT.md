@@ -63,7 +63,7 @@ CommonUI `Field`, `ToggleField`, `DropdownItem`, `SliderField` and
 not capture B; every subpage uses `Focusable.onCancelButton` to return to its
 parent. Never add a horizontal row of independent focus targets to Decky: use a
 dropdown, slider or full-width vertical action instead. Tests must cover
-activation, B navigation and left/right signed-slider bounds.
+startup, B navigation and left/right signed-slider bounds.
 
 ## Tauri and ordinary packages
 

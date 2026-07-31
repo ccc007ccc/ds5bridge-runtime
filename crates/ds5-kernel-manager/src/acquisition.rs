@@ -1,8 +1,8 @@
-//! Orchestrate a signed prebuilt release into one exact selected cache entry.
+//! Orchestrate a policy-verified prebuilt release into one exact cache entry.
 //!
 //! Fetching, signature verification and module inspection remain in their
 //! specialized modules. This layer supplies the transaction glue: accept one
-//! signed index checkpoint, select the exact running target, stage compressed
+//! verified index checkpoint, select the exact running target, stage compressed
 //! bytes privately, publish an immutable cache entry, and only then persist the
 //! selected candidate.
 
@@ -95,9 +95,9 @@ pub enum AcquisitionError {
     TargetMismatch { expected: Target, actual: Target },
     #[error("release snapshot exact artifact changed during validation")]
     SnapshotMismatch,
-    #[error("signed release acquisition returned a non-release cache origin: {0:?}")]
+    #[error("network release acquisition returned a non-release cache origin: {0:?}")]
     UnexpectedOrigin(ArtifactOrigin),
-    #[error("existing immutable cache entry does not match the signed manifest: {0}")]
+    #[error("existing immutable cache entry does not match the verified manifest: {0}")]
     CachedBundleMismatch(PathBuf),
     #[error("private acquisition directory is unsafe: {0}")]
     UnsafeDirectory(PathBuf),
@@ -137,7 +137,17 @@ impl AcquisitionError {
 
 pub type AcquisitionResult<T> = std::result::Result<T, AcquisitionError>;
 
-/// Fetch and persist a signed stable-index checkpoint. Metadata refresh is
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquisitionProgress {
+    ValidatingSnapshot,
+    FetchingManifest,
+    CheckingCache,
+    DownloadingModules,
+    PublishingCache,
+    SelectingCandidate,
+}
+
+/// Fetch and persist a verified stable-index checkpoint. Metadata refresh is
 /// deliberately separate from installation so a daemon can do it without
 /// making any module bytes loadable.
 pub fn refresh_release(
@@ -156,12 +166,29 @@ pub fn install_prebuilt(
     paths: &AcquisitionPaths,
     snapshot: &ReleaseSnapshot,
 ) -> AcquisitionResult<CachedBundle> {
-    install_prebuilt_with(fetcher, fetcher.contract(), target, paths, snapshot)
+    install_prebuilt_with_progress(fetcher, target, paths, snapshot, |_| {})
+}
+
+pub fn install_prebuilt_with_progress(
+    fetcher: &ReleaseFetcher,
+    target: &Target,
+    paths: &AcquisitionPaths,
+    snapshot: &ReleaseSnapshot,
+    mut progress: impl FnMut(AcquisitionProgress),
+) -> AcquisitionResult<CachedBundle> {
+    install_prebuilt_from_source(
+        fetcher,
+        fetcher.contract(),
+        target,
+        paths,
+        snapshot,
+        &mut progress,
+    )
 }
 
 /// Publish a locally built bundle only after the canonical build orchestrator
 /// has validated its manifest and reproducible artifact pair. Local builds do
-/// not mutate the signed stable-index checkpoint, but selection still uses the
+/// not mutate the verified stable-index checkpoint, but selection still uses the
 /// same locked manager state and exact content-addressed cache.
 pub fn publish_local_build(
     bundle: &ValidatedBundle,
@@ -266,6 +293,7 @@ fn refresh_release_with(
     })
 }
 
+#[cfg(test)]
 fn install_prebuilt_with(
     source: &impl ReleaseSource,
     contract: &Contract,
@@ -273,6 +301,18 @@ fn install_prebuilt_with(
     paths: &AcquisitionPaths,
     snapshot: &ReleaseSnapshot,
 ) -> AcquisitionResult<CachedBundle> {
+    install_prebuilt_from_source(source, contract, target, paths, snapshot, &mut |_| {})
+}
+
+fn install_prebuilt_from_source(
+    source: &impl ReleaseSource,
+    contract: &Contract,
+    target: &Target,
+    paths: &AcquisitionPaths,
+    snapshot: &ReleaseSnapshot,
+    progress: &mut dyn FnMut(AcquisitionProgress),
+) -> AcquisitionResult<CachedBundle> {
+    progress(AcquisitionProgress::ValidatingSnapshot);
     if snapshot.target != *target {
         return Err(AcquisitionError::TargetMismatch {
             expected: snapshot.target.clone(),
@@ -299,6 +339,7 @@ fn install_prebuilt_with(
     ensure_private_directory(&paths.download_root)?;
     let cache_exists = validate_optional_private_directory(&paths.cache_root)?;
 
+    progress(AcquisitionProgress::FetchingManifest);
     let bundle = source.fetch_validated_manifest(selected, target)?;
     artifact::validate_receipt_bundle(&bundle, contract, target)?;
     if bundle.origin != ArtifactOrigin::SignedRelease {
@@ -308,19 +349,24 @@ fn install_prebuilt_with(
         return Err(AcquisitionError::SnapshotMismatch);
     }
 
+    progress(AcquisitionProgress::CheckingCache);
     if cache_exists {
         if let Some(cached) = load_existing_cached(&bundle, &paths.cache_root, contract, target)? {
+            progress(AcquisitionProgress::SelectingCandidate);
             select_cached(paths, snapshot, &cached)?;
             return Ok(cached);
         }
     }
 
     let staging = DownloadStaging::create(&paths.download_root, &bundle)?;
+    progress(AcquisitionProgress::DownloadingModules);
     source.fetch_module_bundle(selected, &bundle, target, staging.path())?;
     ensure_private_directory(&paths.cache_root)?;
+    progress(AcquisitionProgress::PublishingCache);
     let cached =
         artifact::publish_bundle(&bundle, staging.path(), &paths.cache_root, contract, target)?;
     staging.cleanup()?;
+    progress(AcquisitionProgress::SelectingCandidate);
     select_cached(paths, snapshot, &cached)?;
     Ok(cached)
 }

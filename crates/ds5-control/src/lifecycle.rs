@@ -1,8 +1,9 @@
 //! Kernel-delivery status and settings owned by the always-available daemon.
 //!
-//! Signed acquisition, candidate selection and privileged module transactions
-//! share one operation boundary. Capability fields keep every front end on the
-//! same fail-closed state instead of exposing buttons backed by partial work.
+//! Policy-verified acquisition, candidate selection and privileged module
+//! transactions share one operation boundary. Capability fields keep every
+//! front end on the same fail-closed state instead of exposing buttons backed
+//! by partial work.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -12,26 +13,29 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ds5_bridge::Supervisor;
 use ds5_kernel_manager::acquisition::{
-    self, AcquisitionError, AcquisitionPaths, ReleaseAvailability, ReleaseSnapshot,
+    self, AcquisitionError, AcquisitionPaths, AcquisitionProgress, ReleaseAvailability,
+    ReleaseSnapshot,
 };
 use ds5_kernel_manager::artifact::CachedBundle;
-use ds5_kernel_manager::fetch::ReleaseFetcher;
-use ds5_kernel_manager::local_build::{self, BuildUser, LocalBuildPaths};
-use ds5_kernel_manager::platform::{
-    self, ContainerEngine, HostPlatform, Provider, UnsignedModulePolicy,
+use ds5_kernel_manager::cleanup::{
+    self, CleanupError, CleanupPaths, CleanupProgress, CleanupReport,
 };
+use ds5_kernel_manager::fetch::ReleaseFetcher;
+use ds5_kernel_manager::local_build::{self, BuildUser, LocalBuildPaths, LocalBuildProgress};
+use ds5_kernel_manager::platform::{self, ContainerEngine, HostPlatform, UnsignedModulePolicy};
 use ds5_kernel_manager::transaction::linux::LinuxKernelModules;
 use ds5_kernel_manager::transaction::{
-    load_last_known_good_cached_bundle, load_owned_cached_bundle, load_recorded_transaction,
-    load_selected_cached_bundle, unload_owned_transaction, BundleHealth, BundleQuiesce,
-    CandidateError, CandidateSource, ModuleError, OwnershipError, RecordedLoad,
+    load_last_known_good_cached_bundle, load_owned_cached_bundle,
+    load_recorded_transaction_with_progress, load_selected_cached_bundle,
+    unload_owned_transaction_with_progress, BundleHealth, BundleQuiesce, CandidateError,
+    CandidateSource, ModuleError, OwnershipError, RecordedLoad, TransactionProgress,
 };
 use ds5_kernel_manager::{ArtifactOrigin, Attempt, Contract};
-use rustix::fs::{open, Mode, OFlags};
+use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
@@ -39,12 +43,20 @@ pub const KERNEL_STATE_PATH: &str = "/var/lib/ds5bridge/kernel/state/state.json"
 pub const KERNEL_CACHE_ROOT: &str = "/var/lib/ds5bridge/kernel/cache";
 pub const KERNEL_DOWNLOAD_ROOT: &str = "/var/lib/ds5bridge/kernel/downloads";
 pub const KERNEL_BUILD_ROOT: &str = "/var/lib/ds5bridge/kernel/builds";
+const INTEGRATION_ACTIVATION_NAME: &str = "integration-activation.json";
+const INTEGRATION_READINESS_NAME: &str = "integration-readiness.json";
 const SETTINGS_SCHEMA: u32 = 1;
+const INTEGRATION_ACTIVATION_SCHEMA: u32 = 1;
+const INTEGRATION_READINESS_SCHEMA: u32 = 1;
 const MAX_SETTINGS_SIZE: u64 = 64 * 1024;
+const MAX_INTEGRATION_STATE_SIZE: u64 = 4 * 1024;
+const MAX_MANAGED_INTEGRATION_SIZE: u64 = 256 * 1024;
 const MAX_SYSFS_VALUE: u64 = 4 * 1024;
 const NATIVE_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const NATIVE_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const QUIESCE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_JOB_HISTORY: usize = 16;
+const MAX_JOB_DETAIL: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +90,26 @@ struct Settings {
     load_policy: LoadPolicy,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntegrationActivationRecord {
+    schema: u32,
+    release_id: String,
+    boot_id: String,
+    #[serde(rename = "bluetooth_invocation_id")]
+    bluetooth_invocation_id: serde_json::Value,
+    #[serde(rename = "wireplumber_invocation_id")]
+    wireplumber_invocation_id: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntegrationReadinessRecord {
+    schema: u32,
+    release_id: String,
+    ready: bool,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -108,6 +140,7 @@ pub struct LifecycleStatus {
     pub load_policy_choices: [LoadPolicy; 3],
     pub applies_when_idle: bool,
     pub bundle: RuntimeBundleStatus,
+    pub managed_state_present: bool,
     pub candidates: CandidateStatuses,
     pub release: ReleaseStatus,
     pub job: LifecycleJobStatus,
@@ -136,6 +169,7 @@ impl Default for LifecycleStatus {
                 uac_device_present: false,
                 ownership: RuntimeOwnershipStatus::missing(),
             },
+            managed_state_present: false,
             candidates: CandidateStatuses::default(),
             release: ReleaseStatus::unconfigured(),
             job: LifecycleJobStatus::default(),
@@ -305,6 +339,15 @@ pub struct LifecycleJobStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<LifecycleJobKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<LifecycleJobStage>,
+    pub completed_steps: u32,
+    pub total_steps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+    pub history: Vec<LifecycleJobStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
@@ -318,6 +361,12 @@ impl Default for LifecycleJobStatus {
             id: 0,
             state: LifecycleJobState::Idle,
             kind: None,
+            stage: None,
+            completed_steps: 0,
+            total_steps: 0,
+            started_at_ms: None,
+            updated_at_ms: None,
+            history: Vec::new(),
             manifest_sha256: None,
             reason: None,
             detail: None,
@@ -343,6 +392,48 @@ pub enum LifecycleJobKind {
     LoadSelected,
     LoadLastKnownGood,
     Unload,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleJobStage {
+    ProbingPlatform,
+    FetchingReleaseIndex,
+    ValidatingReleaseIndex,
+    ValidatingSnapshot,
+    FetchingManifest,
+    CheckingCache,
+    DownloadingModules,
+    PublishingCache,
+    SelectingCandidate,
+    FetchingBuildPlan,
+    SelectingBuildTarget,
+    CreatingBuildWorkspace,
+    DownloadingSource,
+    VerifyingSource,
+    PreparingContainer,
+    BuildingContainerImage,
+    CompilingFirst,
+    CompilingSecond,
+    CleaningContainer,
+    ComparingBuilds,
+    CleaningWorkspace,
+    ValidatingCandidate,
+    RecordingAttempt,
+    LoadingDependencies,
+    LoadingModules,
+    QualifyingRuntime,
+    RecordingLoaded,
+    StoppingBridge,
+    UnloadingModules,
+    RecordingStopped,
+    ValidatingKernelState,
+    ValidatingKernelCache,
+    ValidatingKernelResidue,
+    RemovingBuildStorage,
+    RemovingKernelFiles,
+    FinalizingCleanup,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -663,6 +754,8 @@ pub enum LifecycleOperationError {
     Busy,
     #[error("the kernel lifecycle operation lock is poisoned; restart the service")]
     OperationLockPoisoned,
+    #[error("the shared lifecycle lock is unavailable: {0}")]
+    OperationLockUnavailable(String),
     #[error("host platform is unavailable: {0}")]
     PlatformUnavailable(String),
     #[error("the current kernel policy blocks unsigned project modules")]
@@ -675,6 +768,8 @@ pub enum LifecycleOperationError {
     Acquisition(#[source] AcquisitionError),
     #[error("local kernel build failed: {0}")]
     LocalBuild(#[source] local_build::LocalBuildError),
+    #[error("kernel cleanup failed: {0}")]
+    Cleanup(#[source] CleanupError),
     #[error("the {candidate_source} kernel candidate is not ready: {reason}")]
     CandidateUnavailable {
         candidate_source: CandidateSource,
@@ -690,6 +785,8 @@ pub enum LifecycleOperationError {
     SettingsPersistence(String),
     #[error("the exact compatible kernel bundle is not loaded and ready")]
     KernelUnavailable,
+    #[error("the installed Bluetooth and WirePlumber integration is not ready: {0}")]
+    IntegrationActivationRequired(String),
     #[error("project module or native USB/audio runtime objects are already present")]
     RuntimeNotEmpty,
     #[error("native bridge startup failed: {0}")]
@@ -701,18 +798,21 @@ impl LifecycleOperationError {
         match self {
             Self::Busy => "lifecycle_busy",
             Self::OperationLockPoisoned => "lifecycle_restart_required",
+            Self::OperationLockUnavailable(_) => "lifecycle_restart_required",
             Self::PlatformUnavailable(_) => "platform_unavailable",
             Self::SecurityBlocked => "module_signature_required",
             Self::ReleaseTrustUnavailable => "release_key_not_configured",
             Self::ReleaseUnavailable(reason) => reason,
             Self::Acquisition(error) => error.code(),
             Self::LocalBuild(error) => error.code(),
+            Self::Cleanup(error) => error.code(),
             Self::CandidateUnavailable { .. } => "candidate_unavailable",
             Self::NotOwned => "module_not_owned",
             Self::KernelBackend(_) => "kernel_backend_unavailable",
             Self::Transaction(_) => "kernel_transaction_failed",
             Self::SettingsPersistence(_) => "persistence_failed",
             Self::KernelUnavailable => "kernel_unavailable",
+            Self::IntegrationActivationRequired(_) => "integration_activation_required",
             Self::RuntimeNotEmpty => "module_runtime_not_empty",
             Self::Bridge(error) if error.is_cleanup_failure() => "blocked",
             Self::Bridge(ds5_bridge::Error::NoController) => "no_controller",
@@ -745,15 +845,24 @@ impl JobCompletion<'_> {
         reason: Option<&'static str>,
         detail: Option<String>,
     ) {
+        let detail = detail.map(bounded_job_detail);
         let mut status = self
             .status
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if status.id == self.id {
             status.state = state;
+            status.completed_steps = if state == LifecycleJobState::Succeeded {
+                status.total_steps
+            } else {
+                status.completed_steps
+            };
+            status.updated_at_ms = Some(unix_time_ms());
             status.manifest_sha256 = manifest;
             status.reason = reason;
-            status.detail = detail;
+            if detail.is_some() || state != LifecycleJobState::Succeeded {
+                status.detail = detail;
+            }
         }
         self.finished = true;
     }
@@ -772,9 +881,120 @@ impl Drop for JobCompletion<'_> {
     }
 }
 
+struct JobProgress<'a> {
+    status: &'a RwLock<LifecycleJobStatus>,
+    id: u64,
+    total_steps: u32,
+}
+
+impl JobProgress<'_> {
+    fn update(&self, stage: LifecycleJobStage, completed_steps: u32) {
+        let mut status = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.id != self.id || status.state != LifecycleJobState::Running {
+            return;
+        }
+        status.stage = Some(stage);
+        status.completed_steps = completed_steps.min(self.total_steps.saturating_sub(1));
+        status.updated_at_ms = Some(unix_time_ms());
+        if status.history.last() != Some(&stage) {
+            status.history.push(stage);
+            if status.history.len() > MAX_JOB_HISTORY {
+                let excess = status.history.len() - MAX_JOB_HISTORY;
+                status.history.drain(..excess);
+            }
+        }
+    }
+
+    fn detail(&self, detail: String) {
+        let detail = bounded_job_detail(detail);
+        if detail.is_empty() {
+            return;
+        }
+        let mut status = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.id != self.id || status.state != LifecycleJobState::Running {
+            return;
+        }
+        status.detail = Some(detail);
+        status.updated_at_ms = Some(unix_time_ms());
+    }
+}
+
+fn bounded_job_detail(detail: String) -> String {
+    let detail = detail.trim();
+    if detail.len() <= MAX_JOB_DETAIL {
+        return detail.to_owned();
+    }
+    let mut start = detail.len() - MAX_JOB_DETAIL;
+    while !detail.is_char_boundary(start) {
+        start += 1;
+    }
+    detail[start..].to_owned()
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+struct LifecycleOperationGuard<'a> {
+    _process: MutexGuard<'a, ()>,
+    _cross_process: File,
+}
+
+#[derive(Debug, Clone)]
+struct ManagedIntegrationPaths {
+    service: PathBuf,
+    bluetooth_dropin: PathBuf,
+    service_wants_link: PathBuf,
+    wireplumber_rule: PathBuf,
+}
+
+impl Default for ManagedIntegrationPaths {
+    fn default() -> Self {
+        Self {
+            service: "/etc/systemd/system/ds5bridge.service".into(),
+            bluetooth_dropin: "/etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf"
+                .into(),
+            service_wants_link: "/etc/systemd/system/multi-user.target.wants/ds5bridge.service"
+                .into(),
+            wireplumber_rule: "/etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf"
+                .into(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ManagedIntegrationPaths {
+    fn rooted(root: &Path) -> Self {
+        Self {
+            service: root.join("etc/systemd/system/ds5bridge.service"),
+            bluetooth_dropin: root
+                .join("etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf"),
+            service_wants_link: root
+                .join("etc/systemd/system/multi-user.target.wants/ds5bridge.service"),
+            wireplumber_rule: root
+                .join("etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf"),
+        }
+    }
+}
+
 pub struct Lifecycle {
     contract: Contract,
     settings_path: PathBuf,
+    bootstrap_lock_path: PathBuf,
+    current_release_path: PathBuf,
+    integration_activation_path: PathBuf,
+    integration_readiness_path: PathBuf,
+    managed_integration_paths: ManagedIntegrationPaths,
     settings: Mutex<Settings>,
     settings_error: Mutex<Option<String>>,
     platform: RwLock<PlatformSnapshot>,
@@ -784,7 +1004,7 @@ pub struct Lifecycle {
     operation: Mutex<()>,
     next_job_id: AtomicU64,
     job: RwLock<LifecycleJobStatus>,
-    build_user: Option<BuildUser>,
+    build_user: Mutex<Option<BuildUser>>,
 }
 
 impl Lifecycle {
@@ -830,6 +1050,19 @@ impl Lifecycle {
         build_uid: Option<u32>,
     ) -> Result<Self, String> {
         contract.validate().map_err(|error| error.to_string())?;
+        let state_root = settings_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "lifecycle settings path has no parent: {}",
+                    settings_path.display()
+                )
+            })?;
+        let integration_activation_path = state_root.join(INTEGRATION_ACTIVATION_NAME);
+        let integration_readiness_path = state_root.join(INTEGRATION_READINESS_NAME);
+        let current_release_path = state_root.join("current");
+        let bootstrap_lock_path = state_root.join(".bootstrap.lock");
         let (settings, settings_error) = match load_settings(&settings_path) {
             Ok(Some(settings)) if settings.schema == SETTINGS_SCHEMA => (settings, None),
             Ok(Some(settings)) => (
@@ -843,11 +1076,18 @@ impl Lifecycle {
             Err(error) => (Settings::fail_closed(), Some(error)),
         };
         let platform = PlatformSnapshot::probe(&contract, &manager_paths);
-        let release = ReleaseRecord::new(!contract.trusted_public_keys.is_empty());
-        let build_user = build_uid.and_then(|uid| BuildUser::from_uid(uid).ok());
+        let release = ReleaseRecord::new(contract.metadata_access_configured());
+        let build_user = build_uid
+            .filter(|uid| *uid != 0)
+            .and_then(|uid| BuildUser::from_uid(uid).ok());
         Ok(Self {
             contract,
             settings_path,
+            bootstrap_lock_path,
+            current_release_path,
+            integration_activation_path,
+            integration_readiness_path,
+            managed_integration_paths: ManagedIntegrationPaths::default(),
             settings: Mutex::new(settings),
             settings_error: Mutex::new(settings_error),
             platform: RwLock::new(platform),
@@ -857,13 +1097,14 @@ impl Lifecycle {
             operation: Mutex::new(()),
             next_job_id: AtomicU64::new(1),
             job: RwLock::new(LifecycleJobStatus::default()),
-            build_user,
+            build_user: Mutex::new(build_user),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn open_unconfigured_for_test(path: impl Into<PathBuf>) -> Result<Self, String> {
         let mut contract = Contract::embedded().map_err(|error| error.to_string())?;
+        contract.trust.metadata_signatures = ds5_kernel_manager::MetadataSignaturePolicy::Required;
         contract.trusted_public_keys.clear();
         Self::open_with_contract_and_paths(
             path.into(),
@@ -874,7 +1115,7 @@ impl Lifecycle {
         )
     }
 
-    pub fn refresh_platform(&self) {
+    fn refresh_platform(&self) {
         *self
             .platform
             .write()
@@ -882,8 +1123,15 @@ impl Lifecycle {
             PlatformSnapshot::probe(&self.contract, &self.manager_paths);
     }
 
+    /// Re-probe host-only facts without contacting the release service.
+    pub fn refresh_platform_only(&self) -> Result<(), LifecycleOperationError> {
+        let _operation = self.try_operation_lock()?;
+        self.refresh_platform();
+        Ok(())
+    }
+
     pub fn refresh_system(&self) -> Result<(), LifecycleOperationError> {
-        if self.contract.trusted_public_keys.is_empty() {
+        if !self.contract.metadata_access_configured() {
             let _operation = self.try_operation_lock()?;
             self.refresh_platform();
             *self
@@ -896,13 +1144,16 @@ impl Lifecycle {
         self.run_lifecycle_job(
             LifecycleJobKind::RefreshReleases,
             None,
-            || {
+            3,
+            |progress| {
+                progress.update(LifecycleJobStage::ProbingPlatform, 0);
                 self.refresh_platform();
                 let outcome = (|| {
                     let platform = self.platform_for_operation(false)?;
                     let fetcher = ReleaseFetcher::new(&self.contract)
                         .map_err(AcquisitionError::from)
                         .map_err(LifecycleOperationError::Acquisition)?;
+                    progress.update(LifecycleJobStage::FetchingReleaseIndex, 1);
                     acquisition::refresh_release(
                         &fetcher,
                         &platform.target,
@@ -910,6 +1161,9 @@ impl Lifecycle {
                     )
                     .map_err(LifecycleOperationError::Acquisition)
                 })();
+                if outcome.is_ok() {
+                    progress.update(LifecycleJobStage::ValidatingReleaseIndex, 2);
+                }
                 match &outcome {
                     Ok(snapshot) => {
                         *self
@@ -944,7 +1198,7 @@ impl Lifecycle {
     }
 
     pub fn install_prebuilt(&self) -> Result<CachedBundle, LifecycleOperationError> {
-        if self.contract.trusted_public_keys.is_empty() {
+        if !self.contract.metadata_access_configured() {
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
         let manifest_sha256 = self
@@ -957,7 +1211,8 @@ impl Lifecycle {
         self.run_lifecycle_job(
             LifecycleJobKind::InstallPrebuilt,
             manifest_sha256,
-            || {
+            6,
+            |progress| {
                 let platform = self.platform_for_operation(false)?;
                 let snapshot = self.release_snapshot_for_install()?;
                 let fetcher = ReleaseFetcher::new(&self.contract)
@@ -968,9 +1223,17 @@ impl Lifecycle {
                     &self.manager_paths.cache_root,
                     &self.manager_paths.download_root,
                 );
-                let result =
-                    acquisition::install_prebuilt(&fetcher, &platform.target, &paths, &snapshot)
-                        .map_err(LifecycleOperationError::Acquisition);
+                let result = acquisition::install_prebuilt_with_progress(
+                    &fetcher,
+                    &platform.target,
+                    &paths,
+                    &snapshot,
+                    |stage| {
+                        let (stage, completed) = acquisition_job_stage(stage);
+                        progress.update(stage, completed);
+                    },
+                )
+                .map_err(LifecycleOperationError::Acquisition);
                 if result.as_ref().is_err_and(|error| {
                     matches!(
                         error.code(),
@@ -995,24 +1258,25 @@ impl Lifecycle {
     }
 
     pub fn build_local(&self) -> Result<CachedBundle, LifecycleOperationError> {
-        if self.contract.trusted_public_keys.is_empty() {
+        if !self.contract.metadata_access_configured() {
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
         self.run_lifecycle_job(
             LifecycleJobKind::BuildLocal,
             None,
-            || {
-                let platform = self.platform_for_operation(true)?;
-                let user = self.build_user.as_ref().ok_or_else(|| {
-                    LifecycleOperationError::LocalBuild(
-                        local_build::LocalBuildError::BuildUserUnavailable,
-                    )
-                })?;
-                if platform.provider != Provider::SteamOs {
-                    return Err(LifecycleOperationError::LocalBuild(
-                        local_build::LocalBuildError::UnsupportedProvider,
-                    ));
-                }
+            13,
+            |progress| {
+                let platform = self.platform_for_operation(false)?;
+                let user = self
+                    .build_user
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        LifecycleOperationError::LocalBuild(
+                            local_build::LocalBuildError::BuildUserUnavailable,
+                        )
+                    })?;
                 let engine = platform.build.container_engine.ok_or_else(|| {
                     LifecycleOperationError::LocalBuild(
                         local_build::LocalBuildError::UnsupportedContainerEngine,
@@ -1034,8 +1298,19 @@ impl Lifecycle {
                     ),
                     &self.manager_paths.build_root,
                 );
-                local_build::install_local_build(&fetcher, &platform.target, engine, user, &paths)
-                    .map_err(LifecycleOperationError::LocalBuild)
+                local_build::install_local_build_with_updates(
+                    &fetcher,
+                    &platform,
+                    engine,
+                    &user,
+                    &paths,
+                    |stage| {
+                        let (stage, completed) = local_build_job_stage(stage);
+                        progress.update(stage, completed);
+                    },
+                    |detail| progress.detail(detail),
+                )
+                .map_err(LifecycleOperationError::LocalBuild)
             },
             |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
@@ -1046,6 +1321,37 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .load_policy
+    }
+
+    /// Remember the first non-root desktop account that appears after startup.
+    ///
+    /// A system service can start before the graphical login creates
+    /// `/run/user/<uid>`. Local builds still need to run rootlessly as that
+    /// desktop account, so the daemon may fill an initially missing identity
+    /// later. Once selected it is never changed during this daemon process.
+    pub fn set_build_user_if_missing(&self, uid: Option<u32>) -> bool {
+        let mut selected = self
+            .build_user
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if selected.is_some() {
+            return true;
+        }
+        let Some(uid) = uid.filter(|uid| *uid != 0) else {
+            return false;
+        };
+        let Ok(user) = BuildUser::from_uid(uid) else {
+            return false;
+        };
+        *selected = Some(user);
+        true
+    }
+
+    pub fn build_user_available(&self) -> bool {
+        self.build_user
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
     pub fn set_load_policy(&self, policy: LoadPolicy) -> Result<(), LifecycleOperationError> {
@@ -1068,6 +1374,93 @@ impl Lifecycle {
         Ok(())
     }
 
+    pub fn integration_ready_for_bridge(&self) -> Result<bool, String> {
+        let activation = load_integration_state::<IntegrationActivationRecord>(
+            &self.integration_activation_path,
+            "integration activation",
+        )?;
+        let readiness = load_integration_state::<IntegrationReadinessRecord>(
+            &self.integration_readiness_path,
+            "integration readiness",
+        )?;
+        let current_release = load_current_release(&self.current_release_path)?;
+        let (activation, readiness) = match (activation, readiness, &current_release) {
+            (None, None, None) => {
+                // Distribution packages do not use Decky's immutable
+                // `current` link or its two-step bootstrap.
+                return Ok(true);
+            }
+            (Some(activation), Some(readiness), Some(_)) => (activation, readiness),
+            _ => {
+                // A versioned Decky install, or a partial activation record,
+                // must fail closed until bootstrap republishes both files.
+                return Ok(false);
+            }
+        };
+        if activation.schema != INTEGRATION_ACTIVATION_SCHEMA
+            || readiness.schema != INTEGRATION_READINESS_SCHEMA
+            || !is_lower_hex(&activation.release_id, 64)
+            || !is_lower_hex(&readiness.release_id, 64)
+            || !is_boot_id(&activation.boot_id)
+            || !is_optional_invocation_id(&activation.bluetooth_invocation_id)
+            || !is_optional_invocation_id(&activation.wireplumber_invocation_id)
+        {
+            return Err(
+                "the integration activation state has an unsupported schema or identity".into(),
+            );
+        }
+        if activation.release_id != readiness.release_id {
+            return Ok(false);
+        }
+        if current_release.as_deref() != Some(activation.release_id.as_str()) {
+            return Ok(false);
+        }
+        if !self.managed_integration_matches(&activation.release_id)? {
+            return Ok(false);
+        }
+        let boot_id = self
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_ref()
+            .map(|platform| platform.boot_id.clone())
+            .ok_or_else(|| "the current boot identity is unavailable".to_owned())?;
+        Ok(readiness.ready || activation.boot_id != boot_id)
+    }
+
+    fn managed_integration_matches(&self, release_id: &str) -> Result<bool, String> {
+        let state_root = self.current_release_path.parent().ok_or_else(|| {
+            format!(
+                "current release path has no parent: {}",
+                self.current_release_path.display()
+            )
+        })?;
+        let version_root = state_root.join("versions").join(release_id);
+        for (source, target) in [
+            (
+                version_root.join("systemd/ds5bridge.service"),
+                &self.managed_integration_paths.service,
+            ),
+            (
+                version_root.join("systemd/bluetooth.service.d/50-ds5bridge-hook.conf"),
+                &self.managed_integration_paths.bluetooth_dropin,
+            ),
+            (
+                version_root.join("wireplumber/90-ds5bridge-usb-audio.conf"),
+                &self.managed_integration_paths.wireplumber_rule,
+            ),
+        ] {
+            if !managed_integration_file_matches(&source, target, 0o644)? {
+                return Ok(false);
+            }
+        }
+        managed_integration_link_matches(
+            &self.managed_integration_paths.service_wants_link,
+            Path::new("../ds5bridge.service"),
+        )
+    }
+
     pub fn start_bridge(
         &self,
         supervisor: &Supervisor,
@@ -1075,6 +1468,14 @@ impl Lifecycle {
         let _operation = self.try_operation_lock()?;
         if !self.runtime_bundle().can_attach() {
             return Err(LifecycleOperationError::KernelUnavailable);
+        }
+        if !self
+            .integration_ready_for_bridge()
+            .map_err(LifecycleOperationError::IntegrationActivationRequired)?
+        {
+            return Err(LifecycleOperationError::IntegrationActivationRequired(
+                "finish the confirmed setup step before bridging".into(),
+            ));
         }
         supervisor.start().map_err(LifecycleOperationError::Bridge)
     }
@@ -1084,6 +1485,23 @@ impl Lifecycle {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_progress_probe_for_test(&self) -> Result<(), LifecycleOperationError> {
+        self.run_lifecycle_job(
+            LifecycleJobKind::BuildLocal,
+            None,
+            2,
+            |progress| {
+                progress.update(LifecycleJobStage::CreatingBuildWorkspace, 0);
+                thread::sleep(Duration::from_millis(750));
+                progress.update(LifecycleJobStage::CompilingFirst, 1);
+                thread::sleep(Duration::from_millis(750));
+                Ok(())
+            },
+            |_| None,
+        )
     }
 
     pub fn operation_running(&self) -> bool {
@@ -1113,7 +1531,8 @@ impl Lifecycle {
         self.run_lifecycle_job(
             kind,
             manifest_sha256,
-            || {
+            6,
+            |progress| {
                 let platform = self.platform_for_operation(true)?;
                 self.require_empty_runtime()?;
                 self.require_candidate(source)?;
@@ -1125,7 +1544,7 @@ impl Lifecycle {
                     timeout: NATIVE_HEALTH_TIMEOUT,
                     poll_interval: NATIVE_HEALTH_POLL_INTERVAL,
                 };
-                load_recorded_transaction(
+                load_recorded_transaction_with_progress(
                     RecordedLoad {
                         state_path: &self.manager_paths.state,
                         cache_root: &self.manager_paths.cache_root,
@@ -1136,6 +1555,10 @@ impl Lifecycle {
                     },
                     &mut kernel,
                     &mut health,
+                    |stage| {
+                        let (stage, completed) = load_job_stage(stage);
+                        progress.update(stage, completed);
+                    },
                 )
                 .map_err(LifecycleOperationError::Transaction)
             },
@@ -1151,7 +1574,8 @@ impl Lifecycle {
         self.run_lifecycle_job(
             LifecycleJobKind::Unload,
             manifest_sha256,
-            || {
+            3,
+            |progress| {
                 let platform = self.platform_for_operation(false)?;
                 if !self.runtime_bundle().ownership.current_boot_recorded {
                     return Err(LifecycleOperationError::NotOwned);
@@ -1159,17 +1583,97 @@ impl Lifecycle {
                 let mut kernel = LinuxKernelModules::discover()
                     .map_err(LifecycleOperationError::KernelBackend)?;
                 let mut quiesce = SupervisorQuiesce { supervisor };
-                unload_owned_transaction(
+                unload_owned_transaction_with_progress(
                     &self.manager_paths.state,
                     &self.contract,
                     &platform.target,
                     &platform.boot_id,
                     &mut kernel,
                     &mut quiesce,
+                    |stage| {
+                        let (stage, completed) = unload_job_stage(stage);
+                        progress.update(stage, completed);
+                    },
                 )
                 .map_err(LifecycleOperationError::Transaction)
             },
             |attempt| Some(attempt.manifest_sha256.clone()),
+        )
+    }
+
+    pub fn remove_kernel(
+        &self,
+        supervisor: &Supervisor,
+    ) -> Result<CleanupReport, LifecycleOperationError> {
+        let manifest_sha256 = self.runtime_bundle().ownership.manifest_sha256;
+        self.run_lifecycle_job(
+            LifecycleJobKind::Remove,
+            manifest_sha256,
+            9,
+            |progress| {
+                let bundle = self.runtime_bundle();
+                let platform = if bundle.ownership.current_boot_recorded
+                    || bundle.ownership.state == RuntimeOwnershipState::Stale
+                {
+                    Some(self.platform_for_operation(false)?)
+                } else {
+                    None
+                };
+                if bundle.ownership.current_boot_recorded {
+                    let platform = platform
+                        .as_ref()
+                        .expect("current ownership requires platform");
+                    let mut kernel = LinuxKernelModules::discover()
+                        .map_err(LifecycleOperationError::KernelBackend)?;
+                    let mut quiesce = SupervisorQuiesce { supervisor };
+                    unload_owned_transaction_with_progress(
+                        &self.manager_paths.state,
+                        &self.contract,
+                        &platform.target,
+                        &platform.boot_id,
+                        &mut kernel,
+                        &mut quiesce,
+                        |stage| {
+                            let (stage, completed) = unload_job_stage(stage);
+                            progress.update(stage, completed);
+                        },
+                    )
+                    .map_err(LifecycleOperationError::Transaction)?;
+                } else {
+                    progress.update(LifecycleJobStage::StoppingBridge, 0);
+                    supervisor.stop().map_err(LifecycleOperationError::Bridge)?;
+                    if !bundle.empty_for_load() {
+                        return Err(LifecycleOperationError::RuntimeNotEmpty);
+                    }
+                    progress.update(LifecycleJobStage::RecordingStopped, 2);
+                }
+
+                if !self.runtime_bundle().empty_for_load() {
+                    return Err(LifecycleOperationError::RuntimeNotEmpty);
+                }
+                let paths = CleanupPaths::new(
+                    &self.manager_paths.state,
+                    &self.manager_paths.cache_root,
+                    &self.manager_paths.download_root,
+                    &self.manager_paths.build_root,
+                );
+                cleanup::remove_managed_kernel_state(
+                    &paths,
+                    &self.contract,
+                    platform.as_ref().map(|platform| {
+                        (
+                            platform.boot_id.as_str(),
+                            platform.target.kernel_release.as_str(),
+                        )
+                    }),
+                    |stage| {
+                        let (stage, completed) = cleanup_job_stage(stage);
+                        progress.update(stage, completed);
+                    },
+                )
+                .map_err(LifecycleOperationError::Cleanup)
+            },
+            |_| None,
         )
     }
 
@@ -1280,11 +1784,13 @@ impl Lifecycle {
         &self,
         kind: LifecycleJobKind,
         manifest_sha256: Option<String>,
-        operation: impl FnOnce() -> Result<T, LifecycleOperationError>,
+        total_steps: u32,
+        operation: impl FnOnce(&JobProgress<'_>) -> Result<T, LifecycleOperationError>,
         success_manifest: impl FnOnce(&T) -> Option<String>,
     ) -> Result<T, LifecycleOperationError> {
         let _operation = self.try_operation_lock()?;
         let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let now = unix_time_ms();
         *self
             .job
             .write()
@@ -1292,6 +1798,12 @@ impl Lifecycle {
             id,
             state: LifecycleJobState::Running,
             kind: Some(kind),
+            stage: None,
+            completed_steps: 0,
+            total_steps,
+            started_at_ms: Some(now),
+            updated_at_ms: Some(now),
+            history: Vec::new(),
             manifest_sha256: manifest_sha256.clone(),
             reason: None,
             detail: None,
@@ -1302,7 +1814,12 @@ impl Lifecycle {
             manifest_sha256: manifest_sha256.clone(),
             finished: false,
         };
-        let result = operation();
+        let progress = JobProgress {
+            status: &self.job,
+            id,
+            total_steps,
+        };
+        let result = operation(&progress);
         self.refresh_platform();
         match result {
             Ok(value) => {
@@ -1326,11 +1843,54 @@ impl Lifecycle {
         }
     }
 
-    fn try_operation_lock(&self) -> Result<MutexGuard<'_, ()>, LifecycleOperationError> {
-        match self.operation.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(TryLockError::WouldBlock) => Err(LifecycleOperationError::Busy),
-            Err(TryLockError::Poisoned(_)) => Err(LifecycleOperationError::OperationLockPoisoned),
+    fn try_operation_lock(&self) -> Result<LifecycleOperationGuard<'_>, LifecycleOperationError> {
+        let process = match self.operation.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(LifecycleOperationError::Busy),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(LifecycleOperationError::OperationLockPoisoned);
+            }
+        };
+        ensure_private_parent(&self.settings_path)
+            .map_err(LifecycleOperationError::OperationLockUnavailable)?;
+        let descriptor = open(
+            &self.bootstrap_lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|error| {
+            LifecycleOperationError::OperationLockUnavailable(format!(
+                "open {}: {error}",
+                self.bootstrap_lock_path.display()
+            ))
+        })?;
+        let cross_process = File::from(descriptor);
+        let metadata = cross_process.metadata().map_err(|error| {
+            LifecycleOperationError::OperationLockUnavailable(format!(
+                "inspect {}: {error}",
+                self.bootstrap_lock_path.display()
+            ))
+        })?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(LifecycleOperationError::OperationLockUnavailable(format!(
+                "refusing unsafe shared lock {}",
+                self.bootstrap_lock_path.display()
+            )));
+        }
+        match flock(&cross_process, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(LifecycleOperationGuard {
+                _process: process,
+                _cross_process: cross_process,
+            }),
+            Err(rustix::io::Errno::AGAIN) => Err(LifecycleOperationError::Busy),
+            Err(error) => Err(LifecycleOperationError::OperationLockUnavailable(format!(
+                "lock {}: {error}",
+                self.bootstrap_lock_path.display()
+            ))),
         }
     }
 
@@ -1362,7 +1922,7 @@ impl Lifecycle {
             snapshot.candidates.selected.manifest_sha256.as_deref(),
             &release,
         );
-        let release_trust_configured = !self.contract.trusted_public_keys.is_empty();
+        let release_trust_configured = self.contract.metadata_access_configured();
         let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
             platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
         });
@@ -1408,6 +1968,13 @@ impl Lifecycle {
             ActionCapability::unavailable("platform_unavailable")
         } else if !release_trust_configured {
             ActionCapability::unavailable("release_key_not_configured")
+        } else if snapshot.candidates.selected.state == CandidateState::Ready {
+            ActionCapability::unavailable("candidate_already_installed")
+        } else if !bundle.empty_for_load()
+            || (bundle.ownership.state != RuntimeOwnershipState::Missing
+                && bundle.ownership.state != RuntimeOwnershipState::Stale)
+        {
+            ActionCapability::unavailable("module_runtime_not_empty")
         } else {
             match release.state {
                 ReleaseState::Exact if release_snapshot_ready => ActionCapability::available(),
@@ -1431,16 +1998,34 @@ impl Lifecycle {
             ActionCapability::unavailable("platform_unavailable")
         } else if !release_trust_configured {
             ActionCapability::unavailable("release_key_not_configured")
-        } else if security_blocked {
-            ActionCapability::unavailable("module_signature_required")
-        } else if self.build_user.is_none() {
+        } else if snapshot.candidates.selected.state == CandidateState::Ready {
+            ActionCapability::unavailable("candidate_already_installed")
+        } else if !bundle.empty_for_load()
+            || (bundle.ownership.state != RuntimeOwnershipState::Missing
+                && bundle.ownership.state != RuntimeOwnershipState::Stale)
+        {
+            ActionCapability::unavailable("module_runtime_not_empty")
+        } else if !self.build_user_available() {
             ActionCapability::unavailable("local_build_user_unavailable")
         } else {
             let platform = snapshot.platform.as_ref().unwrap();
-            if platform.provider != Provider::SteamOs {
-                ActionCapability::unavailable("local_build_provider_unsupported")
-            } else if platform.build.container_engine != Some(ContainerEngine::Podman) {
+            if platform.build.container_engine != Some(ContainerEngine::Podman) {
                 ActionCapability::unavailable("local_build_requires_podman")
+            } else if matches!(
+                platform.build.readiness,
+                platform::BuildReadiness::MissingHeaders
+            ) {
+                ActionCapability::unavailable("local_build_missing_headers")
+            } else if matches!(
+                platform.build.readiness,
+                platform::BuildReadiness::MissingExecutorTools
+            ) {
+                ActionCapability::unavailable("local_build_missing_executor_tools")
+            } else if matches!(
+                platform.build.readiness,
+                platform::BuildReadiness::UnsupportedArchitecture
+            ) {
+                ActionCapability::unavailable("local_build_architecture_unsupported")
             } else {
                 ActionCapability::available()
             }
@@ -1474,8 +2059,19 @@ impl Lifecycle {
         } else {
             ActionCapability::unavailable("module_not_owned")
         };
-        let lifecycle_unavailable =
-            ActionCapability::unavailable("module_lifecycle_not_implemented");
+        let remove = if operation_busy {
+            ActionCapability::unavailable("lifecycle_busy")
+        } else if bundle.ownership.current_boot_recorded
+            || (bundle.ownership.state == RuntimeOwnershipState::Stale && bundle.empty_for_load())
+        {
+            ActionCapability::available()
+        } else if bundle.ownership.state != RuntimeOwnershipState::Missing {
+            ActionCapability::unavailable("module_not_owned")
+        } else if !bundle.empty_for_load() {
+            ActionCapability::unavailable("module_runtime_not_empty")
+        } else {
+            ActionCapability::available()
+        };
         LifecycleStatus {
             state,
             service_version: env!("CARGO_PKG_VERSION"),
@@ -1485,6 +2081,12 @@ impl Lifecycle {
             load_policy_choices: LoadPolicy::CHOICES,
             applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
             bundle,
+            managed_state_present: self
+                .manager_paths
+                .state
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|root| fs::symlink_metadata(root).is_ok()),
             candidates: snapshot.candidates,
             release,
             job,
@@ -1502,9 +2104,72 @@ impl Lifecycle {
                 build_local,
                 load,
                 unload,
-                remove: lifecycle_unavailable,
+                remove,
             },
         }
+    }
+}
+
+fn acquisition_job_stage(stage: AcquisitionProgress) -> (LifecycleJobStage, u32) {
+    match stage {
+        AcquisitionProgress::ValidatingSnapshot => (LifecycleJobStage::ValidatingSnapshot, 0),
+        AcquisitionProgress::FetchingManifest => (LifecycleJobStage::FetchingManifest, 1),
+        AcquisitionProgress::CheckingCache => (LifecycleJobStage::CheckingCache, 2),
+        AcquisitionProgress::DownloadingModules => (LifecycleJobStage::DownloadingModules, 3),
+        AcquisitionProgress::PublishingCache => (LifecycleJobStage::PublishingCache, 4),
+        AcquisitionProgress::SelectingCandidate => (LifecycleJobStage::SelectingCandidate, 5),
+    }
+}
+
+fn local_build_job_stage(stage: LocalBuildProgress) -> (LifecycleJobStage, u32) {
+    match stage {
+        LocalBuildProgress::FetchingPlan => (LifecycleJobStage::FetchingBuildPlan, 0),
+        LocalBuildProgress::SelectingTarget => (LifecycleJobStage::SelectingBuildTarget, 1),
+        LocalBuildProgress::CreatingWorkspace => (LifecycleJobStage::CreatingBuildWorkspace, 2),
+        LocalBuildProgress::DownloadingSource => (LifecycleJobStage::DownloadingSource, 3),
+        LocalBuildProgress::VerifyingSource => (LifecycleJobStage::VerifyingSource, 4),
+        LocalBuildProgress::PreparingContainer => (LifecycleJobStage::PreparingContainer, 5),
+        LocalBuildProgress::BuildingImage => (LifecycleJobStage::BuildingContainerImage, 6),
+        LocalBuildProgress::CompilingFirst => (LifecycleJobStage::CompilingFirst, 7),
+        LocalBuildProgress::CompilingSecond => (LifecycleJobStage::CompilingSecond, 8),
+        LocalBuildProgress::CleaningContainer => (LifecycleJobStage::CleaningContainer, 9),
+        LocalBuildProgress::ComparingOutputs => (LifecycleJobStage::ComparingBuilds, 10),
+        LocalBuildProgress::PublishingCache => (LifecycleJobStage::PublishingCache, 11),
+        LocalBuildProgress::CleaningWorkspace => (LifecycleJobStage::CleaningWorkspace, 12),
+    }
+}
+
+fn load_job_stage(stage: TransactionProgress) -> (LifecycleJobStage, u32) {
+    match stage {
+        TransactionProgress::ValidatingCandidate => (LifecycleJobStage::ValidatingCandidate, 0),
+        TransactionProgress::RecordingAttempt => (LifecycleJobStage::RecordingAttempt, 1),
+        TransactionProgress::LoadingDependencies => (LifecycleJobStage::LoadingDependencies, 2),
+        TransactionProgress::LoadingModules => (LifecycleJobStage::LoadingModules, 3),
+        TransactionProgress::QualifyingRuntime => (LifecycleJobStage::QualifyingRuntime, 4),
+        TransactionProgress::RecordingLoaded => (LifecycleJobStage::RecordingLoaded, 5),
+        TransactionProgress::StoppingBridge
+        | TransactionProgress::UnloadingModules
+        | TransactionProgress::RecordingStopped => (LifecycleJobStage::ValidatingCandidate, 0),
+    }
+}
+
+fn unload_job_stage(stage: TransactionProgress) -> (LifecycleJobStage, u32) {
+    match stage {
+        TransactionProgress::StoppingBridge => (LifecycleJobStage::StoppingBridge, 0),
+        TransactionProgress::UnloadingModules => (LifecycleJobStage::UnloadingModules, 1),
+        TransactionProgress::RecordingStopped => (LifecycleJobStage::RecordingStopped, 2),
+        _ => (LifecycleJobStage::StoppingBridge, 0),
+    }
+}
+
+fn cleanup_job_stage(stage: CleanupProgress) -> (LifecycleJobStage, u32) {
+    match stage {
+        CleanupProgress::ValidatingState => (LifecycleJobStage::ValidatingKernelState, 3),
+        CleanupProgress::ValidatingCache => (LifecycleJobStage::ValidatingKernelCache, 4),
+        CleanupProgress::ValidatingResidue => (LifecycleJobStage::ValidatingKernelResidue, 5),
+        CleanupProgress::RemovingUserStorage => (LifecycleJobStage::RemovingBuildStorage, 6),
+        CleanupProgress::RemovingFiles => (LifecycleJobStage::RemovingKernelFiles, 7),
+        CleanupProgress::Finalizing => (LifecycleJobStage::FinalizingCleanup, 8),
     }
 }
 
@@ -1852,6 +2517,186 @@ fn read_small(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn load_integration_state<T>(path: &Path, description: &str) -> Result<Option<T>, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let descriptor = match open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > MAX_INTEGRATION_STATE_SIZE
+    {
+        return Err(format!(
+            "refusing unsafe {description} at {}",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INTEGRATION_STATE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_INTEGRATION_STATE_SIZE {
+        return Err(format!("{description} is too large: {}", path.display()));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("parse {description} at {}: {error}", path.display()))
+}
+
+fn load_current_release(path: &Path) -> Result<Option<String>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+    };
+    if !metadata.file_type().is_symlink()
+        || metadata.nlink() != 1
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(format!(
+            "refusing unsafe current release link {}",
+            path.display()
+        ));
+    }
+    let target = fs::read_link(path)
+        .map_err(|error| format!("read current release link {}: {error}", path.display()))?;
+    let mut components = target.components();
+    let release = match (components.next(), components.next(), components.next()) {
+        (
+            Some(std::path::Component::Normal(versions)),
+            Some(std::path::Component::Normal(release)),
+            None,
+        ) if versions == "versions" => release.to_str(),
+        _ => None,
+    }
+    .filter(|release| is_lower_hex(release, 64))
+    .ok_or_else(|| {
+        format!(
+            "current release link has an unsafe target: {}",
+            path.display()
+        )
+    })?;
+    Ok(Some(release.to_owned()))
+}
+
+fn read_managed_integration_file(path: &Path, mode: u32) -> Result<Option<Vec<u8>>, String> {
+    let descriptor = match open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "read managed integration {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect managed integration {}: {error}", path.display()))?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o7777 != mode
+        || metadata.len() > MAX_MANAGED_INTEGRATION_SIZE
+    {
+        return Err(format!(
+            "refusing unsafe managed integration file {}",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANAGED_INTEGRATION_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read managed integration {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_MANAGED_INTEGRATION_SIZE {
+        return Err(format!(
+            "managed integration file is too large: {}",
+            path.display()
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn managed_integration_file_matches(
+    source: &Path,
+    target: &Path,
+    mode: u32,
+) -> Result<bool, String> {
+    let Some(source) = read_managed_integration_file(source, mode)? else {
+        return Ok(false);
+    };
+    let Some(target) = read_managed_integration_file(target, mode)? else {
+        return Ok(false);
+    };
+    Ok(source == target)
+}
+
+fn managed_integration_link_matches(path: &Path, expected: &Path) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "inspect managed integration {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    if !metadata.file_type().is_symlink()
+        || metadata.nlink() != 1
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(format!(
+            "refusing unsafe managed integration link {}",
+            path.display()
+        ));
+    }
+    fs::read_link(path)
+        .map(|target| target == expected)
+        .map_err(|error| format!("read managed integration link {}: {error}", path.display()))
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_boot_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+}
+
+fn is_optional_invocation_id(value: &serde_json::Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(|value| is_lower_hex(value, 32))
+}
+
 fn load_settings(path: &Path) -> Result<Option<Settings>, String> {
     let descriptor = match open(
         path,
@@ -1975,6 +2820,7 @@ fn save_settings(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ds5_kernel_manager::platform::Provider;
     use ds5_kernel_manager::{
         save_state_atomic, ArtifactOrigin, ManagerState, SelectedCandidate, ValidatedBundle,
         ValidatedModule,
@@ -2002,15 +2848,18 @@ mod tests {
 
     fn open_lifecycle(root: &Path) -> Lifecycle {
         let mut contract = Contract::embedded().unwrap();
+        contract.trust.metadata_signatures = ds5_kernel_manager::MetadataSignaturePolicy::Required;
         contract.trusted_public_keys.clear();
-        Lifecycle::open_with_contract_and_paths(
+        let mut lifecycle = Lifecycle::open_with_contract_and_paths(
             root.join("state/lifecycle.json"),
             runtime_paths(root),
             manager_paths(root),
             contract,
             None,
         )
-        .unwrap()
+        .unwrap();
+        lifecycle.managed_integration_paths = ManagedIntegrationPaths::rooted(root);
+        lifecycle
     }
 
     fn open_trusted_lifecycle(root: &Path, build_user: bool) -> Lifecycle {
@@ -2023,14 +2872,85 @@ mod tests {
             None,
         )
         .unwrap();
+        lifecycle.managed_integration_paths = ManagedIntegrationPaths::rooted(root);
         if build_user {
-            lifecycle.build_user = Some(BuildUser {
+            *lifecycle
+                .build_user
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(BuildUser {
                 uid: 1000,
                 gid: 1000,
                 name: "build-user".into(),
             });
         }
         lifecycle
+    }
+
+    fn write_integration_state(root: &Path, boot_id: &str, ready: bool) {
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let release_id = "a".repeat(64);
+        let activation = serde_json::json!({
+            "schema": INTEGRATION_ACTIVATION_SCHEMA,
+            "release_id": release_id,
+            "boot_id": boot_id,
+            "bluetooth_invocation_id": "1".repeat(32),
+            "wireplumber_invocation_id": "2".repeat(32),
+        });
+        let readiness = serde_json::json!({
+            "schema": INTEGRATION_READINESS_SCHEMA,
+            "release_id": "a".repeat(64),
+            "ready": ready,
+        });
+        for (name, value) in [
+            (INTEGRATION_ACTIVATION_NAME, activation),
+            (INTEGRATION_READINESS_NAME, readiness),
+        ] {
+            let path = state.join(name);
+            fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let current = state.join("current");
+        if fs::symlink_metadata(&current).is_err() {
+            std::os::unix::fs::symlink(format!("versions/{release_id}"), current).unwrap();
+        }
+        write_managed_integration(root, &release_id);
+    }
+
+    fn write_managed_integration(root: &Path, release_id: &str) {
+        let paths = ManagedIntegrationPaths::rooted(root);
+        let state = root.join("state");
+        let version_root = state.join("versions").join(release_id);
+        for (relative, target, contents) in [
+            (
+                "systemd/ds5bridge.service",
+                paths.service.as_path(),
+                b"# DS5Bridge managed file v1\nservice\n".as_slice(),
+            ),
+            (
+                "systemd/bluetooth.service.d/50-ds5bridge-hook.conf",
+                paths.bluetooth_dropin.as_path(),
+                b"# DS5Bridge managed file v1\nbluetooth\n".as_slice(),
+            ),
+            (
+                "wireplumber/90-ds5bridge-usb-audio.conf",
+                paths.wireplumber_rule.as_path(),
+                b"# DS5Bridge managed file v1\nwireplumber\n".as_slice(),
+            ),
+        ] {
+            let source = version_root.join(relative);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&source, contents).unwrap();
+            fs::write(target, contents).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(target, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::create_dir_all(paths.service_wants_link.parent().unwrap()).unwrap();
+        if fs::symlink_metadata(&paths.service_wants_link).is_err() {
+            std::os::unix::fs::symlink("../ds5bridge.service", paths.service_wants_link).unwrap();
+        }
     }
 
     fn set_local_build_platform(
@@ -2071,8 +2991,18 @@ mod tests {
             },
             build: platform::BuildEnvironment {
                 container_engine,
-                headers: platform::HeadersSource::ProviderArchive,
-                readiness: platform::BuildReadiness::ProviderTargetRequired,
+                headers: if provider == Provider::SteamOs {
+                    platform::HeadersSource::ProviderArchive {
+                        package: "linux-test-headers".into(),
+                        version: "1-1".into(),
+                        repository_suffix: "3.8".into(),
+                    }
+                } else {
+                    platform::HeadersSource::Installed {
+                        path: "/usr/src/linux-test".into(),
+                    }
+                },
+                readiness: platform::BuildReadiness::CandidateInputsPresent,
             },
         });
         snapshot.error = None;
@@ -2171,11 +3101,46 @@ mod tests {
         assert_eq!(restored.load_policy(), LoadPolicy::Controller);
         let metadata = fs::metadata(directory.path().join("state/lifecycle.json")).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let entries = fs::read_dir(directory.path().join("state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
-            fs::read_dir(directory.path().join("state"))
-                .unwrap()
-                .count(),
-            1
+            entries,
+            [".bootstrap.lock", "lifecycle.json"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect()
+        );
+    }
+
+    #[test]
+    fn a_late_build_user_is_non_root_and_never_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+
+        assert!(!lifecycle.build_user_available());
+        assert!(!lifecycle.set_build_user_if_missing(None));
+        assert!(!lifecycle.set_build_user_if_missing(Some(0)));
+
+        let expected = BuildUser {
+            uid: 1000,
+            gid: 1000,
+            name: "first-desktop-user".into(),
+        };
+        *lifecycle
+            .build_user
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(expected.clone());
+
+        assert!(lifecycle.set_build_user_if_missing(Some(2000)));
+        assert_eq!(
+            lifecycle
+                .build_user
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref(),
+            Some(&expected),
         );
     }
 
@@ -2233,10 +3198,7 @@ mod tests {
             Some(ContainerEngine::Podman),
             UnsignedModulePolicy::Blocked,
         );
-        assert_eq!(
-            blocked.status(false).actions.build_local.reason,
-            Some("module_signature_required")
-        );
+        assert!(blocked.status(false).actions.build_local.available);
 
         let unsupported = open_trusted_lifecycle(directory.path(), true);
         set_local_build_platform(
@@ -2245,10 +3207,7 @@ mod tests {
             Some(ContainerEngine::Podman),
             UnsignedModulePolicy::Allowed,
         );
-        assert_eq!(
-            unsupported.status(false).actions.build_local.reason,
-            Some("local_build_provider_unsupported")
-        );
+        assert!(unsupported.status(false).actions.build_local.available);
 
         let docker_only = open_trusted_lifecycle(directory.path(), true);
         set_local_build_platform(
@@ -2262,6 +3221,27 @@ mod tests {
             Some("local_build_requires_podman")
         );
 
+        let missing_executor = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &missing_executor,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        missing_executor
+            .platform
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_mut()
+            .unwrap()
+            .build
+            .readiness = platform::BuildReadiness::MissingExecutorTools;
+        assert_eq!(
+            missing_executor.status(false).actions.build_local.reason,
+            Some("local_build_missing_executor_tools")
+        );
+
         let available = open_trusted_lifecycle(directory.path(), true);
         set_local_build_platform(
             &available,
@@ -2273,7 +3253,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_local_build_rejects_an_unsupported_provider_before_fetching() {
+    fn non_steamos_provider_with_installed_headers_can_start_a_local_build() {
         let directory = tempfile::tempdir().unwrap();
         let lifecycle = open_trusted_lifecycle(directory.path(), true);
         set_local_build_platform(
@@ -2283,16 +3263,7 @@ mod tests {
             UnsignedModulePolicy::Allowed,
         );
 
-        assert!(matches!(
-            lifecycle.build_local(),
-            Err(LifecycleOperationError::LocalBuild(
-                local_build::LocalBuildError::UnsupportedProvider
-            ))
-        ));
-        let job = lifecycle.job_status();
-        assert_eq!(job.kind, Some(LifecycleJobKind::BuildLocal));
-        assert_eq!(job.state, LifecycleJobState::Failed);
-        assert_eq!(job.reason, Some("local_build_provider_unsupported"));
+        assert!(lifecycle.status(false).actions.build_local.available);
     }
 
     #[test]
@@ -2369,6 +3340,41 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_candidate_hides_duplicate_install_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_trusted_lifecycle(directory.path(), true);
+        set_local_build_platform(
+            &lifecycle,
+            Provider::SteamOs,
+            Some(ContainerEngine::Podman),
+            UnsignedModulePolicy::Allowed,
+        );
+        lifecycle
+            .platform
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .candidates
+            .selected = CandidateStatus {
+            state: CandidateState::Ready,
+            manifest_sha256: Some("a".repeat(64)),
+            origin: Some(ArtifactOrigin::ExplicitLocalBuild),
+            reason: None,
+            detail: None,
+        };
+
+        let status = lifecycle.status(false);
+        assert_eq!(
+            status.actions.build_local.reason,
+            Some("candidate_already_installed")
+        );
+        assert_eq!(
+            status.actions.install_prebuilt.reason,
+            Some("candidate_already_installed")
+        );
+        assert!(status.actions.load.available);
+    }
+
+    #[test]
     fn leftover_native_objects_block_every_load_path() {
         let directory = tempfile::tempdir().unwrap();
         let lifecycle = open_lifecycle(directory.path());
@@ -2378,6 +3384,10 @@ mod tests {
         assert_eq!(status.bundle.state, RuntimeBundleState::Missing);
         assert!(!status.bundle.empty_for_load());
         assert_eq!(status.actions.load.reason, Some("module_runtime_not_empty"));
+        assert_eq!(
+            status.actions.remove.reason,
+            Some("module_runtime_not_empty")
+        );
         assert!(matches!(
             lifecycle.require_empty_runtime(),
             Err(LifecycleOperationError::RuntimeNotEmpty)
@@ -2435,7 +3445,8 @@ mod tests {
             worker_lifecycle.run_lifecycle_job(
                 LifecycleJobKind::LoadSelected,
                 Some("candidate".into()),
-                || {
+                1,
+                |_| {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok(job_attempt())
@@ -2455,7 +3466,8 @@ mod tests {
             lifecycle.run_lifecycle_job(
                 LifecycleJobKind::Unload,
                 None,
-                || Ok(job_attempt()),
+                1,
+                |_| Ok(job_attempt()),
                 |attempt| Some(attempt.manifest_sha256.clone()),
             ),
             Err(LifecycleOperationError::Busy)
@@ -2481,6 +3493,100 @@ mod tests {
     }
 
     #[test]
+    fn previous_boot_ownership_can_be_deleted_when_the_runtime_is_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let initial = open_lifecycle(directory.path());
+        let platform = initial
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .clone()
+            .expect("the test host must be probeable");
+        let attempt = Attempt {
+            boot_id: "previous-boot".into(),
+            kernel_release: platform.target.kernel_release,
+            manifest_sha256: "a".repeat(64),
+        };
+        save_state_atomic(
+            &manager_paths(directory.path()).state,
+            &ManagerState {
+                last_known_good: Some(attempt.clone()),
+                loaded_attempt: Some(attempt),
+                ..ManagerState::default()
+            },
+        )
+        .unwrap();
+
+        let lifecycle = open_lifecycle(directory.path());
+        let status = lifecycle.status(false);
+        assert_eq!(status.bundle.state, RuntimeBundleState::Missing);
+        assert_eq!(status.bundle.ownership.state, RuntimeOwnershipState::Stale);
+        assert!(status.actions.remove.available);
+
+        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        lifecycle.remove_kernel(&supervisor).unwrap();
+
+        assert!(!directory.path().join("kernel").exists());
+        assert_eq!(lifecycle.job_status().state, LifecycleJobState::Succeeded);
+    }
+
+    #[test]
+    fn bootstrap_and_daemon_lifecycle_operations_share_one_file_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = open_lifecycle(directory.path());
+        let second = open_lifecycle(directory.path());
+        let guard = first.try_operation_lock().unwrap();
+
+        assert!(matches!(
+            second.set_load_policy(LoadPolicy::Manual),
+            Err(LifecycleOperationError::Busy)
+        ));
+
+        drop(guard);
+        second.set_load_policy(LoadPolicy::Manual).unwrap();
+    }
+
+    #[test]
+    fn running_job_exposes_and_success_retains_a_bounded_detail_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let diagnostic = format!(
+            "discarded-prefix{}actionable live tail",
+            "x".repeat(MAX_JOB_DETAIL)
+        );
+
+        lifecycle
+            .run_lifecycle_job(
+                LifecycleJobKind::BuildLocal,
+                None,
+                2,
+                |progress| {
+                    progress.update(LifecycleJobStage::BuildingContainerImage, 1);
+                    progress.detail(diagnostic.clone());
+                    let running = lifecycle.job_status();
+                    assert_eq!(running.state, LifecycleJobState::Running);
+                    assert!(running
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.ends_with("actionable live tail")));
+                    Ok(job_attempt())
+                },
+                |attempt| Some(attempt.manifest_sha256.clone()),
+            )
+            .unwrap();
+
+        let completed = lifecycle.job_status();
+        assert_eq!(completed.state, LifecycleJobState::Succeeded);
+        let detail = completed
+            .detail
+            .expect("successful jobs retain their log tail");
+        assert!(detail.len() <= MAX_JOB_DETAIL);
+        assert!(detail.ends_with("actionable live tail"));
+        assert!(!detail.contains("discarded-prefix"));
+    }
+
+    #[test]
     fn bridge_start_fails_before_controller_access_when_kernel_is_unavailable() {
         let directory = tempfile::tempdir().unwrap();
         let lifecycle = open_lifecycle(directory.path());
@@ -2494,6 +3600,133 @@ mod tests {
     }
 
     #[test]
+    fn integration_gate_requires_explicit_confirmation_in_the_installation_boot() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let boot_id = lifecycle
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_ref()
+            .unwrap()
+            .boot_id
+            .clone();
+        write_integration_state(directory.path(), &boot_id, false);
+        assert!(!lifecycle.integration_ready_for_bridge().unwrap());
+
+        write_integration_state(directory.path(), &boot_id, true);
+        assert!(lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
+    fn integration_gate_does_not_apply_to_distribution_package_layouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+
+        assert!(lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
+    fn versioned_decky_install_fails_closed_when_readiness_state_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let state = directory.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        std::os::unix::fs::symlink(
+            format!("versions/{}", "a".repeat(64)),
+            state.join("current"),
+        )
+        .unwrap();
+
+        assert!(!lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
+    fn versioned_decky_install_fails_closed_when_current_release_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let boot_id = lifecycle
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_ref()
+            .unwrap()
+            .boot_id
+            .clone();
+        write_integration_state(directory.path(), &boot_id, true);
+        fs::remove_file(directory.path().join("state/current")).unwrap();
+
+        assert!(!lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
+    fn integration_gate_fails_closed_when_a_published_integration_file_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let boot_id = lifecycle
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_ref()
+            .unwrap()
+            .boot_id
+            .clone();
+        write_integration_state(directory.path(), &boot_id, true);
+        fs::remove_file(&lifecycle.managed_integration_paths.wireplumber_rule).unwrap();
+
+        assert!(!lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
+    fn integration_gate_fails_closed_when_a_published_integration_file_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let boot_id = lifecycle
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_ref()
+            .unwrap()
+            .boot_id
+            .clone();
+        write_integration_state(directory.path(), &boot_id, true);
+        fs::write(
+            &lifecycle.managed_integration_paths.bluetooth_dropin,
+            b"# DS5Bridge managed file v1\nchanged\n",
+        )
+        .unwrap();
+
+        assert!(!lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
+    fn integration_gate_accepts_fresh_services_from_a_later_boot() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let current_boot = lifecycle
+            .platform
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .platform
+            .as_ref()
+            .unwrap()
+            .boot_id
+            .clone();
+        let earlier_boot = if current_boot == "00000000-0000-4000-8000-000000000001" {
+            "00000000-0000-4000-8000-000000000002"
+        } else {
+            "00000000-0000-4000-8000-000000000001"
+        };
+        write_integration_state(directory.path(), earlier_boot, false);
+
+        assert!(lifecycle.integration_ready_for_bridge().unwrap());
+    }
+
+    #[test]
     fn failed_kernel_job_is_retained_for_other_frontends() {
         let directory = tempfile::tempdir().unwrap();
         let lifecycle = open_lifecycle(directory.path());
@@ -2501,7 +3734,8 @@ mod tests {
             .run_lifecycle_job(
                 LifecycleJobKind::Unload,
                 Some("recorded-manifest".into()),
-                || Err::<Attempt, _>(LifecycleOperationError::NotOwned),
+                1,
+                |_| Err::<Attempt, _>(LifecycleOperationError::NotOwned),
                 |attempt| Some(attempt.manifest_sha256.clone()),
             )
             .unwrap_err();
@@ -2516,6 +3750,32 @@ mod tests {
             .detail
             .as_deref()
             .is_some_and(|detail| detail.contains("no manager-owned")));
+    }
+
+    #[test]
+    fn failed_job_detail_is_bounded_before_it_enters_the_protocol_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let oversized = PathBuf::from("x".repeat(MAX_JOB_DETAIL * 2));
+
+        let _ = lifecycle.run_lifecycle_job(
+            LifecycleJobKind::BuildLocal,
+            None,
+            1,
+            |_| {
+                Err::<Attempt, _>(LifecycleOperationError::LocalBuild(
+                    local_build::LocalBuildError::UnsafeArchive(oversized),
+                ))
+            },
+            |attempt| Some(attempt.manifest_sha256.clone()),
+        );
+
+        let detail = lifecycle
+            .job_status()
+            .detail
+            .expect("the failure detail must be retained");
+        assert!(detail.len() <= MAX_JOB_DETAIL);
+        assert!(detail.ends_with('x'));
     }
 
     #[test]

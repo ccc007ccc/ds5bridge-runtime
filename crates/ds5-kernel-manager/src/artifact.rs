@@ -1,9 +1,9 @@
 //! Bounded preparation and independent inspection of validated kernel modules.
 //!
-//! Inputs have already been selected by a signed manifest, but this layer still
-//! treats every byte as hostile. It follows no links, enforces both compressed
-//! and decompressed limits, verifies both hashes, and checks the ELF module's
-//! own metadata before a path can reach a loader.
+//! Inputs have already been selected by a policy-verified manifest, but this
+//! layer still treats every byte as hostile. It follows no links, enforces both
+//! compressed and decompressed limits, verifies both hashes, and checks the ELF
+//! module's own metadata before a path can reach a loader.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -157,6 +157,164 @@ pub fn load_cached_bundle(
     contract: &Contract,
     target: &Target,
 ) -> PreparationResult<CachedBundle> {
+    load_cached_bundle_inner(cache_directory, contract, target, true)
+}
+
+/// Validate a cache entry for schema-aware removal without assuming it belongs
+/// to the currently running kernel. Historical entries remain removable only
+/// when their own receipt still satisfies the embedded consumer contract.
+pub fn load_cached_bundle_for_cleanup(
+    cache_directory: &Path,
+    contract: &Contract,
+    content_addressed: bool,
+) -> PreparationResult<CachedBundle> {
+    require_private_directory(cache_directory)?;
+    let receipt_path = cache_directory.join(CACHE_RECEIPT_FILE);
+    let receipt_bytes = read_bounded_private_file(&receipt_path, MAX_CACHE_RECEIPT_SIZE)?;
+    let receipt: CacheReceipt = serde_json::from_slice(&receipt_bytes)
+        .map_err(Error::from)
+        .map_err(PreparationError::from)?;
+    if receipt.schema != CACHE_RECEIPT_SCHEMA {
+        return Err(PreparationError::ReceiptSchema(receipt.schema));
+    }
+    validate_receipt_bundle_for_cleanup(&receipt.bundle, contract)?;
+    if content_addressed
+        && cache_directory.file_name().and_then(|name| name.to_str())
+            != Some(receipt.bundle.manifest_sha256.as_str())
+    {
+        return Err(PreparationError::ReceiptMismatch(
+            cache_directory.to_owned(),
+        ));
+    }
+
+    load_cached_bundle_from_receipt(cache_directory, receipt)
+}
+
+fn validate_receipt_bundle_for_cleanup(
+    bundle: &ValidatedBundle,
+    contract: &Contract,
+) -> PreparationResult<()> {
+    contract.validate()?;
+    crate::require_safe_name("cache.target_id", &bundle.target_id)?;
+    crate::require_manifest_value("cache.architecture", &bundle.architecture)?;
+    crate::require_manifest_value("cache.kernel_release", &bundle.kernel_release)?;
+    crate::require_hash("cache.manifest_sha256", &bundle.manifest_sha256)?;
+    if bundle.bundle_name != contract.bundle.name {
+        return Err(Error::BundleName {
+            expected: contract.bundle.name.clone(),
+            actual: bundle.bundle_name.clone(),
+        }
+        .into());
+    }
+    if bundle.modules.len() != contract.bundle.modules.len() {
+        return Err(Error::ModuleSet.into());
+    }
+
+    let mut names = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let mut total = 0u64;
+    for module in &bundle.modules {
+        let expected = contract
+            .bundle
+            .modules
+            .iter()
+            .find(|expected| expected.name == module.name)
+            .ok_or(Error::ModuleSet)?;
+        if !names.insert(module.name.as_str()) {
+            return Err(Error::ModuleSet.into());
+        }
+        crate::require_safe_name("cache.module.name", &module.name)?;
+        crate::require_safe_name("cache.module.role", &module.role)?;
+        crate::require_safe_name("cache.module.file", &module.file)?;
+        crate::require_safe_name("cache.module.uncompressed_file", &module.uncompressed_file)?;
+        if module.version.is_empty() || module.vermagic.is_empty() {
+            return Err(Error::EmptyModuleVersion(module.name.clone()).into());
+        }
+        if module.file != expected.artifact_file {
+            return Err(Error::ArtifactFile {
+                module: module.name.clone(),
+                expected: expected.artifact_file.clone(),
+                actual: module.file.clone(),
+            }
+            .into());
+        }
+        if module.uncompressed_file != expected.uncompressed_artifact_file {
+            return Err(Error::UncompressedArtifactFile {
+                module: module.name.clone(),
+                expected: expected.uncompressed_artifact_file.clone(),
+                actual: module.uncompressed_file.clone(),
+            }
+            .into());
+        }
+        if module.size == 0
+            || module.size > MAX_COMPRESSED_MODULE_SIZE
+            || module.uncompressed_size == 0
+            || module.uncompressed_size > MAX_UNCOMPRESSED_MODULE_SIZE
+        {
+            return Err(Error::ArtifactTooLarge {
+                module: module.name.clone(),
+                kind: "cleanup",
+                actual: module.size.max(module.uncompressed_size),
+                limit: MAX_UNCOMPRESSED_MODULE_SIZE,
+            }
+            .into());
+        }
+        crate::require_hash("cache.module.compressed_sha256", &module.compressed_sha256)?;
+        crate::require_hash(
+            "cache.module.uncompressed_sha256",
+            &module.uncompressed_sha256,
+        )?;
+        if let Some(upstream_commit) = module.upstream_commit.as_deref() {
+            if !crate::is_lower_hex(upstream_commit, 40) {
+                return Err(Error::InvalidHex {
+                    field: "cache.module.upstream_commit",
+                    value: upstream_commit.to_owned(),
+                }
+                .into());
+            }
+        }
+        let mut dependencies = BTreeSet::new();
+        for dependency in &module.kernel_dependencies {
+            crate::require_safe_name("cache.module.kernel_dependencies", dependency)?;
+            if !dependencies.insert(dependency.as_str()) {
+                return Err(Error::ModuleSet.into());
+            }
+        }
+        if !files.insert(module.file.as_str())
+            || !files.insert(module.uncompressed_file.as_str())
+            || module.uncompressed_file == CACHE_RECEIPT_FILE
+        {
+            return Err(Error::ModuleSet.into());
+        }
+        total = total
+            .checked_add(module.uncompressed_size)
+            .ok_or(Error::ArtifactTooLarge {
+                module: module.name.clone(),
+                kind: "uncompressed bundle",
+                actual: u64::MAX,
+                limit: MAX_BUNDLE_UNCOMPRESSED_SIZE,
+            })?;
+    }
+    if names
+        != contract
+            .bundle
+            .modules
+            .iter()
+            .map(|module| module.name.as_str())
+            .collect()
+        || total > MAX_BUNDLE_UNCOMPRESSED_SIZE
+    {
+        return Err(Error::ModuleSet.into());
+    }
+    Ok(())
+}
+
+fn load_cached_bundle_inner(
+    cache_directory: &Path,
+    contract: &Contract,
+    target: &Target,
+    content_addressed: bool,
+) -> PreparationResult<CachedBundle> {
     require_private_directory(cache_directory)?;
     let receipt_path = cache_directory.join(CACHE_RECEIPT_FILE);
     let receipt_bytes = read_bounded_private_file(&receipt_path, MAX_CACHE_RECEIPT_SIZE)?;
@@ -167,14 +325,22 @@ pub fn load_cached_bundle(
         return Err(PreparationError::ReceiptSchema(receipt.schema));
     }
     validate_receipt_bundle(&receipt.bundle, contract, target)?;
-    if cache_directory.file_name().and_then(|name| name.to_str())
-        != Some(receipt.bundle.manifest_sha256.as_str())
+    if content_addressed
+        && cache_directory.file_name().and_then(|name| name.to_str())
+            != Some(receipt.bundle.manifest_sha256.as_str())
     {
         return Err(PreparationError::ReceiptMismatch(
             cache_directory.to_owned(),
         ));
     }
 
+    load_cached_bundle_from_receipt(cache_directory, receipt)
+}
+
+fn load_cached_bundle_from_receipt(
+    cache_directory: &Path,
+    receipt: CacheReceipt,
+) -> PreparationResult<CachedBundle> {
     let mut expected_entries: BTreeSet<_> = receipt
         .bundle
         .modules

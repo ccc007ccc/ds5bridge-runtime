@@ -111,6 +111,24 @@ export class BridgeClient {
     this.transport = null;
   }
 
+  /**
+   * Retry immediately after an explicit service recovery.
+   *
+   * Normal failures keep the battery-friendly backoff above.  An install or a
+   * user-confirmed service start is different: the UI has fresh evidence that
+   * the daemon should exist, so leaving the user behind a stale ten-second
+   * timer only makes a successful action look unsuccessful.
+   */
+  reconnectNow(): void {
+    if (this.closed || this.transport !== null) return;
+    if (this.timer !== null) {
+      this.clearTimer(this.timer);
+      this.timer = null;
+    }
+    this.attempt = 0;
+    void this.open();
+  }
+
   async request<T>(method: string, params?: unknown): Promise<T> {
     const transport = this.transport;
     if (!transport) throw new Error("not connected");
@@ -141,6 +159,10 @@ export class BridgeClient {
 
   getStatus(): Promise<Status> {
     return this.request<Status>("status");
+  }
+
+  refreshPlatform(): Promise<Status> {
+    return this.request<Status>("system.refresh_platform");
   }
 
   refreshSystem(): Promise<Status> {

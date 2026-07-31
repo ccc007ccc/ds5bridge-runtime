@@ -12,12 +12,14 @@ here, not in a second competing document.
 | [Architecture](ARCHITECTURE.md) | Repository, process, data, trust and ownership boundaries |
 | [Bluetooth protocol](PROTOCOL.md) | Private report framing, pacing, CRC and audio transport |
 | [Native USB baseline](NATIVE_USB_BASELINE.md) | Measured wired DualSense identity and descriptors |
-| [Installation](INSTALLATION.md) | Decky and ordinary Linux install, activation, remove and purge |
+| [Installation](INSTALLATION.md) | Decky and ordinary Linux install, startup, remove and purge |
+| [SteamOS Decky UI](UI_DESIGN.md) | Page ownership, operation semantics, module lifecycle and progress |
 | [Development](DEVELOPMENT.md) | SteamOS-safe build, test and diagnostic workflow |
 | [Releases](RELEASES.md) | Download names, checksums, provenance and release scope |
 | [Roadmap](ROADMAP.md) | Verified state and remaining acceptance gates |
 
-Kernel-module implementation, exact-target builders and signing operations are
-documented in the separate
+Kernel-module implementation, current-kernel local-build plans, exact-target
+qualification and optional metadata-signing operations are documented in the
+separate
 [`ds5bridge-kernel`](https://github.com/ccc007ccc/ds5bridge-kernel)
 repository.

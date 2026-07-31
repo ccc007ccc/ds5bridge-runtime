@@ -3,12 +3,13 @@
 The panel cannot choose a command, URL or path.  This module knows one packaged
 payload and one system layout, validates every byte before mutation, installs a
 root-owned immutable version, then publishes fixed systemd/WirePlumber files.
-It deliberately enables the service for the next boot without starting or
-restarting Bluetooth, the bridge daemon, or any kernel module. A separate
-confirmed removal transaction deletes only those fixed system files and retains
-the versioned userspace, settings and kernel manager state. An independently
-confirmed purge validates every supported retained-state schema before deleting
-individual planned entries.
+Installation starts only the management daemon; it does not restart Bluetooth,
+refresh WirePlumber or load a kernel module.  After the verified kernel bundle
+is loaded, a separate confirmed completion step refreshes WirePlumber and
+Bluetooth so both integrations take effect together.  A separate confirmed
+removal transaction deletes only the fixed system files and retains versioned
+userspace, settings and kernel-manager state.  An independently confirmed purge
+validates every supported retained-state schema before deleting planned entries.
 """
 
 from __future__ import annotations
@@ -34,16 +35,24 @@ from . import purge as state_purge
 
 
 MANIFEST_SCHEMA = 1
+BOOTSTRAP_STATUS_SCHEMA = 2
+INTEGRATION_ACTIVATION_SCHEMA = 1
+INTEGRATION_READINESS_SCHEMA = 1
 PRODUCT = "ds5bridge"
 MANAGED_MARKER = b"# DS5Bridge managed file v1\n"
 PACKAGE_FILE_MODE = 0o755
 MAX_MANIFEST_SIZE = 64 * 1024
 MAX_MANAGED_FILE_SIZE = 256 * 1024
+MAX_ACTIVATION_STATE_SIZE = 4 * 1024
 ACTIVATION_TIMEOUT_SECONDS = 10.0
 ACTIVATION_POLL_SECONDS = 0.05
 RELEASE_RE = re.compile(r"[0-9a-f]{64}")
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
+BOOT_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,26 @@ class PayloadManifest:
 
 
 @dataclass(frozen=True)
+class ServiceInstances:
+    bluetooth: str | None
+    wireplumber: str | None
+
+
+@dataclass(frozen=True)
+class IntegrationActivation:
+    release_id: str
+    boot_id: str
+    bluetooth: str | None
+    wireplumber: str | None
+
+
+@dataclass(frozen=True)
+class IntegrationReadiness:
+    release_id: str
+    ready: bool
+
+
+@dataclass(frozen=True)
 class Layout:
     package_root: Path
     state_parent: Path = Path("/var/lib")
@@ -108,6 +137,8 @@ class Layout:
     internal_audio_rule: Path = Path(
         "/run/udev/rules.d/61-ds5bridge-internal-audio.rules"
     )
+    boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id")
+    desktop_uid: int | None = None
 
     @property
     def state_root(self) -> Path:
@@ -149,15 +180,27 @@ class Layout:
     def wireplumber_rule(self) -> Path:
         return self.wireplumber_dir / "90-ds5bridge-usb-audio.conf"
 
+    @property
+    def integration_activation(self) -> Path:
+        return self.state_root / "integration-activation.json"
+
+    @property
+    def integration_readiness(self) -> Path:
+        return self.state_root / "integration-readiness.json"
+
 
 class SystemRunner(Protocol):
     def daemon_reload(self) -> None: ...
 
-    def activate(self) -> None: ...
-
     def stop_daemon(self) -> None: ...
 
     def start_daemon(self) -> None: ...
+
+    def daemon_running(self, socket_path: Path) -> bool: ...
+
+    def service_instances(self, desktop_uid: int) -> ServiceInstances: ...
+
+    def restart_wireplumber(self, desktop_uid: int) -> None: ...
 
     def restart_bluetooth(self) -> None: ...
 
@@ -188,7 +231,9 @@ class SystemctlRunner:
             return resolved
         raise BootstrapError("no trusted systemctl executable is available")
 
-    def _run(self, arguments: list[str], action: str, timeout: int) -> None:
+    def _execute(
+        self, arguments: list[str], action: str, timeout: int
+    ) -> subprocess.CompletedProcess[bytes]:
         try:
             completed = subprocess.run(
                 [str(self.systemctl), *arguments],
@@ -207,22 +252,68 @@ class SystemctlRunner:
             raise BootstrapError(
                 f"systemctl {action} failed ({completed.returncode}): {detail}"
             )
+        return completed
+
+    def _run(self, arguments: list[str], action: str, timeout: int) -> None:
+        self._execute(arguments, action, timeout)
+
+    def _invocation_id(self, arguments: list[str], unit: str) -> str | None:
+        completed = self._execute(
+            [
+                *arguments,
+                "show",
+                "--property=ActiveState",
+                "--property=InvocationID",
+                unit,
+            ],
+            f"inspect {unit}",
+            10,
+        )
+        fields: dict[str, str] = {}
+        for raw_line in completed.stdout.decode("utf-8", "strict").splitlines():
+            name, separator, value = raw_line.partition("=")
+            if not separator or name in fields:
+                raise BootstrapError(f"systemctl returned invalid state for {unit}")
+            fields[name] = value
+        if set(fields) != {"ActiveState", "InvocationID"}:
+            raise BootstrapError(f"systemctl returned incomplete state for {unit}")
+        if fields["ActiveState"] not in {"active", "activating", "reloading"}:
+            return None
+        invocation_id = fields["InvocationID"]
+        if INVOCATION_ID_RE.fullmatch(invocation_id) is None:
+            raise BootstrapError(f"systemctl returned an invalid invocation ID for {unit}")
+        return invocation_id
 
     def daemon_reload(self) -> None:
         self._run(["daemon-reload"], "daemon-reload", 15)
-
-    def activate(self) -> None:
-        self._run(
-            ["restart", "bluetooth.service", "ds5bridge.service"],
-            "restart bluetooth.service ds5bridge.service",
-            60,
-        )
 
     def stop_daemon(self) -> None:
         self._run(["stop", "ds5bridge.service"], "stop ds5bridge.service", 60)
 
     def start_daemon(self) -> None:
         self._run(["start", "ds5bridge.service"], "start ds5bridge.service", 60)
+
+    def daemon_running(self, socket_path: Path) -> bool:
+        return _daemon_accepting(socket_path)
+
+    def service_instances(self, desktop_uid: int) -> ServiceInstances:
+        user = [f"--machine={desktop_uid}@.host", "--user"]
+        return ServiceInstances(
+            bluetooth=self._invocation_id([], "bluetooth.service"),
+            wireplumber=self._invocation_id(user, "wireplumber.service"),
+        )
+
+    def restart_wireplumber(self, desktop_uid: int) -> None:
+        self._run(
+            [
+                f"--machine={desktop_uid}@.host",
+                "--user",
+                "restart",
+                "wireplumber.service",
+            ],
+            "restart the desktop WirePlumber service",
+            60,
+        )
 
     def restart_bluetooth(self) -> None:
         self._run(["restart", "bluetooth.service"], "restart bluetooth.service", 60)
@@ -285,19 +376,98 @@ def _release_id(version: str, architecture: str, files: tuple[ManifestFile, ...]
     return digest.hexdigest()
 
 
-def _json_without_duplicate_keys(contents: bytes) -> object:
+def _json_without_duplicate_keys(
+    contents: bytes, description: str = "payload manifest"
+) -> object:
     def object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
         for key, value in pairs:
             if key in result:
-                raise BootstrapError(f"duplicate JSON field {key}")
+                raise BootstrapError(f"duplicate {description} JSON field {key}")
             result[key] = value
         return result
 
     try:
         return json.loads(contents, object_pairs_hook=object_pairs)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise BootstrapError(f"invalid payload manifest JSON: {error}") from error
+        raise BootstrapError(f"invalid {description} JSON: {error}") from error
+
+
+def _optional_invocation_id(value: object, description: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or INVOCATION_ID_RE.fullmatch(value) is None:
+        raise BootstrapError(f"integration activation has an invalid {description}")
+    return value
+
+
+def _parse_integration_activation(contents: bytes) -> IntegrationActivation:
+    value = _json_without_duplicate_keys(contents, "integration activation")
+    if not isinstance(value, dict) or set(value) != {
+        "schema",
+        "release_id",
+        "boot_id",
+        "bluetooth_invocation_id",
+        "wireplumber_invocation_id",
+    }:
+        raise BootstrapError("integration activation has missing or unknown fields")
+    if type(value["schema"]) is not int or value["schema"] != INTEGRATION_ACTIVATION_SCHEMA:
+        raise BootstrapError("integration activation schema is unsupported")
+    release_id = value["release_id"]
+    boot_id = value["boot_id"]
+    if not isinstance(release_id, str) or RELEASE_RE.fullmatch(release_id) is None:
+        raise BootstrapError("integration activation release is invalid")
+    if not isinstance(boot_id, str) or BOOT_ID_RE.fullmatch(boot_id) is None:
+        raise BootstrapError("integration activation boot ID is invalid")
+    return IntegrationActivation(
+        release_id=release_id,
+        boot_id=boot_id,
+        bluetooth=_optional_invocation_id(
+            value["bluetooth_invocation_id"], "Bluetooth invocation ID"
+        ),
+        wireplumber=_optional_invocation_id(
+            value["wireplumber_invocation_id"], "WirePlumber invocation ID"
+        ),
+    )
+
+
+def _integration_activation_bytes(value: IntegrationActivation) -> bytes:
+    document = {
+        "schema": INTEGRATION_ACTIVATION_SCHEMA,
+        "release_id": value.release_id,
+        "boot_id": value.boot_id,
+        "bluetooth_invocation_id": value.bluetooth,
+        "wireplumber_invocation_id": value.wireplumber,
+    }
+    return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _parse_integration_readiness(contents: bytes) -> IntegrationReadiness:
+    value = _json_without_duplicate_keys(contents, "integration readiness")
+    if not isinstance(value, dict) or set(value) != {
+        "schema",
+        "release_id",
+        "ready",
+    }:
+        raise BootstrapError("integration readiness has missing or unknown fields")
+    if type(value["schema"]) is not int or value["schema"] != INTEGRATION_READINESS_SCHEMA:
+        raise BootstrapError("integration readiness schema is unsupported")
+    release_id = value["release_id"]
+    ready = value["ready"]
+    if not isinstance(release_id, str) or RELEASE_RE.fullmatch(release_id) is None:
+        raise BootstrapError("integration readiness release is invalid")
+    if type(ready) is not bool:
+        raise BootstrapError("integration readiness flag is invalid")
+    return IntegrationReadiness(release_id=release_id, ready=ready)
+
+
+def _integration_readiness_bytes(value: IntegrationReadiness) -> bytes:
+    document = {
+        "schema": INTEGRATION_READINESS_SCHEMA,
+        "release_id": value.release_id,
+        "ready": value.ready,
+    }
+    return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def _parse_manifest(contents: bytes, host_architecture: str) -> PayloadManifest:
@@ -685,6 +855,110 @@ def _read_regular_file(path: Path, owner: int, mode: int, maximum: int) -> bytes
         os.close(fd)
 
 
+def _snapshot_owned_file(
+    path: Path, owner: int, mode: int, maximum: int
+) -> _FileSnapshot:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return _FileSnapshot(path, False, mode=mode)
+    return _FileSnapshot(
+        path,
+        True,
+        _read_regular_file(path, owner, mode, maximum),
+        mode,
+    )
+
+
+def _restore_owned_file(
+    snapshot: _FileSnapshot,
+    replacement: bytes,
+    owner: int,
+    maximum: int,
+) -> None:
+    try:
+        snapshot.path.lstat()
+    except FileNotFoundError:
+        current = None
+    else:
+        current = _read_regular_file(
+            snapshot.path, owner, snapshot.mode, maximum
+        )
+    if current is not None and current != replacement:
+        raise BootstrapError(f"refusing to replace changed file {snapshot.path}")
+    if snapshot.existed:
+        _atomic_write(snapshot.path, snapshot.contents, snapshot.mode)
+    elif current is not None:
+        snapshot.path.unlink()
+        _fsync_directory(snapshot.path.parent)
+
+
+def _read_boot_id(path: Path, owner: int) -> str:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        raise BootstrapError(f"cannot read the current boot ID: {error}") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != owner
+            or metadata.st_mode & 0o222
+        ):
+            raise BootstrapError("the current boot ID has unsafe metadata")
+        try:
+            boot_id = _read_fd(descriptor, 128).decode("ascii").strip()
+        except UnicodeDecodeError as error:
+            raise BootstrapError("the current boot ID is not ASCII") from error
+    finally:
+        os.close(descriptor)
+    if BOOT_ID_RE.fullmatch(boot_id) is None:
+        raise BootstrapError("the current boot ID is invalid")
+    return boot_id
+
+
+def _integration_services_refreshed(
+    activation: IntegrationActivation | None,
+    release_id: str,
+    boot_id: str,
+    services: ServiceInstances,
+) -> bool:
+    if (
+        activation is None
+        or activation.release_id != release_id
+        or services.bluetooth is None
+        or services.wireplumber is None
+    ):
+        return False
+    if activation.boot_id != boot_id:
+        return True
+    return (
+        services.bluetooth != activation.bluetooth
+        and services.wireplumber != activation.wireplumber
+    )
+
+
+def _integration_is_active(
+    activation: IntegrationActivation | None,
+    readiness: IntegrationReadiness | None,
+    release_id: str,
+    boot_id: str,
+    services: ServiceInstances,
+) -> bool:
+    if (
+        readiness is None
+        or readiness.release_id != release_id
+        or not _integration_services_refreshed(
+            activation, release_id, boot_id, services
+        )
+    ):
+        return False
+    # A later boot necessarily created fresh BlueZ and WirePlumber instances
+    # from the published files.  In the installation boot, only the explicit
+    # completion transaction may assert that both services were refreshed.
+    return readiness.ready or activation is not None and activation.boot_id != boot_id
+
+
 def _snapshot_managed_file(path: Path, owner: int, mode: int) -> _FileSnapshot:
     try:
         path.lstat()
@@ -817,6 +1091,76 @@ def _path_present(path: Path) -> bool:
         return False
 
 
+def _validated_desktop_uid(layout: Layout, owner: int) -> int:
+    if layout.desktop_uid is not None:
+        if (
+            type(layout.desktop_uid) is not int
+            or not 0 < layout.desktop_uid <= 0xFFFFFFFF
+        ):
+            raise BootstrapError("the configured desktop uid is invalid")
+        return layout.desktop_uid
+
+    plugins = layout.package_root.parent
+    homebrew = plugins.parent
+    home = homebrew.parent
+    if plugins.name != "plugins" or homebrew.name != "homebrew":
+        raise BootstrapError("the Decky plugin is outside the supported homebrew layout")
+    try:
+        homebrew_metadata = homebrew.lstat()
+        home_metadata = home.lstat()
+    except OSError as error:
+        raise BootstrapError(f"cannot inspect the Decky desktop user: {error}") from error
+    desktop_uid = homebrew_metadata.st_uid
+    if (
+        desktop_uid == owner
+        or desktop_uid <= 0
+        or not stat.S_ISDIR(homebrew_metadata.st_mode)
+        or stat.S_ISLNK(homebrew_metadata.st_mode)
+        or homebrew_metadata.st_mode & 0o022
+        or not stat.S_ISDIR(home_metadata.st_mode)
+        or stat.S_ISLNK(home_metadata.st_mode)
+        or home_metadata.st_uid != desktop_uid
+        or home_metadata.st_mode & 0o022
+    ):
+        raise BootstrapError("the Decky desktop user layout is unsafe")
+    runtime = Path("/run/user") / str(desktop_uid)
+    try:
+        runtime_metadata = runtime.lstat()
+    except OSError as error:
+        raise BootstrapError(
+            f"the Decky desktop user manager is unavailable: {error}"
+        ) from error
+    if (
+        not stat.S_ISDIR(runtime_metadata.st_mode)
+        or stat.S_ISLNK(runtime_metadata.st_mode)
+        or runtime_metadata.st_uid != desktop_uid
+        or runtime_metadata.st_mode & 0o022
+    ):
+        raise BootstrapError("the Decky desktop runtime directory is unsafe")
+    return desktop_uid
+
+
+def _module_runtime_ready(layout: Layout, owner: int, boot_id: str) -> bool:
+    try:
+        loaded = state_purge.inspect_loaded_attempt(layout.state_root, owner)
+    except state_purge.PurgeError as error:
+        raise BootstrapError(f"kernel ownership state is invalid: {error}") from error
+    if (
+        loaded is None
+        or loaded["boot_id"] != boot_id
+        or loaded["kernel_release"] != platform.release()
+    ):
+        return False
+    required = (
+        layout.module_root / "ds5bridge_gadget",
+        layout.module_root / "ds5bridge_vhci",
+        layout.project_udc,
+        layout.project_uac_state,
+        layout.project_uac_device,
+    )
+    return all(_path_present(path) for path in required)
+
+
 def _runtime_residue(layout: Layout) -> tuple[str, ...]:
     paths = (
         layout.module_root / "ds5bridge_gadget",
@@ -893,6 +1237,63 @@ class Bootstrap:
     def _runner(self) -> SystemRunner:
         return self.runner or SystemctlRunner(self.owner)
 
+    def _desktop_uid(self) -> int:
+        return _validated_desktop_uid(self.layout, self.owner)
+
+    def _boot_id(self) -> str:
+        return _read_boot_id(self.layout.boot_id_path, self.owner)
+
+    def _activation_snapshot(self) -> tuple[_FileSnapshot, IntegrationActivation | None]:
+        snapshot = _snapshot_owned_file(
+            self.layout.integration_activation,
+            self.owner,
+            0o600,
+            MAX_ACTIVATION_STATE_SIZE,
+        )
+        activation = (
+            _parse_integration_activation(snapshot.contents)
+            if snapshot.existed
+            else None
+        )
+        return snapshot, activation
+
+    def _readiness_snapshot(self) -> tuple[_FileSnapshot, IntegrationReadiness | None]:
+        snapshot = _snapshot_owned_file(
+            self.layout.integration_readiness,
+            self.owner,
+            0o600,
+            MAX_ACTIVATION_STATE_SIZE,
+        )
+        readiness = (
+            _parse_integration_readiness(snapshot.contents)
+            if snapshot.existed
+            else None
+        )
+        return snapshot, readiness
+
+    def _new_activation(
+        self,
+        release_id: str,
+        runner: SystemRunner,
+        desktop_uid: int,
+    ) -> IntegrationActivation:
+        services = runner.service_instances(desktop_uid)
+        return IntegrationActivation(
+            release_id=release_id,
+            boot_id=self._boot_id(),
+            bluetooth=services.bluetooth,
+            wireplumber=services.wireplumber,
+        )
+
+    def _wait_for_daemon(
+        self, runner: SystemRunner, expected: bool, failure: str
+    ) -> None:
+        deadline = time.monotonic() + ACTIVATION_TIMEOUT_SECONDS
+        while runner.daemon_running(self.layout.runtime_socket) != expected:
+            if time.monotonic() >= deadline:
+                raise BootstrapError(failure)
+            time.sleep(ACTIVATION_POLL_SECONDS)
+
     def _open_installed(self, release_id: str) -> _Payload:
         if RELEASE_RE.fullmatch(release_id) is None:
             raise BootstrapError("installed release id is unsafe")
@@ -967,10 +1368,27 @@ class Bootstrap:
         )
         return enabled.existed
 
-    def _status_with_payload(self, packaged: PayloadManifest) -> dict[str, object]:
+    def _status_with_payload(
+        self,
+        packaged: PayloadManifest,
+        runner: SystemRunner | None = None,
+    ) -> dict[str, object]:
+        runner = runner or self._runner()
         current = self._current_release()
         configured = current is not None and self._stable_files_match(current)
-        daemon_running = _daemon_accepting(self.layout.runtime_socket)
+        daemon_running = runner.daemon_running(self.layout.runtime_socket)
+        integration_active = False
+        if configured and current is not None:
+            _snapshot, activation = self._activation_snapshot()
+            _readiness_snapshot, readiness = self._readiness_snapshot()
+            desktop_uid = self._desktop_uid()
+            integration_active = _integration_is_active(
+                activation,
+                readiness,
+                current,
+                self._boot_id(),
+                runner.service_instances(desktop_uid),
+            )
         runtime_residue = _runtime_residue(self.layout)
         integration_residue = _integration_residue(self.layout)
         retained_state = _path_present(self.layout.state_root)
@@ -1001,7 +1419,7 @@ class Bootstrap:
             purge_blocked_reason = None
 
         result: dict[str, object] = {
-            "schema": 1,
+            "schema": BOOTSTRAP_STATUS_SCHEMA,
             "package_version": packaged.version,
             "package_release": packaged.release_id,
             "architecture": packaged.architecture,
@@ -1010,7 +1428,10 @@ class Bootstrap:
             "update_available": current is not None and current != packaged.release_id,
             "service_enabled": configured,
             "daemon_running": daemon_running,
-            "activation_required": configured and not daemon_running,
+            "daemon_start_required": configured and not daemon_running,
+            "integration_active": integration_active,
+            "integration_activation_required": configured and not integration_active,
+            "setup_completed": integration_active,
             "remove_available": configured and not runtime_residue,
             "remove_blocked_reason": (
                 "runtime_not_empty"
@@ -1032,8 +1453,8 @@ class Bootstrap:
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
             return self._status_with_payload(payload.manifest)
 
-    def activate(self) -> dict[str, object]:
-        """Explicitly restart Bluetooth and the installed daemon together."""
+    def start(self) -> dict[str, object]:
+        """Start only the installed management daemon."""
 
         if self.require_root and os.geteuid() != 0:
             raise BootstrapError("the Decky bootstrap requires root")
@@ -1052,24 +1473,122 @@ class Bootstrap:
                         "the DS5Bridge system installation is incomplete or disabled"
                     )
                 self._check_foreign_bluetooth_preload()
-                self._runner().activate()
+                runner = self._runner()
+                changed = False
+                if not runner.daemon_running(self.layout.runtime_socket):
+                    runner.start_daemon()
+                    self._wait_for_daemon(
+                        runner,
+                        True,
+                        "the daemon did not publish its control socket after starting",
+                    )
+                    changed = True
 
+                result = self._status_with_payload(payload.manifest, runner)
+                result.update(
+                    {
+                        "started": True,
+                        "changed": changed,
+                    }
+                )
+                return result
+            finally:
+                os.close(lock_fd)
+
+    def complete_setup(self) -> dict[str, object]:
+        """Refresh desktop audio policy and Bluetooth after modules are ready."""
+
+        if self.require_root and os.geteuid() != 0:
+            raise BootstrapError("the Decky bootstrap requires root")
+
+        with _open_payload(self.layout, self.owner, self.architecture) as payload:
+            try:
+                self.layout.state_root.lstat()
+            except FileNotFoundError as error:
+                raise BootstrapError("the DS5Bridge system service is not installed") from error
+            _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
+            desktop_uid = self._desktop_uid()
+            lock_fd = self._install_lock()
+            try:
+                current = self._current_release()
+                if current is None or not self._stable_files_match(current):
+                    raise BootstrapError(
+                        "the DS5Bridge system installation is incomplete or disabled"
+                    )
+                self._check_foreign_bluetooth_preload()
+                runner = self._runner()
+                if not runner.daemon_running(self.layout.runtime_socket):
+                    raise BootstrapError("restore DS5Bridge before completing setup")
+                boot_id = self._boot_id()
+                if not _module_runtime_ready(self.layout, self.owner, boot_id):
+                    raise BootstrapError(
+                        "load the verified DS5Bridge kernel modules before completing setup"
+                    )
+
+                _snapshot, activation = self._activation_snapshot()
+                _readiness_snapshot, readiness = self._readiness_snapshot()
+                if activation is None or activation.release_id != current:
+                    activation = self._new_activation(current, runner, desktop_uid)
+                    _atomic_write(
+                        self.layout.integration_activation,
+                        _integration_activation_bytes(activation),
+                        0o600,
+                    )
+                    readiness = None
+
+                if readiness is None or readiness.release_id != current:
+                    readiness = IntegrationReadiness(current, False)
+                    _atomic_write(
+                        self.layout.integration_readiness,
+                        _integration_readiness_bytes(readiness),
+                        0o600,
+                    )
+
+                services = runner.service_instances(desktop_uid)
+                if _integration_is_active(
+                    activation, readiness, current, boot_id, services
+                ):
+                    result = self._status_with_payload(payload.manifest, runner)
+                    result.update({"setup_completed": True, "changed": False})
+                    return result
+
+                if _integration_services_refreshed(
+                    activation, current, boot_id, services
+                ):
+                    _atomic_write(
+                        self.layout.integration_readiness,
+                        _integration_readiness_bytes(
+                            IntegrationReadiness(current, True)
+                        ),
+                        0o600,
+                    )
+                    result = self._status_with_payload(payload.manifest, runner)
+                    result.update({"setup_completed": True, "changed": True})
+                    return result
+
+                runner.restart_wireplumber(desktop_uid)
+                runner.restart_bluetooth()
                 deadline = time.monotonic() + ACTIVATION_TIMEOUT_SECONDS
-                while not _daemon_accepting(self.layout.runtime_socket):
+                while True:
+                    services = runner.service_instances(desktop_uid)
+                    if _integration_services_refreshed(
+                        activation, current, boot_id, services
+                    ):
+                        break
                     if time.monotonic() >= deadline:
                         raise BootstrapError(
-                            "activation completed but the daemon did not publish its control socket"
+                            "setup services restarted but their new instances could not be verified"
                         )
                     time.sleep(ACTIVATION_POLL_SECONDS)
 
-                result = self._status_with_payload(payload.manifest)
-                result.update(
-                    {
-                        "activated": True,
-                        "activation_required": False,
-                        "activation_reason": "services_restarted",
-                    }
+                _atomic_write(
+                    self.layout.integration_readiness,
+                    _integration_readiness_bytes(IntegrationReadiness(current, True)),
+                    0o600,
                 )
+
+                result = self._status_with_payload(payload.manifest, runner)
+                result.update({"setup_completed": True, "changed": True})
                 return result
             finally:
                 os.close(lock_fd)
@@ -1086,6 +1605,7 @@ class Bootstrap:
             except FileNotFoundError as error:
                 raise BootstrapError("the DS5Bridge system service is not installed") from error
             _validate_safe_directory(self.layout.state_root, self.owner, 0o755)
+            desktop_uid = self._desktop_uid()
             lock_fd = self._install_lock()
             try:
                 current = self._current_release()
@@ -1110,19 +1630,17 @@ class Bootstrap:
                     self.owner,
                 )
                 runner = self._runner()
-                daemon_was_running = _daemon_accepting(self.layout.runtime_socket)
+                daemon_was_running = runner.daemon_running(self.layout.runtime_socket)
                 daemon_stopped = False
                 mutated = False
-                bluetooth_touched = False
+                services_touched = False
                 try:
                     runner.stop_daemon()
-                    deadline = time.monotonic() + ACTIVATION_TIMEOUT_SECONDS
-                    while _daemon_accepting(self.layout.runtime_socket):
-                        if time.monotonic() >= deadline:
-                            raise BootstrapError(
-                                "the daemon did not stop before the removal timeout"
-                            )
-                        time.sleep(ACTIVATION_POLL_SECONDS)
+                    self._wait_for_daemon(
+                        runner,
+                        False,
+                        "the daemon did not stop before the removal timeout",
+                    )
                     daemon_stopped = True
 
                     residue = _runtime_residue(self.layout)
@@ -1142,7 +1660,8 @@ class Bootstrap:
                     for snapshot in snapshots:
                         _remove_managed_snapshot(snapshot, self.owner)
                     runner.daemon_reload()
-                    bluetooth_touched = True
+                    services_touched = True
+                    runner.restart_wireplumber(desktop_uid)
                     runner.restart_bluetooth()
                 except Exception as primary:
                     failures: list[str] = []
@@ -1162,11 +1681,12 @@ class Bootstrap:
                             runner.daemon_reload()
                         except Exception as error:
                             failures.append(f"reload restored systemd state: {error}")
-                    if bluetooth_touched:
+                    if services_touched:
                         try:
+                            runner.restart_wireplumber(desktop_uid)
                             runner.restart_bluetooth()
                         except Exception as error:
-                            failures.append(f"restart restored Bluetooth service: {error}")
+                            failures.append(f"restart restored integration services: {error}")
                     if daemon_stopped and daemon_was_running:
                         try:
                             runner.start_daemon()
@@ -1181,13 +1701,11 @@ class Bootstrap:
                         f"bootstrap removal failed: {primary}{detail}"
                     ) from primary
 
-                result = self._status_with_payload(payload.manifest)
+                result = self._status_with_payload(payload.manifest, runner)
                 result.update(
                     {
                         "removed": True,
                         "retained_state": True,
-                        "activation_required": False,
-                        "activation_reason": "system_integration_removed",
                     }
                 )
                 return result
@@ -1214,7 +1732,8 @@ class Bootstrap:
                         "remove DS5Bridge system integration before purge: "
                         + ", ".join(integration)
                     )
-                if _daemon_accepting(self.layout.runtime_socket):
+                runner = self._runner()
+                if runner.daemon_running(self.layout.runtime_socket):
                     raise BootstrapError("stop the DS5Bridge daemon before purge")
                 residue = _runtime_residue(self.layout)
                 if residue:
@@ -1234,15 +1753,13 @@ class Bootstrap:
                 except state_purge.PurgeError as error:
                     raise BootstrapError(f"retained-state purge refused: {error}") from error
 
-                result = self._status_with_payload(payload.manifest)
+                result = self._status_with_payload(payload.manifest, runner)
                 result.update(
                     {
                         "purged": True,
                         "retained_state": False,
                         "retained_data": [],
                         "purged_data": list(removed_categories),
-                        "activation_required": False,
-                        "activation_reason": "retained_state_purged",
                     }
                 )
                 return result
@@ -1281,7 +1798,9 @@ class Bootstrap:
             return fd
         except BlockingIOError as error:
             os.close(fd)
-            raise BootstrapError("another bootstrap operation is running") from error
+            raise BootstrapError(
+                "another DS5Bridge lifecycle or bootstrap operation is running"
+            ) from error
         except Exception:
             os.close(fd)
             raise
@@ -1401,26 +1920,48 @@ class Bootstrap:
             raise BootstrapError("the Decky bootstrap requires root")
 
         with _open_payload(self.layout, self.owner, self.architecture) as payload:
+            desktop_uid = self._desktop_uid()
+            runner = self._runner()
             self._prepare_directories()
             lock_fd = self._install_lock()
             try:
                 old_current = self._current_release()
-                if (
-                    _socket_exists(self.layout.runtime_socket)
-                    and old_current != payload.manifest.release_id
-                ):
+                desired_release = payload.manifest.release_id
+                desired_current = f"versions/{desired_release}"
+                daemon_was_running = runner.daemon_running(
+                    self.layout.runtime_socket
+                )
+                if daemon_was_running and old_current is None:
                     raise BootstrapError(
-                        "refusing to switch userspace releases while the daemon is running"
+                        "refusing to adopt an unrecorded daemon on the control socket"
                     )
-                self._check_foreign_bluetooth_preload()
-                created_version = self._install_version(payload)
                 snapshots: list[_FileSnapshot] = []
                 current_snapshot: _LinkSnapshot | None = None
                 wants_snapshot: _LinkSnapshot | None = None
-                changed = created_version
+                activation_snapshot: _FileSnapshot | None = None
+                activation_replacement: bytes | None = None
+                readiness_snapshot: _FileSnapshot | None = None
+                readiness_replacement: bytes | None = None
+                daemon_start_attempted = False
+                changed = False
                 try:
+                    published_install_matches = (
+                        old_current == desired_release
+                        and old_current is not None
+                        and self._stable_files_match(old_current)
+                    )
+                    if daemon_was_running and not published_install_matches:
+                        runner.stop_daemon()
+                        self._wait_for_daemon(
+                            runner,
+                            False,
+                            "the old daemon did not stop before the update timeout",
+                        )
+
+                    self._check_foreign_bluetooth_preload()
+                    changed = self._install_version(payload)
                     for source, target, mode in self._stable_sources(
-                        payload.manifest.release_id
+                        desired_release
                     ):
                         contents = _read_regular_file(
                             source, self.owner, mode, MAX_MANAGED_FILE_SIZE
@@ -1436,7 +1977,6 @@ class Bootstrap:
                         re.compile(r"versions/[0-9a-f]{64}"),
                         self.owner,
                     )
-                    desired_current = f"versions/{payload.manifest.release_id}"
                     if current_snapshot.target != desired_current:
                         _atomic_symlink(self.layout.current, desired_current)
                         changed = True
@@ -1452,9 +1992,113 @@ class Bootstrap:
                         )
                         changed = True
 
-                    self._runner().daemon_reload()
+                    runner.daemon_reload()
+
+                    activation_snapshot, activation = self._activation_snapshot()
+                    readiness_snapshot, readiness = self._readiness_snapshot()
+                    integration_changed = (
+                        changed
+                        or activation is None
+                        or activation.release_id != desired_release
+                    )
+                    if integration_changed:
+                        activation = self._new_activation(
+                            desired_release, runner, desktop_uid
+                        )
+                        activation_replacement = _integration_activation_bytes(
+                            activation
+                        )
+                        _atomic_write(
+                            self.layout.integration_activation,
+                            activation_replacement,
+                            0o600,
+                        )
+                        changed = True
+
+                    if integration_changed:
+                        desired_readiness = IntegrationReadiness(
+                            desired_release, False
+                        )
+                    elif (
+                        readiness is not None
+                        and readiness.release_id == desired_release
+                    ):
+                        desired_readiness = readiness
+                    else:
+                        desired_readiness = IntegrationReadiness(
+                            desired_release,
+                            _integration_services_refreshed(
+                                activation,
+                                desired_release,
+                                self._boot_id(),
+                                runner.service_instances(desktop_uid),
+                            ),
+                        )
+                    readiness_replacement = _integration_readiness_bytes(
+                        desired_readiness
+                    )
+                    if (
+                        not readiness_snapshot.existed
+                        or readiness_snapshot.contents != readiness_replacement
+                    ):
+                        _atomic_write(
+                            self.layout.integration_readiness,
+                            readiness_replacement,
+                            0o600,
+                        )
+                        changed = True
+                    else:
+                        readiness_replacement = None
+
+                    if not runner.daemon_running(self.layout.runtime_socket):
+                        daemon_start_attempted = True
+                        runner.start_daemon()
+                        self._wait_for_daemon(
+                            runner,
+                            True,
+                            "the installed daemon did not publish its control socket",
+                        )
                 except Exception as primary:
                     failures: list[str] = []
+                    if (
+                        daemon_start_attempted
+                        and runner.daemon_running(self.layout.runtime_socket)
+                    ):
+                        try:
+                            runner.stop_daemon()
+                            self._wait_for_daemon(
+                                runner,
+                                False,
+                                "the new daemon did not stop during rollback",
+                            )
+                        except Exception as error:
+                            failures.append(f"stop new daemon: {error}")
+                    if (
+                        activation_snapshot is not None
+                        and activation_replacement is not None
+                    ):
+                        try:
+                            _restore_owned_file(
+                                activation_snapshot,
+                                activation_replacement,
+                                self.owner,
+                                MAX_ACTIVATION_STATE_SIZE,
+                            )
+                        except Exception as error:
+                            failures.append(f"restore integration activation: {error}")
+                    if (
+                        readiness_snapshot is not None
+                        and readiness_replacement is not None
+                    ):
+                        try:
+                            _restore_owned_file(
+                                readiness_snapshot,
+                                readiness_replacement,
+                                self.owner,
+                                MAX_ACTIVATION_STATE_SIZE,
+                            )
+                        except Exception as error:
+                            failures.append(f"restore integration readiness: {error}")
                     if wants_snapshot is not None and not wants_snapshot.existed:
                         try:
                             current_wants = _snapshot_link(
@@ -1497,19 +2141,31 @@ class Bootstrap:
                             failures.append(f"restore current release: {error}")
                     failures.extend(self._restore_files(snapshots))
                     try:
-                        self._runner().daemon_reload()
+                        runner.daemon_reload()
                     except Exception as error:
                         failures.append(f"reload restored systemd state: {error}")
+                    if (
+                        daemon_was_running
+                        and old_current is not None
+                        and not runner.daemon_running(self.layout.runtime_socket)
+                    ):
+                        try:
+                            runner.start_daemon()
+                            self._wait_for_daemon(
+                                runner,
+                                True,
+                                "the previous daemon did not restart during rollback",
+                            )
+                        except Exception as error:
+                            failures.append(f"restart previous daemon: {error}")
                     detail = f"; rollback also failed: {'; '.join(failures)}" if failures else ""
                     raise BootstrapError(f"bootstrap install failed: {primary}{detail}") from primary
 
-                result = self._status_with_payload(payload.manifest)
+                result = self._status_with_payload(payload.manifest, runner)
                 result.update(
                     {
                         "changed": changed,
                         "previous_release": old_current,
-                        "activation_required": True,
-                        "activation_reason": "reboot_or_explicit_activation_required",
                     }
                 )
                 return result

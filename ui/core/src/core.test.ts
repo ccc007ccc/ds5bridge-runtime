@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { ApiFailure, BridgeClient, type Transport } from "./client.js";
 import { Smoothed, burstShare, distribution, linkStrength } from "./derive.js";
 import { duration, percentile, stateAdvice, uptime } from "./format.js";
-import { detectLocale, setLocale, t } from "./i18n.js";
+import { detectLocale, setLocale, t, tOptional } from "./i18n.js";
 import enUS from "./locales/en-US.json" with { type: "json" };
 import zhCN from "./locales/zh-CN.json" with { type: "json" };
 import {
@@ -171,6 +171,29 @@ describe("client", () => {
       result: { state: "available" },
     });
     await expect(asked).resolves.toMatchObject({ state: "available" });
+  });
+
+  it("keeps host re-probing separate from the network release refresh", async () => {
+    const { client, transport } = await started();
+    const reprobe = client.refreshPlatform();
+    await Promise.resolve();
+    expect(transport.methodOf(2)).toBe("system.refresh_platform");
+    transport.deliver({
+      version: PROTOCOL_VERSION,
+      id: transport.idOf(2),
+      result: { state: "available" },
+    });
+    await reprobe;
+
+    const refresh = client.refreshSystem();
+    await Promise.resolve();
+    expect(transport.methodOf(3)).toBe("system.refresh");
+    transport.deliver({
+      version: PROTOCOL_VERSION,
+      id: transport.idOf(3),
+      result: { state: "available" },
+    });
+    await refresh;
   });
 
   it("routes events by whether they carry an id", async () => {
@@ -561,6 +584,11 @@ describe("i18n", () => {
     setLocale("en-US");
   });
 
+  it("allows extensible daemon reasons to probe translations without logging a missing UI key", () => {
+    expect(tOptional("system.reason.local_build_failed")).toMatch(/local kernel build/i);
+    expect(tOptional("system.reason.reason_from_a_newer_daemon")).toBeUndefined();
+  });
+
   it("recognises the language Steam reports, which is not a BCP 47 tag", () => {
     const original = globalThis.navigator;
     Object.defineProperty(globalThis, "navigator", {
@@ -608,6 +636,34 @@ describe("reconnect timer", () => {
     for (let spin = 0; spin < 10; spin += 1) await Promise.resolve();
 
     expect(timers.length).toBe(1);
+    client.stop();
+  });
+
+  it("bypasses an old backoff after the service was explicitly restored", async () => {
+    let attempts = 0;
+    let cleared = 0;
+    const client = new BridgeClient(
+      async () => {
+        attempts += 1;
+        throw new Error("daemon missing");
+      },
+      {},
+      {
+        setTimer: () => 1,
+        clearTimer: () => {
+          cleared += 1;
+        },
+      },
+    );
+
+    await client.start();
+    expect(attempts).toBe(1);
+
+    client.reconnectNow();
+    for (let spin = 0; spin < 10 && attempts < 2; spin += 1) await Promise.resolve();
+
+    expect(cleared).toBe(1);
+    expect(attempts).toBe(2);
     client.stop();
   });
 });

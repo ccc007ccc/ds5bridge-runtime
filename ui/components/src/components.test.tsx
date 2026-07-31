@@ -26,12 +26,8 @@ import {
 } from "./panel.js";
 import { BridgePanel } from "./bridgePanel.js";
 import {
-  BootstrapMaintenance,
   BootstrapNotice,
-  useBootstrap,
-  type BootstrapAdapter,
   type BootstrapController,
-  type BootstrapResponse,
 } from "./bootstrap.js";
 import { useBridge } from "./useBridge.js";
 import type { Bridge } from "./useBridge.js";
@@ -94,7 +90,11 @@ function bridgeFixture(): Bridge {
     rateHz: 638,
     busy: false,
     lastError: null,
+    currentStatus: () => bridged,
+    currentConnection: () => ({ kind: "connected" }),
+    reconnect: vi.fn(),
     toggle: vi.fn(),
+    refreshPlatform: vi.fn(),
     refreshSystem: vi.fn(),
     setLoadPolicy: vi.fn(),
     installKernel: vi.fn(),
@@ -258,6 +258,25 @@ describe("the shared operational panel", () => {
 
     fireEvent.click(screen.getByTestId("page-input"));
     expect(screen.getByTestId("input-reset-defaults")).toHaveProperty("disabled", false);
+  });
+
+  it("disables stale controls throughout the shared panel after disconnect", () => {
+    const bridge = bridgeFixture();
+    bridge.connection = { kind: "unreachable", message: "socket closed" };
+    render(<BridgePanel bridge={bridge} />);
+
+    expect(screen.getByText("Daemon unavailable")).toBeTruthy();
+    expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByTestId("page-input"));
+    expect(screen.getByTestId("input-poll-500")).toHaveProperty("disabled", true);
+    expect(screen.getByTestId("controller-rumble-intensity")).toHaveProperty(
+      "disabled",
+      true,
+    );
+
+    fireEvent.click(screen.getByTestId("page-audio"));
+    expect(screen.getByTestId("audio-output-route")).toHaveProperty("disabled", true);
+    expect(screen.getByTestId("audio-test-tone")).toHaveProperty("disabled", true);
   });
 });
 
@@ -426,8 +445,13 @@ describe("kernel lifecycle controls", () => {
       },
       build: {
         container_engine: "podman" as const,
-        headers: { kind: "provider_archive" as const },
-        readiness: "provider_target_required" as const,
+        headers: {
+          kind: "provider_archive" as const,
+          package: "linux-test-headers",
+          version: "1-1",
+          repository_suffix: "3.8",
+        },
+        readiness: "candidate_inputs_present" as const,
       },
     },
     bundle: {
@@ -492,7 +516,7 @@ describe("kernel lifecycle controls", () => {
     expect(screen.getByText("Not manager-owned")).toBeTruthy();
     expect(screen.getByText(/will not be adopted/)).toBeTruthy();
     expect(screen.getByTestId("system-install")).toHaveProperty("disabled", true);
-    expect(screen.getByText(/No production kernel-release signing key/)).toBeTruthy();
+    expect(screen.getByText(/Strict metadata verification/)).toBeTruthy();
     fireEvent.click(screen.getByTestId("system-refresh"));
     fireEvent.click(screen.getByRole("radio", { name: "On controller" }));
     expect(refresh).toHaveBeenCalledOnce();
@@ -520,10 +544,50 @@ describe("kernel lifecycle controls", () => {
     expect(screen.getByText(system.platform.target.kernel_release)).toBeTruthy();
   });
 
-  it("shows an exact signed release and enables the explicit install action", () => {
+  it("does not offer install, build, or load over an unowned runtime", () => {
+    const unsafe = {
+      ...system,
+      actions: {
+        ...system.actions,
+        install_prebuilt: { available: true },
+        build_local: { available: true },
+        load: { available: true },
+      },
+    };
+    render(
+      <SystemSection
+        system={unsafe}
+        onRefresh={() => {}}
+        onLoadPolicy={() => {}}
+        onInstall={() => {}}
+        onBuild={() => {}}
+        onLoad={() => {}}
+        onUnload={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+
+    expect(screen.getByTestId("system-runtime-blocked")).toBeTruthy();
+    expect(screen.getByTestId("system-install")).toHaveProperty("disabled", true);
+    expect(screen.getByTestId("system-build")).toHaveProperty("disabled", true);
+    expect(screen.getByTestId("system-load")).toHaveProperty("disabled", true);
+    expect(screen.getByTestId("system-remove")).toHaveProperty("disabled", true);
+  });
+
+  it("shows an exact network release and enables the explicit install action", () => {
     const install = vi.fn();
     const available = {
       ...system,
+      state: "module_missing" as const,
+      bundle: {
+        ...system.bundle,
+        state: "missing" as const,
+        modules: [],
+        udc_present: false,
+        uac_state_present: false,
+        uac_device_present: false,
+        ownership: { state: "missing" as const, current_boot_recorded: false },
+      },
       release_trust_configured: true,
       release: {
         state: "exact" as const,
@@ -560,10 +624,20 @@ describe("kernel lifecycle controls", () => {
     expect(install).toHaveBeenCalledOnce();
   });
 
-  it("requires confirmation before starting an available exact local build", () => {
+  it("requires confirmation before building for the current running kernel", () => {
     const build = vi.fn();
     const available = {
       ...system,
+      state: "module_missing" as const,
+      bundle: {
+        ...system.bundle,
+        state: "missing" as const,
+        modules: [],
+        udc_present: false,
+        uac_state_present: false,
+        uac_device_present: false,
+        ownership: { state: "missing" as const, current_boot_recorded: false },
+      },
       release_trust_configured: true,
       actions: {
         ...system.actions,
@@ -613,6 +687,13 @@ describe("kernel lifecycle controls", () => {
         id: 7,
         state: "running" as const,
         kind: "load_selected" as const,
+        stage: "loading_modules" as const,
+        completed_steps: 3,
+        total_steps: 6,
+        started_at_ms: Date.now() - 2_000,
+        updated_at_ms: Date.now(),
+        history: ["validating_candidate" as const, "loading_modules" as const],
+        detail: "loading ds5bridge_gadget from the verified cache",
       },
     };
     render(
@@ -630,10 +711,14 @@ describe("kernel lifecycle controls", () => {
 
     expect(screen.getByText("Selected candidate")).toBeTruthy();
     expect(screen.getByText("Known-good bundle")).toBeTruthy();
-    expect(screen.getByText("signed release")).toBeTruthy();
-    expect(screen.getByText("local build")).toBeTruthy();
+    expect(screen.getByText("network download")).toBeTruthy();
+    expect(screen.getByText("local reproducible build")).toBeTruthy();
     expect(screen.getByText("Load selected")).toBeTruthy();
     expect(screen.getByText("Running")).toBeTruthy();
+    expect(screen.getAllByText("Loading DS5Bridge modules").length).toBeGreaterThan(0);
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
+    expect(screen.getByText(/Step 3 of 6/)).toBeTruthy();
+    expect(screen.getByText(/loading ds5bridge_gadget/)).toBeTruthy();
     expect(screen.getByTestId("system-refresh")).toHaveProperty("disabled", true);
     expect(screen.getByTestId("system-load")).toHaveProperty("disabled", true);
   });
@@ -715,7 +800,7 @@ describe("the fixed Decky bootstrap", () => {
     return {
       phase: "ready",
       status: {
-        schema: 1,
+        schema: 2,
         package_version: "0.1.0",
         package_release: "a".repeat(64),
         architecture: "x86_64",
@@ -724,7 +809,9 @@ describe("the fixed Decky bootstrap", () => {
         update_available: false,
         service_enabled: false,
         daemon_running: false,
-        activation_required: false,
+        daemon_start_required: false,
+        integration_active: false,
+        integration_activation_required: false,
         remove_available: false,
         remove_blocked_reason: "not_installed",
         runtime_residue: [],
@@ -737,9 +824,8 @@ describe("the fixed Decky bootstrap", () => {
       error: null,
       refresh: vi.fn(),
       install: vi.fn(),
-      activate: vi.fn(),
-      remove: vi.fn(),
-      purge: vi.fn(),
+      start: vi.fn(),
+      completeSetup: vi.fn(),
       ...overrides,
     };
   }
@@ -754,139 +840,54 @@ describe("the fixed Decky bootstrap", () => {
     expect(screen.getByText(/50-ds5bridge-hook\.conf/i)).toBeTruthy();
     expect(screen.getByText(/multi-user\.target\.wants/i)).toBeTruthy();
     expect(screen.getByText(/90-ds5bridge-usb-audio\.conf/i)).toBeTruthy();
-    expect(screen.getByText(/do not start or restart services/i)).toBeTruthy();
+    expect(screen.getByText(/start only the DS5Bridge management service/i)).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("bootstrap-confirm"));
     expect(bootstrap.install).toHaveBeenCalledOnce();
   });
 
-  it("reports a completed install as reboot-gated instead of starting services", () => {
-    render(
-      <BootstrapNotice
-        bootstrap={controller({
-          status: {
-            ...controller().status!,
-            installed: true,
-            current_release: "b".repeat(64),
-            service_enabled: true,
-            activation_required: true,
-          },
-        })}
-      />,
-    );
-    expect(screen.getByText(/Restart Steam Deck/)).toBeTruthy();
-    expect(screen.queryByTestId("bootstrap-install")).toBeNull();
-  });
-
-  it("requires explicit confirmation before disruptive activation", () => {
+  it("offers non-disruptive recovery when an installed daemon is stopped", () => {
     const bootstrap = controller({
       status: {
         ...controller().status!,
         installed: true,
         current_release: "b".repeat(64),
         service_enabled: true,
-        activation_required: true,
+        daemon_start_required: true,
+        integration_activation_required: true,
+      },
+    });
+    render(
+      <BootstrapNotice
+        bootstrap={bootstrap}
+      />,
+    );
+    expect(screen.getByText(/does not restart Bluetooth/i)).toBeTruthy();
+    expect(screen.queryByTestId("bootstrap-install")).toBeNull();
+    fireEvent.click(screen.getByTestId("bootstrap-start"));
+    expect(bootstrap.start).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/Every connected Bluetooth device/i)).toBeNull();
+  });
+
+  it("repairs a recorded release instead of presenting it as a first install", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        current_release: "b".repeat(64),
+        daemon_running: true,
+        integration_residue: ["/etc/systemd/system/ds5bridge.service"],
       },
     });
     render(<BootstrapNotice bootstrap={bootstrap} />);
 
-    fireEvent.click(screen.getByTestId("bootstrap-activate"));
-    expect(bootstrap.activate).not.toHaveBeenCalled();
-    expect(screen.getByText(/Every connected Bluetooth device/i)).toBeTruthy();
-    expect(screen.getByText(/exact manager-owned kernel bundle/i)).toBeTruthy();
+    expect(screen.getByText(/managed system integration is incomplete/i)).toBeTruthy();
+    expect(screen.queryByTestId("bootstrap-install")).toBeNull();
+    fireEvent.click(screen.getByTestId("bootstrap-repair"));
 
-    fireEvent.click(screen.getByTestId("bootstrap-confirm-activate"));
-    expect(bootstrap.activate).toHaveBeenCalledOnce();
-  });
-
-  it("requires a second confirmation before removing fixed system integration", () => {
-    const bootstrap = controller({
-      status: {
-        ...controller().status!,
-        installed: true,
-        current_release: "b".repeat(64),
-        service_enabled: true,
-        daemon_running: true,
-        remove_available: true,
-        remove_blocked_reason: null,
-      },
-    });
-    render(<BootstrapMaintenance bootstrap={bootstrap} />);
-
-    fireEvent.click(screen.getByTestId("bootstrap-remove"));
-    expect(bootstrap.remove).not.toHaveBeenCalled();
-    expect(screen.getByText(/Stop ds5bridge\.service/i)).toBeTruthy();
-    expect(screen.getByText(/multi-user\.target\.wants/i)).toBeTruthy();
-    expect(screen.getByText(/Every connected Bluetooth device/i)).toBeTruthy();
-    expect(screen.getByText(/verified kernel cache/i)).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId("bootstrap-confirm-remove"));
-    expect(bootstrap.remove).toHaveBeenCalledOnce();
-  });
-
-  it("uses the backend removal capability and reports exact runtime residue", () => {
-    const residue = "/sys/module/ds5bridge_vhci";
-    const bootstrap = controller({
-      status: {
-        ...controller().status!,
-        installed: true,
-        current_release: "b".repeat(64),
-        service_enabled: true,
-        remove_available: false,
-        remove_blocked_reason: "runtime_not_empty",
-        runtime_residue: [residue],
-      },
-    });
-    render(<BootstrapMaintenance bootstrap={bootstrap} />);
-
-    expect((screen.getByTestId("bootstrap-remove") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId("bootstrap-remove-blocked").textContent).toMatch(
-      /Stop the bridge/i,
-    );
-    expect(screen.getByText(residue)).toBeTruthy();
-    fireEvent.click(screen.getByTestId("bootstrap-maintenance-refresh"));
-    expect(bootstrap.refresh).toHaveBeenCalledOnce();
-  });
-
-  it("requires a separate confirmation before permanently purging validated state", () => {
-    const bootstrap = controller({
-      status: {
-        ...controller().status!,
-        current_release: "b".repeat(64),
-        retained_state: true,
-        retained_data: ["settings", "versioned_userspace", "kernel_cache"],
-        purge_available: true,
-        purge_blocked_reason: null,
-        removed: true,
-      },
-    });
-    render(<BootstrapMaintenance bootstrap={bootstrap} />);
-
-    fireEvent.click(screen.getByTestId("bootstrap-purge"));
-    expect(bootstrap.purge).not.toHaveBeenCalled();
-    expect(screen.getByText(/settings\.json/i)).toBeTruthy();
-    expect(screen.getByText(/Rootless Podman storage/i)).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId("bootstrap-confirm-purge"));
-    expect(bootstrap.purge).toHaveBeenCalledOnce();
-    expect(bootstrap.remove).not.toHaveBeenCalled();
-  });
-
-  it("shows the schema-aware purge refusal without exposing a destructive action", () => {
-    const bootstrap = controller({
-      status: {
-        ...controller().status!,
-        retained_state: true,
-        purge_available: false,
-        purge_blocked_reason: "retained_state_unsafe",
-        purge_error: "unsupported kernel manager state schema 6",
-      },
-    });
-    render(<BootstrapMaintenance bootstrap={bootstrap} />);
-
-    expect((screen.getByTestId("bootstrap-purge") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId("bootstrap-purge-blocked").textContent).toMatch(/unknown schema/i);
-    expect(screen.getByTestId("bootstrap-purge-error").textContent).toMatch(/schema 6/i);
+    expect(screen.getByText(/Repair stops any old bridge/i)).toBeTruthy();
+    expect(screen.getByText(/After repair, integration returns to pending/i)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("bootstrap-confirm"));
+    expect(bootstrap.install).toHaveBeenCalledOnce();
   });
 
   it("replaces the generic daemon hint only on Decky's unreachable path", () => {
@@ -897,7 +898,7 @@ describe("the fixed Decky bootstrap", () => {
     expect(screen.queryByText(/Start ds5bridged/)).toBeNull();
   });
 
-  it("keeps Decky system maintenance available while the daemon is connected", () => {
+  it("leaves plugin uninstall exclusively to Decky Loader", () => {
     const bootstrap = controller({
       status: {
         ...controller().status!,
@@ -913,61 +914,9 @@ describe("the fixed Decky bootstrap", () => {
 
     expect(screen.queryByTestId("bootstrap-notice")).toBeNull();
     fireEvent.click(screen.getByTestId("page-system"));
-    expect(screen.getByTestId("bootstrap-maintenance")).toBeTruthy();
-  });
-
-  it("routes removal through the fixed adapter and exposes its busy phase", async () => {
-    const initial = controller().status!;
-    let finishRemoval: (response: BootstrapResponse) => void = () => {};
-    const removal = new Promise<BootstrapResponse>((resolve) => {
-      finishRemoval = resolve;
-    });
-    const adapter: BootstrapAdapter = {
-      status: vi.fn().mockResolvedValue({ ok: true, status: initial }),
-      install: vi.fn(),
-      activate: vi.fn(),
-      remove: vi.fn(() => removal),
-      purge: vi.fn(),
-    };
-
-    function Probe() {
-      const bootstrap = useBootstrap(adapter, true)!;
-      return (
-        <div>
-          <span data-testid="bootstrap-hook-phase">{bootstrap.phase}</span>
-          <span data-testid="bootstrap-hook-installed">
-            {String(bootstrap.status?.installed)}
-          </span>
-          <button type="button" data-testid="bootstrap-hook-remove" onClick={bootstrap.remove}>
-            remove
-          </button>
-        </div>
-      );
-    }
-
-    render(<Probe />);
-    await waitFor(() =>
-      expect(screen.getByTestId("bootstrap-hook-phase").textContent).toBe("ready"),
-    );
-    fireEvent.click(screen.getByTestId("bootstrap-hook-remove"));
-    expect(adapter.remove).toHaveBeenCalledOnce();
-    expect(screen.getByTestId("bootstrap-hook-phase").textContent).toBe("removing");
-
-    await act(async () => {
-      finishRemoval({
-        ok: true,
-        status: {
-          ...initial,
-          installed: false,
-          remove_available: false,
-          remove_blocked_reason: "not_installed",
-          removed: true,
-          retained_state: true,
-        },
-      });
-    });
-    expect(screen.getByTestId("bootstrap-hook-phase").textContent).toBe("ready");
-    expect(screen.getByTestId("bootstrap-hook-installed").textContent).toBe("false");
+    expect(screen.queryByTestId("bootstrap-maintenance")).toBeNull();
+    expect(screen.queryByTestId("bootstrap-remove")).toBeNull();
+    expect(screen.queryByTestId("bootstrap-purge")).toBeNull();
   });
 });
 
@@ -1022,13 +971,17 @@ describe("useBridge", () => {
     sent: string[] = [];
     line: ((line: string) => void) | null = null;
     close_: ((reason: string) => void) | null = null;
+    respond: ((method: string) => { result?: unknown; error?: { code: string; message: string } } | undefined) | null = null;
     send(line: string) {
       this.sent.push(line);
       // Answer every request, so the client finishes connecting.
-      const { id } = JSON.parse(line) as { id: number };
+      const { id, method } = JSON.parse(line) as { id: number; method: string };
+      const response = this.respond?.(method) ?? {
+        result: method === "subscribe" ? { hz: 10 } : bridged,
+      };
       queueMicrotask(() =>
         this.line?.(
-          JSON.stringify({ version: PROTOCOL_VERSION, id, result: { state: "available" } }),
+          JSON.stringify({ version: PROTOCOL_VERSION, id, ...response }),
         ),
       );
     }
@@ -1051,7 +1004,11 @@ describe("useBridge", () => {
         <span data-testid="state">{bridge.status.state}</span>
         <span data-testid="rate">{Math.round(bridge.rateHz)}</span>
         <span data-testid="connection">{bridge.connection.kind}</span>
+        <span data-testid="last-error">{bridge.lastError}</span>
+        <span data-testid="job-state">{bridge.status.system.job.state}</span>
+        <span data-testid="current-job">{bridge.currentStatus().system.job.id}</span>
         <button onClick={() => bridge.toggle(true)}>start</button>
+        <button onClick={() => void bridge.refreshSystem()}>refresh system</button>
       </div>
     );
   }
@@ -1087,6 +1044,50 @@ describe("useBridge", () => {
     });
     expect(screen.getByTestId("rate").textContent).toBe("0");
     expect(screen.getByTestId("connection").textContent).toBe("unreachable");
+  });
+
+  it("reads the terminal daemon job immediately after a lifecycle request fails", async () => {
+    const transport = new Scripted();
+    let refreshFailed = false;
+    const failedStatus: Status = {
+      ...bridged,
+      system: {
+        ...bridged.system,
+        job: {
+          id: 19,
+          state: "failed",
+          kind: "refresh_releases",
+          stage: "fetching_release_index",
+          completed_steps: 1,
+          total_steps: 3,
+          history: ["probing_platform", "fetching_release_index"],
+          reason: "release_fetch_failed",
+          detail: "bounded fetch failure",
+        },
+      },
+    };
+    transport.respond = (method) => {
+      if (method === "system.refresh") {
+        refreshFailed = true;
+        return {
+          error: { code: "release_fetch_failed", message: "release fetch failed" },
+        };
+      }
+      if (method === "status" && refreshFailed) return { result: failedStatus };
+      return undefined;
+    };
+
+    render(<Probe transport={transport} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("connection").textContent).toBe("connected"),
+    );
+    fireEvent.click(screen.getByText("refresh system"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("job-state").textContent).toBe("failed"),
+    );
+    expect(screen.getByTestId("last-error").textContent).toBe("release fetch failed");
+    expect(screen.getByTestId("current-job").textContent).toBe("19");
   });
 });
 

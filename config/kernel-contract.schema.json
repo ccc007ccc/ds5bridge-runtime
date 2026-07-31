@@ -6,6 +6,7 @@
   "additionalProperties": false,
   "required": [
     "schema",
+    "trust",
     "bundle",
     "accepted_manifest_schemas",
     "accepted_index_schemas",
@@ -14,7 +15,15 @@
     "trusted_public_keys"
   ],
   "properties": {
-    "schema": { "const": 2 },
+    "schema": { "const": 3 },
+    "trust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metadata_signatures"],
+      "properties": {
+        "metadata_signatures": { "enum": ["disabled", "required"] }
+      }
+    },
     "bundle": {
       "type": "object",
       "additionalProperties": false,

@@ -6,7 +6,7 @@ import { defaultTokens, type Tokens } from "./tokens.js";
 import { ActionButton } from "./controls.js";
 
 export interface BootstrapStatus {
-  schema: 1;
+  schema: 2;
   package_version: string;
   package_release: string;
   architecture: string;
@@ -15,7 +15,9 @@ export interface BootstrapStatus {
   update_available: boolean;
   service_enabled: boolean;
   daemon_running: boolean;
-  activation_required: boolean;
+  daemon_start_required: boolean;
+  integration_active: boolean;
+  integration_activation_required: boolean;
   remove_available: boolean;
   remove_blocked_reason: "runtime_not_empty" | "not_installed" | null;
   runtime_residue: string[];
@@ -32,12 +34,12 @@ export interface BootstrapStatus {
     | null;
   purge_error?: string;
   changed?: boolean;
-  activated?: boolean;
+  started?: boolean;
+  setup_completed?: boolean;
   removed?: boolean;
   purged?: boolean;
   purged_data?: string[];
   previous_release?: string | null;
-  activation_reason?: string;
 }
 
 export type BootstrapResponse =
@@ -47,9 +49,8 @@ export type BootstrapResponse =
 export interface BootstrapAdapter {
   status(): Promise<BootstrapResponse>;
   install(): Promise<BootstrapResponse>;
-  activate(): Promise<BootstrapResponse>;
-  remove(): Promise<BootstrapResponse>;
-  purge(): Promise<BootstrapResponse>;
+  start(): Promise<BootstrapResponse>;
+  completeSetup(): Promise<BootstrapResponse>;
 }
 
 export interface BootstrapController {
@@ -58,17 +59,27 @@ export interface BootstrapController {
     | "checking"
     | "ready"
     | "installing"
-    | "activating"
-    | "removing"
-    | "purging"
+    | "starting"
+    | "completing"
     | "error";
   status: BootstrapStatus | null;
   error: string | null;
   refresh(): void;
   install(): void;
-  activate(): void;
-  remove(): void;
-  purge(): void;
+  start(): void;
+  completeSetup(): void;
+}
+
+export type BootstrapInstallAction = "install" | "repair" | "update";
+
+/** Distinguish a first install from repairing an already recorded release. */
+export function bootstrapInstallAction(
+  status: BootstrapStatus,
+): BootstrapInstallAction {
+  if (!status.installed) {
+    return status.current_release === null ? "install" : "repair";
+  }
+  return status.update_available ? "update" : "install";
 }
 
 function describe(error: unknown): string {
@@ -127,9 +138,8 @@ export function useBootstrap(
       !enabled ||
       phase === "checking" ||
       phase === "installing" ||
-      phase === "activating" ||
-      phase === "removing" ||
-      phase === "purging"
+      phase === "starting" ||
+      phase === "completing"
     ) {
       return;
     }
@@ -155,23 +165,22 @@ export function useBootstrap(
       });
   }, [adapter, enabled, phase]);
 
-  const activate = useCallback(() => {
+  const start = useCallback(() => {
     if (
       !adapter ||
       !enabled ||
       phase === "checking" ||
       phase === "installing" ||
-      phase === "activating" ||
-      phase === "removing" ||
-      phase === "purging"
+      phase === "starting" ||
+      phase === "completing"
     ) {
       return;
     }
     const request = ++generation.current;
-    setPhase("activating");
+    setPhase("starting");
     setError(null);
     void adapter
-      .activate()
+      .start()
       .then((response) => {
         if (request !== generation.current) return;
         if (response.ok) {
@@ -189,57 +198,22 @@ export function useBootstrap(
       });
   }, [adapter, enabled, phase]);
 
-  const remove = useCallback(() => {
+  const completeSetup = useCallback(() => {
     if (
       !adapter ||
       !enabled ||
       phase === "checking" ||
       phase === "installing" ||
-      phase === "activating" ||
-      phase === "removing" ||
-      phase === "purging"
+      phase === "starting" ||
+      phase === "completing"
     ) {
       return;
     }
     const request = ++generation.current;
-    setPhase("removing");
+    setPhase("completing");
     setError(null);
     void adapter
-      .remove()
-      .then((response) => {
-        if (request !== generation.current) return;
-        if (response.ok) {
-          setStatus(response.status);
-          setPhase("ready");
-        } else {
-          setError(response.error);
-          setPhase("error");
-        }
-      })
-      .catch((reason: unknown) => {
-        if (request !== generation.current) return;
-        setError(describe(reason));
-        setPhase("error");
-      });
-  }, [adapter, enabled, phase]);
-
-  const purge = useCallback(() => {
-    if (
-      !adapter ||
-      !enabled ||
-      phase === "checking" ||
-      phase === "installing" ||
-      phase === "activating" ||
-      phase === "removing" ||
-      phase === "purging"
-    ) {
-      return;
-    }
-    const request = ++generation.current;
-    setPhase("purging");
-    setError(null);
-    void adapter
-      .purge()
+      .completeSetup()
       .then((response) => {
         if (request !== generation.current) return;
         if (response.ok) {
@@ -264,9 +238,8 @@ export function useBootstrap(
     error,
     refresh: () => void refresh(),
     install,
-    activate,
-    remove,
-    purge,
+    start,
+    completeSetup,
   };
 }
 
@@ -281,32 +254,27 @@ export function BootstrapNotice({
   bootstrap: BootstrapController;
   tokens?: Tokens;
 }) {
-  const [confirming, setConfirming] = useState<"install" | "activate" | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const status = bootstrap.status;
   const busy =
     bootstrap.phase === "checking" ||
     bootstrap.phase === "installing" ||
-    bootstrap.phase === "activating" ||
-    bootstrap.phase === "removing" ||
-    bootstrap.phase === "purging";
-  const action = status?.installed && status.update_available ? "update" : "install";
+    bootstrap.phase === "starting" ||
+    bootstrap.phase === "completing";
+  const action = status ? bootstrapInstallAction(status) : "install";
 
   useEffect(() => {
     if (
       bootstrap.phase === "ready" &&
-      (status?.changed ||
-        status?.activated ||
-        status?.removed ||
-        status?.activation_required === false)
+      (status?.changed || status?.started || status?.daemon_start_required === false)
     ) {
-      setConfirming(null);
+      setConfirming(false);
     }
   }, [
     bootstrap.phase,
-    status?.activated,
-    status?.activation_required,
     status?.changed,
-    status?.removed,
+    status?.daemon_start_required,
+    status?.started,
   ]);
 
   return (
@@ -343,62 +311,51 @@ export function BootstrapNotice({
       {status && bootstrap.phase !== "error" ? (
         <>
           <span>
-            {status.installed
+            {!status.installed && status.current_release !== null
+              ? t("bootstrap.damaged", { release: shortRelease(status.current_release) })
+              : status.installed
               ? t("bootstrap.installed", { release: shortRelease(status.current_release) })
               : t("bootstrap.missing")}
           </span>
           <span>{t("bootstrap.package", { version: status.package_version })}</span>
 
           {status.installed && !status.update_available ? (
-            status.daemon_running && !status.activation_required ? (
-              <span>{t("bootstrap.active")}</span>
-            ) : confirming === "activate" ? (
-              <>
-                <span>{t("bootstrap.activationConfirm")}</span>
-                <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
-                  <li>{t("bootstrap.activationChange.bluetooth")}</li>
-                  <li>{t("bootstrap.activationChange.service")}</li>
-                  <li>{t("bootstrap.activationChange.module")}</li>
-                </ul>
-                <div style={{ display: "flex", gap: tokens.gap }}>
-                  <ActionButton
-                    testId="bootstrap-confirm-activate"
-                    disabled={busy}
-                    onClick={bootstrap.activate}
-                  >
-                    {bootstrap.phase === "activating"
-                      ? t("bootstrap.workingActivate")
-                      : t("bootstrap.action.confirm.activate")}
-                  </ActionButton>
-                  <ActionButton
-                    testId="bootstrap-cancel"
-                    disabled={busy}
-                    onClick={() => setConfirming(null)}
-                  >
-                    {t("bootstrap.action.cancel")}
-                  </ActionButton>
-                </div>
-              </>
+            status.daemon_running ? (
+              <span>{t("bootstrap.serviceReady")}</span>
             ) : (
               <>
-                <span>{t("bootstrap.activation")}</span>
+                <span>{t("bootstrap.recovery")}</span>
                 <ActionButton
-                  testId="bootstrap-activate"
+                  testId="bootstrap-start"
                   disabled={busy}
-                  onClick={() => setConfirming("activate")}
+                  onClick={bootstrap.start}
                 >
-                  {t("bootstrap.action.activate")}
+                  {bootstrap.phase === "starting"
+                    ? t("bootstrap.workingStart")
+                    : t("bootstrap.action.start")}
                 </ActionButton>
               </>
             )
-          ) : confirming === "install" ? (
+          ) : confirming ? (
             <>
               <span>{t("bootstrap.confirm")}</span>
               <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
                 <li>{t("bootstrap.change.versioned")}</li>
                 <li>{t("bootstrap.change.service")}</li>
                 <li>{t("bootstrap.change.audio")}</li>
-                <li>{t("bootstrap.change.noStart")}</li>
+                <li>{t("bootstrap.change.startsService")}</li>
+                {action === "update" ? (
+                  <>
+                    <li>{t("bootstrap.change.updateStopsBridge")}</li>
+                    <li>{t("bootstrap.change.updateRequiresSetup")}</li>
+                  </>
+                ) : null}
+                {action === "repair" ? (
+                  <>
+                    <li>{t("bootstrap.change.repairStopsBridge")}</li>
+                    <li>{t("bootstrap.change.repairRequiresSetup")}</li>
+                  </>
+                ) : null}
               </ul>
               <div style={{ display: "flex", gap: tokens.gap }}>
                 <ActionButton
@@ -407,13 +364,13 @@ export function BootstrapNotice({
                   onClick={bootstrap.install}
                 >
                   {bootstrap.phase === "installing"
-                    ? t("bootstrap.working")
+                    ? t(action === "repair" ? "bootstrap.workingRepair" : "bootstrap.working")
                     : t(`bootstrap.action.confirm.${action}`)}
                 </ActionButton>
                 <ActionButton
                   testId="bootstrap-cancel"
                   disabled={busy}
-                  onClick={() => setConfirming(null)}
+                  onClick={() => setConfirming(false)}
                 >
                   {t("bootstrap.action.cancel")}
                 </ActionButton>
@@ -421,213 +378,13 @@ export function BootstrapNotice({
             </>
           ) : (
             <ActionButton
-              testId="bootstrap-install"
+              testId={`bootstrap-${action}`}
               disabled={busy}
-              onClick={() => setConfirming("install")}
+              onClick={() => setConfirming(true)}
             >
               {t(`bootstrap.action.${action}`)}
             </ActionButton>
           )}
-        </>
-      ) : null}
-    </section>
-  );
-}
-
-export function BootstrapMaintenance({
-  bootstrap,
-  tokens = defaultTokens,
-}: {
-  bootstrap: BootstrapController;
-  tokens?: Tokens;
-}) {
-  const [confirming, setConfirming] = useState<"remove" | "purge" | null>(null);
-  const status = bootstrap.status;
-  const busy =
-    bootstrap.phase === "checking" ||
-    bootstrap.phase === "installing" ||
-    bootstrap.phase === "activating" ||
-    bootstrap.phase === "removing" ||
-    bootstrap.phase === "purging";
-
-  useEffect(() => {
-    if (
-      bootstrap.phase === "error" ||
-      (bootstrap.phase === "ready" && (status?.removed || status?.purged))
-    ) {
-      setConfirming(null);
-    }
-  }, [bootstrap.phase, status?.purged, status?.removed]);
-
-  return (
-    <section
-      data-testid="bootstrap-maintenance"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: tokens.gap,
-        padding: tokens.gap * 1.5,
-        background: tokens.surface,
-        border: `1px solid ${bootstrap.phase === "error" ? tokens.poor : tokens.border}`,
-        borderRadius: tokens.radius,
-        color: tokens.textDim,
-      }}
-    >
-      <strong style={{ color: tokens.text }}>{t("bootstrap.maintenance.title")}</strong>
-
-      {bootstrap.phase === "checking" || bootstrap.phase === "idle" ? (
-        <span>{t("bootstrap.checking")}</span>
-      ) : null}
-
-      {bootstrap.phase === "error" ? (
-        <>
-          <span>{t("bootstrap.error")}</span>
-          {bootstrap.error ? (
-            <code style={{ overflowWrap: "anywhere" }}>{bootstrap.error}</code>
-          ) : null}
-          <ActionButton testId="bootstrap-maintenance-retry" onClick={bootstrap.refresh}>
-            {t("bootstrap.retry")}
-          </ActionButton>
-        </>
-      ) : null}
-
-      {status && bootstrap.phase !== "error" ? (
-        <>
-          <span>
-            {status.installed
-              ? t("bootstrap.maintenance.installed", {
-                  release: shortRelease(status.current_release),
-                })
-              : status.removed && status.retained_state
-                ? t("bootstrap.maintenance.removed")
-                : status.purged
-                  ? t("bootstrap.maintenance.purged")
-                  : t("bootstrap.maintenance.notInstalled")}
-          </span>
-
-          {status.installed ? (
-            confirming === "remove" ? (
-              <>
-                <span>{t("bootstrap.maintenance.confirm")}</span>
-                <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
-                  <li>{t("bootstrap.maintenance.change.daemon")}</li>
-                  <li>{t("bootstrap.maintenance.change.files")}</li>
-                  <li>{t("bootstrap.maintenance.change.bluetooth")}</li>
-                  <li>{t("bootstrap.maintenance.change.retain")}</li>
-                </ul>
-                <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
-                  <ActionButton
-                    testId="bootstrap-confirm-remove"
-                    disabled={busy || !status.remove_available}
-                    onClick={bootstrap.remove}
-                  >
-                    {bootstrap.phase === "removing"
-                      ? t("bootstrap.workingRemove")
-                      : t("bootstrap.action.confirm.remove")}
-                  </ActionButton>
-                  <ActionButton
-                    testId="bootstrap-cancel-remove"
-                    disabled={busy}
-                    onClick={() => setConfirming(null)}
-                  >
-                    {t("bootstrap.action.cancel")}
-                  </ActionButton>
-                </div>
-              </>
-            ) : (
-              <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
-                <ActionButton
-                  testId="bootstrap-remove"
-                  disabled={busy || !status.remove_available}
-                  onClick={() => setConfirming("remove")}
-                  style={{ opacity: status.remove_available ? 1 : 0.45 }}
-                >
-                  {t("bootstrap.action.remove")}
-                </ActionButton>
-                <ActionButton
-                  testId="bootstrap-maintenance-refresh"
-                  disabled={busy}
-                  onClick={bootstrap.refresh}
-                >
-                  {t("bootstrap.maintenance.refresh")}
-                </ActionButton>
-              </div>
-            )
-          ) : null}
-
-          {status.retained_state ? (
-            confirming === "purge" ? (
-              <>
-                <span>{t("bootstrap.maintenance.purgeConfirm")}</span>
-                <ul style={{ margin: 0, paddingLeft: 20, overflowWrap: "anywhere" }}>
-                  <li>{t("bootstrap.maintenance.purgeChange.versions")}</li>
-                  <li>{t("bootstrap.maintenance.purgeChange.settings")}</li>
-                  <li>{t("bootstrap.maintenance.purgeChange.kernel")}</li>
-                  <li>{t("bootstrap.maintenance.purgeChange.safety")}</li>
-                </ul>
-                <div style={{ display: "flex", gap: tokens.gap, flexWrap: "wrap" }}>
-                  <ActionButton
-                    testId="bootstrap-confirm-purge"
-                    disabled={busy || !status.purge_available}
-                    onClick={bootstrap.purge}
-                  >
-                    {bootstrap.phase === "purging"
-                      ? t("bootstrap.workingPurge")
-                      : t("bootstrap.action.confirm.purge")}
-                  </ActionButton>
-                  <ActionButton
-                    testId="bootstrap-cancel-purge"
-                    disabled={busy}
-                    onClick={() => setConfirming(null)}
-                  >
-                    {t("bootstrap.action.cancel")}
-                  </ActionButton>
-                </div>
-              </>
-            ) : (
-              <ActionButton
-                testId="bootstrap-purge"
-                disabled={busy || !status.purge_available}
-                onClick={() => setConfirming("purge")}
-                style={{ opacity: status.purge_available ? 1 : 0.45 }}
-              >
-                {t("bootstrap.action.purge")}
-              </ActionButton>
-            )
-          ) : null}
-
-          {status.installed && !status.remove_available && status.remove_blocked_reason ? (
-            <span data-testid="bootstrap-remove-blocked">
-              {t(`bootstrap.maintenance.blocked.${status.remove_blocked_reason}`)}
-            </span>
-          ) : null}
-          {status.retained_state && !status.purge_available && status.purge_blocked_reason ? (
-            <span data-testid="bootstrap-purge-blocked">
-              {t(`bootstrap.maintenance.purgeBlocked.${status.purge_blocked_reason}`)}
-            </span>
-          ) : null}
-          {status.purge_error ? (
-            <code data-testid="bootstrap-purge-error" style={{ overflowWrap: "anywhere" }}>
-              {status.purge_error}
-            </code>
-          ) : null}
-          {status.retained_data.length > 0 ? (
-            <span data-testid="bootstrap-retained-data">
-              {t("bootstrap.maintenance.retainedData", {
-                data: status.retained_data.join(", "),
-              })}
-            </span>
-          ) : null}
-          {status.runtime_residue.map((path) => (
-            <code key={path} style={{ overflowWrap: "anywhere", fontSize: tokens.fontSize * 0.82 }}>
-              {path}
-            </code>
-          ))}
-          {status.integration_residue.map((path) => (
-            <code key={path} style={{ overflowWrap: "anywhere", fontSize: tokens.fontSize * 0.82 }}>
-              {path}
-            </code>
-          ))}
         </>
       ) : null}
     </section>

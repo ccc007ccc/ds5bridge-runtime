@@ -31,13 +31,13 @@
     "intervals": "Arrival intervals",
     "diagnostics": "Diagnostics",
     "audio": "Audio",
-    "system": "System"
+    "system": "SteamOS and Kernel Modules"
   },
   "nav": {
     "overview": "Overview",
-    "input": "Input",
+    "input": "Feedback & Input",
     "audio": "Audio",
-    "system": "System",
+    "system": "Kernel Modules",
     "diagnostics": "Diagnostics"
   },
   "decky": {
@@ -45,10 +45,8 @@
     "settings": "Settings and tools",
     "inputDescription": "USB polling, three independent feedback levels, and idle disconnect",
     "audioDescription": "Routing, microphone, hardware gain, timing, and channel calibration",
-    "systemDescription": "Kernel module lifecycle and Decky system integration",
+    "systemDescription": "Install, load, stop, or delete modules for the current Linux kernel",
     "diagnosticsDescription": "Complete runtime state for troubleshooting",
-    "integration": "Decky system integration",
-    "integrationDescription": "Inspect package verification, installation, activation, and cleanup",
     "kernelActions": "Kernel module actions"
   },
   "defaults": {
@@ -63,7 +61,7 @@
     "confirm": {
       "input": "Restore every setting on the Input page to its default?",
       "audio": "Restore every setting on the Audio page to its default?",
-      "system": "Restore the System page loading policy to its default?"
+      "system": "Restore the Kernel Modules loading policy to its default?"
     }
   },
   "system": {
@@ -78,9 +76,17 @@
     },
     "distribution": "Distribution",
     "kernel": "Running kernel",
+    "installedSource": "Installed source",
+    "moduleStatus": {
+      "label": "Module status",
+      "missing": "Not installed",
+      "installed": "Installed, not loaded",
+      "loaded": "Loaded",
+      "foreign": "Foreign or unverifiable modules detected"
+    },
     "provider": "Provider",
     "security": "Module policy",
-    "release": "Signed release",
+    "release": "Network release",
     "ownership": "Manager ownership",
     "modules": "Kernel bundle",
     "modulesUnknown": "Module state is not available.",
@@ -112,11 +118,11 @@
       "invalid": "Verification failed"
     },
     "origin": {
-      "signed_release": "signed release",
-      "explicit_local_build": "local build"
+      "signed_release": "network download",
+      "explicit_local_build": "local reproducible build"
     },
     "releaseState": {
-      "unconfigured": "Trust key not configured",
+      "unconfigured": "Release metadata unavailable",
       "not_refreshed": "Not checked",
       "exact": "Exact bundle available",
       "no_exact": "No exact prebuilt bundle",
@@ -126,18 +132,64 @@
     "job": {
       "label": "Kernel operation",
       "kind": {
-        "refresh_releases": "Check signed releases",
+        "refresh_releases": "Check network releases",
         "install_prebuilt": "Install prebuilt bundle",
         "build_local": "Build exact local bundle",
         "load_selected": "Load selected",
         "load_last_known_good": "Load known good",
-        "unload": "Unload modules"
+        "unload": "Stop modules",
+        "remove": "Delete modules"
       },
       "state": {
         "idle": "Idle",
         "running": "Running",
         "succeeded": "Completed",
         "failed": "Failed"
+      },
+      "preparing": "Preparing…",
+      "elapsed": "{seconds}s elapsed",
+      "steps": "Step {completed} of {total}",
+      "resultManifest": "Result manifest: {manifest}",
+      "showDetails": "Show task record",
+      "hideDetails": "Hide task record",
+      "detailsHint": "View stage history and the bounded live log tail.",
+      "stage": {
+        "probing_platform": "Detecting SteamOS and the running kernel",
+        "fetching_release_index": "Downloading the release index",
+        "validating_release_index": "Validating the release index",
+        "validating_snapshot": "Validating the current release snapshot",
+        "fetching_manifest": "Downloading the module manifest",
+        "checking_cache": "Checking the local module cache",
+        "downloading_modules": "Downloading exact kernel modules",
+        "publishing_cache": "Publishing the verified module cache",
+        "selecting_candidate": "Selecting the loadable bundle",
+        "fetching_build_plan": "Downloading the local-build source plan",
+        "selecting_build_target": "Resolving the running kernel and headers",
+        "creating_build_workspace": "Creating the isolated build workspace",
+        "downloading_source": "Downloading kernel source",
+        "verifying_source": "Verifying kernel source",
+        "preparing_container": "Preparing the rootless Podman container",
+        "building_container_image": "Downloading and preparing the temporary toolchain",
+        "compiling_first": "Compiling kernel modules (first pass)",
+        "compiling_second": "Compiling kernel modules (second pass)",
+        "cleaning_container": "Cleaning the build container",
+        "comparing_builds": "Comparing the two build outputs",
+        "cleaning_workspace": "Cleaning the build workspace",
+        "validating_candidate": "Validating the candidate bundle",
+        "recording_attempt": "Recording the module transaction",
+        "loading_dependencies": "Loading kernel dependencies",
+        "loading_modules": "Loading DS5Bridge modules",
+        "qualifying_runtime": "Checking the module runtime",
+        "recording_loaded": "Recording loaded state",
+        "stopping_bridge": "Stopping the bridge",
+        "unloading_modules": "Unloading DS5Bridge modules",
+        "recording_stopped": "Recording stopped state",
+        "validating_kernel_state": "Validating module-manager state",
+        "validating_kernel_cache": "Validating the module cache",
+        "validating_kernel_residue": "Validating build and download residue",
+        "removing_build_storage": "Removing local-build storage",
+        "removing_kernel_files": "Deleting module files and caches",
+        "finalizing_cleanup": "Confirming the module environment is clean"
       }
     },
     "providerName": {
@@ -160,41 +212,78 @@
     },
     "appliesWhenIdle": "This policy takes effect after the active bridge stops.",
     "action": {
-      "refresh": "Refresh",
-      "install": "Install",
-      "build": "Build locally",
-      "load": "Load",
-      "unload": "Unload",
-      "remove": "Remove"
+      "refresh": "Detect again",
+      "refreshHint": "Recheck local-build prerequisites (running kernel, Podman, headers, and module-signing policy) without using the network.",
+      "install": "Download and install",
+      "build": "Build and install locally",
+      "load": "Load modules",
+      "unload": "Stop modules",
+      "remove": "Delete modules",
+      "installModules": "Install modules",
+      "installModulesHint": "Build for the complete current kernel locally, or check for an exact network download.",
+      "loadModules": "Load modules",
+      "loadModulesHint": "Load the verified bundle that exactly matches the running kernel.",
+      "stopModules": "Stop modules",
+      "stopModulesHint": "Stop the bridge and unload modules while keeping their files for a later load.",
+      "deleteModules": "Delete modules",
+      "deleteModulesHint": "Stop and unload automatically, then clean module files, caches, downloads, builds, and manager state.",
+      "openDiagnostics": "Open diagnostics"
+    },
+    "recovery": {
+      "runtimeBlocked": "The current kernel runtime is not safe to replace.",
+      "openDiagnosticsHint": "Review the loaded modules, native USB/audio objects, ownership evidence, and exact failure before changing anything.",
+      "useDiagnostics": "Open Diagnostics for the exact ownership and runtime evidence; DS5Bridge will not overwrite or remove an unverified runtime.",
+      "deleteStaleHint": "No modules are running, but an old boot or kernel record still blocks a clean install. Delete DS5Bridge's verified module state first."
     },
     "confirm": {
       "build": "Build a kernel module bundle for this exact running kernel?",
-      "remove": "Remove the cached DS5Bridge kernel bundle?"
+      "stop": "Stop the bridge and unload the kernel modules owned by DS5Bridge? Module files and caches will remain.",
+      "remove": "Deleting modules first stops the bridge and unloads modules owned by DS5Bridge, then cleans module files, verified caches, downloads, local builds, and module-manager state. It does not delete the Decky plugin or ordinary user settings. Continue?"
     },
+    "installSource": {
+      "title": "Install Kernel Modules",
+      "description": "DS5Bridge does not bundle kernel modules in the plugin. Choose a source matched to the complete current kernel release.",
+      "local": "Build and install locally",
+      "localHint": "Use rootless Podman to build for the complete running kernel with validated source and matching headers.",
+      "network": "Download and install modules",
+      "networkHint": "Download only a validated bundle whose architecture and complete kernel release match exactly.",
+      "loadBlockedHint": "You may still prepare a module bundle, but DS5Bridge cannot load it until the running kernel accepts it.",
+      "check": "Check network downloads",
+      "checking": "Checking network downloads",
+      "exactFound": "An exact match is available. You can now download and install it.",
+      "noExact": "No bundle matches the complete current kernel release; use a local build.",
+      "checkFailed": "The check failed. See the page error or Diagnostics.",
+      "close": "Close"
+    },
+    "moduleLoaded": "Loaded",
+    "moduleStopped": "Not loaded",
     "confirmAction": "Confirm",
     "cancelAction": "Cancel",
     "reason": {
       "status_not_probed": "Waiting for the system service status.",
       "not_implemented": "This action is not available in the current development build.",
-      "release_key_not_configured": "No production kernel-release signing key is configured. Remote installation is disabled.",
-      "release_not_refreshed": "Check signed releases before installing a prebuilt bundle.",
-      "release_no_exact_artifact": "No signed prebuilt bundle matches this exact architecture and kernel release.",
-      "release_artifact_revoked": "The exact signed bundle is revoked and cannot be installed or newly loaded.",
-      "release_refresh_failed": "The signed release status could not be refreshed.",
-      "release_fetch_failed": "The signed release could not be downloaded or verified.",
-      "release_index_rejected": "The signed release index was rejected as stale or conflicting.",
+      "release_key_not_configured": "Strict metadata verification is enabled, but no trusted release key is configured.",
+      "release_not_refreshed": "Check network releases before installing a prebuilt bundle.",
+      "release_no_exact_artifact": "No prebuilt bundle matches this exact architecture and kernel release.",
+      "release_artifact_revoked": "The exact network bundle is revoked and cannot be installed or newly loaded.",
+      "release_refresh_failed": "The network release status could not be refreshed.",
+      "release_fetch_failed": "The network release metadata could not be downloaded or verified.",
+      "release_index_rejected": "The release index was rejected as stale or conflicting.",
       "release_install_blocked": "A recorded kernel transaction prevents changing the selected bundle.",
       "release_not_installable": "The current release snapshot has no installable exact bundle.",
       "release_snapshot_stale": "The release snapshot no longer matches the running kernel or accepted index; refresh it.",
       "release_install_failed": "The prebuilt bundle could not be safely prepared or cached.",
       "kernel_state_invalid": "The persistent kernel-manager state is invalid or unsafe.",
-      "local_build_fetch_failed": "The signed local-build plan or source could not be downloaded and verified.",
-      "local_build_no_exact_target": "The signed local-build plan has no target for this exact architecture and kernel release.",
-      "local_build_requires_podman": "The canonical SteamOS build requires rootless Podman.",
+      "local_build_fetch_failed": "The local-build plan or source could not be downloaded or verified.",
+      "local_build_source_unpublished": "The project has not published the local-build plan or source assets required by this release. This is not a Podman, headers, or compiler configuration error on this machine.",
+      "local_build_requires_podman": "One-click local builds require rootless Podman; the toolchain is prepared inside a temporary container.",
+      "local_build_missing_headers": "Headers for the running kernel are missing. Refresh detection on SteamOS; on other Linux systems install headers that exactly match uname -r.",
+      "local_build_missing_executor_tools": "Trusted local-build executors (setpriv or rm) are missing. Install or repair the system base tools, then detect again; the build does not modify the host toolchain.",
+      "local_build_architecture_unsupported": "No local builder is available for this CPU architecture.",
+      "local_build_headers_unsafe": "The running-kernel headers path or contents are not trusted and will not be mounted.",
       "local_build_user_unavailable": "No authorized desktop user is available for the rootless build.",
-      "local_build_provider_unsupported": "This distribution has no canonical DS5Bridge local-build provider.",
-      "local_build_stage_too_low": "The built bundle is below the implementation stage required by this userspace release.",
-      "local_build_output_rejected": "The local-build output did not satisfy the signed plan and kernel bundle contract.",
+      "local_build_stage_too_low": "The project's published kernel source has not reached the implementation stage required by this userspace release. This is not a local compiler or user-testing failure.",
+      "local_build_output_rejected": "The local-build output did not satisfy the source plan and kernel bundle contract.",
       "local_build_not_reproducible": "The two isolated builds produced different artifacts.",
       "local_build_failed": "The isolated local kernel build failed.",
       "module_lifecycle_not_implemented": "Safe module removal is not enabled in this development build.",
@@ -203,6 +292,7 @@
       "module_signature_required": "This kernel requires a trusted module signature.",
       "module_already_loaded": "The selected bundle is already loaded.",
       "module_runtime_not_empty": "Existing DS5Bridge modules or USB/audio objects must be resolved before loading another bundle.",
+      "candidate_already_installed": "The exact current-kernel bundle is already installed; load or delete it before choosing another source.",
       "candidate_missing": "Install or build an exact bundle before loading.",
       "candidate_stale": "The selected bundle targets a different kernel.",
       "candidate_invalid": "The selected cache entry failed verification.",
@@ -256,82 +346,69 @@
   "connection": {
     "connecting": "Connecting to the bridge daemon…",
     "unreachable": "The bridge daemon is not running. Start ds5bridged, then this panel will connect on its own.",
-    "incompatible": "The daemon speaks protocol {theirs}; this interface speaks {ours}. Update whichever is older."
+    "incompatible": "The daemon speaks protocol {theirs}; this interface speaks {ours}. Update whichever is older.",
+    "badge": {
+      "connecting": "Connecting",
+      "unreachable": "Daemon unavailable",
+      "incompatible": "Update required"
+    }
   },
   "bootstrap": {
-    "title": "Install DS5Bridge system service",
+    "title": "DS5Bridge system components",
     "checking": "Checking the bundled userspace payload and system installation…",
     "error": "The fixed bootstrap could not verify or inspect this installation.",
     "retry": "Check again",
     "missing": "The system service is not installed.",
+    "damaged": "A DS5Bridge release ({release}) is recorded, but its managed system integration is incomplete or no longer matches it.",
     "installed": "System files are installed from release {release}.",
     "package": "Bundled userspace version: {version}",
-    "activation": "Installation is complete. Restart Steam Deck, or explicitly activate now after reviewing the disruption below. Installation itself did not restart Bluetooth or load a module.",
-    "active": "Bluetooth and the DS5Bridge service were activated. This panel will connect to the daemon automatically.",
-    "activationConfirm": "Activation immediately restarts system services and interrupts Bluetooth connections. Confirm these fixed actions:",
+    "serviceReady": "The DS5Bridge management service is ready; installation has not restarted Bluetooth or audio services.",
+    "recovery": "The system components are installed, but the DS5Bridge management service is not running. Restoring it does not restart Bluetooth.",
+    "kernelBlocked": "Finish installing, updating, or restoring the DS5Bridge userspace components from Overview before changing kernel modules.",
     "confirm": "Confirm these fixed root-owned changes:",
     "working": "Installing…",
-    "workingActivate": "Activating…",
-    "workingRemove": "Removing system integration…",
-    "workingPurge": "Purging retained state…",
-    "activationChange": {
-      "bluetooth": "Restart bluetooth.service so BlueZ loads the verified DS5Bridge hook. Every connected Bluetooth device, including controllers, will disconnect.",
-      "service": "Restart ds5bridge.service after Bluetooth; any active DS5Bridge session is stopped first and the control daemon starts again.",
-      "module": "The daemon may load the exact manager-owned kernel bundle according to the saved startup policy. No unverified module is accepted."
-    },
+    "workingRepair": "Repairing…",
+    "workingStart": "Restoring…",
+    "workingSetup": "Completing setup…",
     "change": {
       "versioned": "Copy the verified daemon and Bluetooth hook below /var/lib/ds5bridge/versions/ and atomically update /var/lib/ds5bridge/current.",
       "service": "Write /etc/systemd/system/ds5bridge.service and /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf, then create /etc/systemd/system/multi-user.target.wants/ds5bridge.service for the next boot.",
       "audio": "Write /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf.",
-      "noStart": "Do not start or restart services and do not load a kernel module during installation."
+      "startsService": "After installation, start only the DS5Bridge management service; do not restart Bluetooth or load a kernel module.",
+      "updateStopsBridge": "If bridging is active, update stops the bridge and old management daemon before switching versions; the controller is handed back, but Bluetooth is not restarted at this step.",
+      "updateRequiresSetup": "After an update, integration returns to pending. Loaded modules may remain, but bridging stays blocked until the service refresh is completed again.",
+      "repairStopsBridge": "Repair stops any old bridge and management daemon before restoring the verified system components; the controller is handed back, but Bluetooth is not restarted at this step.",
+      "repairRequiresSetup": "After repair, integration returns to pending. Loaded modules may remain, but bridging stays blocked until the service refresh is completed again."
     },
-    "maintenance": {
-      "title": "Decky system integration",
-      "installed": "Decky-managed system integration is installed from release {release}.",
-      "notInstalled": "No verified Decky-managed system integration is installed.",
-      "removed": "System integration was removed. Versioned userspace, settings, manager state and verified kernel cache remain under /var/lib/ds5bridge.",
-      "purged": "The validated DS5Bridge retained state was permanently purged.",
-      "refresh": "Recheck removal readiness",
-      "confirm": "System removal stops the daemon and interrupts Bluetooth. Confirm these fixed actions:",
-      "purgeConfirm": "Purge permanently deletes validated DS5Bridge data. Confirm this separate fixed action:",
-      "retainedData": "Validated retained data: {data}",
-      "blocked": {
-        "runtime_not_empty": "Stop the bridge and unload the manager-owned project kernel bundle before removing system integration.",
-        "not_installed": "There is no verified system integration to remove."
-      },
-      "purgeBlocked": {
-        "retained_state_unsafe": "Purge is blocked because an unknown schema, file, link, owner or mode exists under /var/lib/ds5bridge.",
-        "no_retained_state": "There is no retained DS5Bridge state to purge.",
-        "system_integration_present": "Remove all verified DS5Bridge system integration before purging retained state.",
-        "daemon_running": "Stop the DS5Bridge daemon before purging retained state.",
-        "runtime_not_empty": "Unload the manager-owned kernel bundle and clear project runtime objects before purging retained state."
-      },
+    "overview": {
+      "installHint": "Install the manifest-verified userspace components and start the management service; this does not bundle or load modules or restart Bluetooth.",
+      "repairHint": "Restore the verified userspace components and restart the management service. This may stop an old bridge; Bluetooth and audio are not restarted yet, and setup must be completed again.",
+      "startHint": "Restore only the management service without restarting Bluetooth or audio services.",
+      "setupHint": "After modules are loaded, refresh the audio policy and Bluetooth hook; all Bluetooth devices disconnect briefly."
+    },
+    "setup": {
+      "title": "Complete first-time setup",
+      "required": "The kernel modules are loaded. The current WirePlumber and BlueZ instances must still read the new integration before bridging can start.",
+      "completed": "System integration is active. Reconnect the DualSense; DS5Bridge starts bridging when it appears, and the switch below can stop or start it again.",
+      "confirm": "This briefly refreshes desktop audio policy and disconnects every Bluetooth device. Confirm these fixed actions:",
       "change": {
-        "daemon": "Stop ds5bridge.service. Removal is available only after the bridge is stopped and project kernel/runtime objects are gone.",
-        "files": "Remove only the verified ds5bridge.service unit, Bluetooth hook drop-in, multi-user.target.wants link and WirePlumber rule.",
-        "bluetooth": "Reload systemd, then restart bluetooth.service so BlueZ unloads the hook. Every connected Bluetooth device will disconnect.",
-        "retain": "Keep /var/lib/ds5bridge, including versioned userspace, settings, manager state and verified kernel cache. Purge is separate and is not performed here."
-      },
-      "purgeChange": {
-        "versions": "Delete the validated /var/lib/ds5bridge/current link and every schema-1 versioned userspace release.",
-        "settings": "Delete supported settings.json and lifecycle.json data.",
-        "kernel": "Delete supported kernel-manager state, verified cache, bounded downloads and recorded local-build workspaces.",
-        "safety": "Refuse unknown schemas or extra paths. Do not restart services, touch Bluetooth or load/unload a module. Rootless Podman storage is removed only as its recorded user."
+        "wireplumber": "Restart wireplumber.service for the current SteamOS user so the DS5Bridge USB audio rule takes effect; desktop audio routing refreshes briefly.",
+        "bluetooth": "Then restart bluetooth.service so BlueZ loads the verified DS5Bridge hook; every connected Bluetooth device disconnects.",
+        "reconnect": "Reconnect the DualSense after the services return; the system verifies that both new service instances started after this installation."
       }
     },
     "action": {
-      "install": "Review installation",
-      "update": "Review update",
-      "activate": "Review activation",
-      "remove": "Review system removal",
-      "purge": "Review permanent purge",
+      "install": "Install DS5Bridge",
+      "repair": "Repair DS5Bridge",
+      "update": "Update DS5Bridge",
+      "start": "Restore DS5Bridge",
+      "completeSetup": "Refresh services and finish setup",
       "cancel": "Cancel",
       "confirm": {
         "install": "Confirm installation",
+        "repair": "Confirm repair",
         "update": "Confirm update",
-        "activate": "Restart Bluetooth and activate",
-        "remove": "Stop services and remove integration",
-        "purge": "Permanently purge validated data"
+        "completeSetup": "Confirm refresh and finish setup"
       }
     }
   },
@@ -362,7 +439,7 @@
     "connection": "connection",
     "protocol": "protocol",
     "loadPolicy": "load policy",
-    "release": "signed release",
+    "release": "network release",
     "releaseDetail": "release detail",
     "selectedCandidate": "selected candidate",
     "selectedCandidateDetail": "selection detail",

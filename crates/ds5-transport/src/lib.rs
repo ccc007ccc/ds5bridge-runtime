@@ -24,7 +24,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -265,6 +265,10 @@ pub enum Sent {
 pub struct Transmitter<S: ReportSink> {
     sink: S,
     inbox: Receiver<Message>,
+    /// First non-audio message encountered while collapsing an audio burst.
+    /// It is processed before reading the channel again, so interactive USB
+    /// output retains its exact order relative to the audio around it.
+    pending: Option<Message>,
     metrics: Arc<Metrics>,
 
     /// Shared by every report; see the module documentation.
@@ -360,6 +364,7 @@ impl<S: ReportSink> Transmitter<S> {
         Transmitter {
             sink,
             inbox,
+            pending: None,
             metrics,
             sequence: 0,
             packet_counter: 0,
@@ -478,12 +483,24 @@ impl<S: ReportSink> Transmitter<S> {
                 // a shutdown guarantee, not a poll interval.
                 .unwrap_or(Duration::from_millis(200));
 
-            match self.inbox.recv_timeout(wait) {
+            let received = self
+                .pending
+                .take()
+                .map_or_else(|| self.inbox.recv_timeout(wait), Ok);
+            let mut stop_after_dispatch = false;
+            match received {
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Message::Audio(pair)) => {
+                    self.accept(Message::Audio(pair));
+                    stop_after_dispatch = self.absorb_audio_burst();
+                }
                 Ok(message) => self.accept(message),
                 Err(RecvTimeoutError::Timeout) => {}
             }
             self.dispatch();
+            if stop_after_dispatch {
+                break;
+            }
             if self.transport_failed {
                 break;
             }
@@ -493,6 +510,30 @@ impl<S: ReportSink> Transmitter<S> {
         if self.mic_active && !self.transport_failed {
             self.mic_active = false;
             self.send_handshake();
+        }
+    }
+
+    /// Move a consecutive producer burst into the already bounded audio queue.
+    ///
+    /// The outer channel may contain mixed audio and interactive controller
+    /// state. Only adjacent audio is drained: the first control message is
+    /// retained for the next loop, which preserves every changed trigger,
+    /// rumble and light update one-for-one. Once audio reaches `queue`, its
+    /// existing drop-oldest latency bound applies immediately instead of only
+    /// after an arbitrarily large channel backlog has been consumed.
+    fn absorb_audio_burst(&mut self) -> bool {
+        loop {
+            match self.inbox.try_recv() {
+                Ok(Message::Audio(pair)) => self.accept(Message::Audio(pair)),
+                Ok(Message::Stop) => return true,
+                Ok(message) => {
+                    debug_assert!(self.pending.is_none());
+                    self.pending = Some(message);
+                    return false;
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => return true,
+            }
         }
     }
 
@@ -1084,6 +1125,41 @@ mod tests {
             t.accept(Message::Audio(pair()));
         }
         assert_eq!(t.queue.len(), MAX_QUEUE, "the queue is a latency bound");
+    }
+
+    #[test]
+    fn a_channel_audio_burst_is_bounded_without_crossing_the_next_control_message() {
+        let (mut t, tx, reports) = transmitter();
+        for _ in 0..(MAX_QUEUE * 3) {
+            tx.send(Message::Audio(pair())).unwrap();
+        }
+        tx.send(Message::Output(rumble(0x77))).unwrap();
+
+        let first = t.inbox.recv_timeout(Duration::ZERO).unwrap();
+        assert!(matches!(&first, Message::Audio(_)));
+        t.accept(first);
+        assert!(!t.absorb_audio_burst());
+        assert_eq!(
+            t.queue.len(),
+            MAX_QUEUE,
+            "the burst must enter the bounded queue"
+        );
+        assert!(matches!(t.pending.as_ref(), Some(Message::Output(_))));
+
+        assert_eq!(t.dispatch(), Some(Sent::Audio));
+        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
+
+        let control = t
+            .pending
+            .take()
+            .expect("control message must remain ordered");
+        t.accept(control);
+        assert_eq!(t.dispatch(), Some(Sent::State));
+        let report = reports
+            .try_recv()
+            .expect("the following state must be preserved");
+        assert_eq!(report[0], 0x31);
+        assert_eq!(report[3 + 2], 0x77);
     }
 
     #[test]

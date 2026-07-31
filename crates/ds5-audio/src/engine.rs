@@ -13,7 +13,7 @@
 //! together, and apart from this.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -175,7 +175,7 @@ pub enum Command {
 
 /// Encodes application audio into frame pairs and decodes the microphone.
 pub struct Engine {
-    outbox: Sender<Message>,
+    outbox: SyncSender<Message>,
     /// Engine controls stay on their own channel so codec state never crosses
     /// into the controller-output scheduler.
     speaker_switch: Receiver<Command>,
@@ -374,7 +374,7 @@ impl CodecDebug {
 
 impl Engine {
     pub fn new(
-        outbox: Sender<Message>,
+        outbox: SyncSender<Message>,
         speaker_switch: Receiver<Command>,
         shared: Arc<Shared>,
         metrics: Arc<Metrics>,
@@ -890,7 +890,7 @@ mod tests {
         Arc<ByteRing>,
         Arc<ByteRing>,
     ) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let (_switch_tx, switch_rx) = mpsc::channel();
         let shared = Arc::new(Shared::new());
         // Sized as production sizes them: one maximum-quantum callback is a

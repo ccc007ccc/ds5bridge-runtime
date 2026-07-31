@@ -26,9 +26,10 @@ hook 的 UHID 设备只是内部蓝牙入口。游戏和桌面音频客户端只
 选择、下载和本地构建编排。
 
 独立 `ds5bridge-kernel` 仓库负责 `ds5bridge_vhci`、
-`ds5bridge_gadget`、固定构建器、目标矩阵、资格测试和签名发布。普通包不包含
-`.ko`。内核模块只提供虚拟高速 HCD/UDC、调度与项目 UAC function；蓝牙策略、
-USB 描述符、Feature、Opus 和手柄逻辑留在用户态。
+`ds5bridge_gadget`、源码发布 builder、正式预编译的精确内核资格矩阵、资格测试
+和可选签名流程。普通包不包含 `.ko`；可下载精确匹配的预编译产物，也可用同一
+源码为当前运行内核本地构建。内核模块只提供虚拟高速 HCD/UDC、调度与项目 UAC
+function；蓝牙策略、USB 描述符、Feature、Opus 和手柄逻辑留在用户态。
 
 模块不进入启动关键路径。完整 `uname -r`、vermagic、架构、ABI 和 manifest
 必须精确匹配；失败时桥接不可用，不切换到旧后端。
@@ -90,7 +91,7 @@ ALSA 和 worker。阻塞启动/停止不在 phase lock 内执行。
 显式停止先拆 USB 再归还手柄。运行对象只在 ConfigFS/`/run`。持久偏好只有
 `/var/lib/ds5bridge/settings.json`，版本化、私有并原子替换。输入页和音频页各由
 一次 scope-aware daemon 请求恢复默认值，因此前端不会把某一页恢复一半，也不会
-覆盖其他页面拥有的设置。系统页通过同一版本化控制协议恢复单独持久化的内核加载
+覆盖其他页面拥有的设置。内核模块页通过同一版本化控制协议恢复单独持久化的加载
 策略。
 
 teardown 若不能证明 USB/ALSA 对象消失，就进入 `blocked` 并停止自动 attach。
@@ -123,8 +124,8 @@ backend 因 manifest 的 `root` flag 也以 root 运行，但只作为控制/boo
 客户端。Decky 更新和卸载都会停止插件进程，所以长期服务不能依赖插件进程存活。
 
 Decky Loader 按文件位置执行根目录 `main.py`，且只把插件的 `py_modules` 目录
-加入 Python module path。因此 DS5Bridge 的 Python bootstrap/purge 代码组成其中
-私有的 `ds5bridge_backend` package。Decky 前端是适配 Steam 的纵向页面栈：概览
+加入 Python module path。因此 DS5Bridge 的 Python bootstrap/purge 代码
+组成其中私有的 `ds5bridge_backend` package。Decky 前端是适配 Steam 的纵向页面栈：概览
 不拦截 B，每个子页通过 `Focusable.onCancelButton` 返回，每个交互项都是全宽
 CommonUI 焦点行，下拉与滑杆保持左右调节语义。桌面 shell 保留较宽的 HTML 布局；
 两个 shell 共享同一 core 状态、协议、校验和 bridge hook，只分离导航与控件呈现。
@@ -132,22 +133,43 @@ CommonUI 焦点行，下拉与滑杆保持左右调节语义。桌面 shell 保�
 桌面 Tauri shell 是非特权进程。两个前端使用同一个版本化、逐行 Unix socket
 协议；所有授权、所有权和状态校验都在 daemon 内，UI 按钮不是信任边界。
 
-bootstrap 只提供固定的 install/activate/remove/purge/status 动词，不接受 shell
-片段或任意路径。安装写入不可变版本并原子发布集成；激活单独确认；remove 保留
-设置和内核状态；purge 先验证 retained-state schema，再逐项删除。
+面板只公开固定的 status、install、daemon-start 和 setup-completion 动词，不接受
+shell 片段或任意路径。安装写入不可变版本、验证精确 manifest、原子发布集成，并且
+只启动管理 daemon；不会重启 Bluetooth、刷新 WirePlumber 或加载模块。
+
+bootstrap 会把当前 boot ID，以及安装时 BlueZ 和 WirePlumber 的 systemd invocation
+ID 写入经 schema 验证的 `/var/lib/ds5bridge/integration-activation.json`，并把同样
+受验证的 `/var/lib/ds5bridge/integration-readiness.json` 置为待确认。daemon
+加载并验证内核 bundle 后，“完成首次设置”先重启当前 SteamOS 用户的 WirePlumber，
+再重启 Bluetooth。只有两个当前 invocation
+ID 都不同于安装基线且 readiness 已确认，或二者都在后续 boot 中处于活动状态，才
+认定集成生效。桥接入口与自动附加循环都会读取这个门禁，所以用户态更新后不能在旧
+Bluetooth hook 尚未刷新时提前桥接。它们还会把固定的 systemd、Bluetooth 和
+WirePlumber 文件与当前不可变版本逐项比较；集成缺失或被修改时失败关闭，并让概览
+引导用户修复。因此页面刷新和 SteamOS 重启都恢复真实状态，不信任内存中的 UI
+标记。bootstrap 与
+daemon 的所有内核生命周期事务还共同持有
+`/var/lib/ds5bridge/.bootstrap.lock`；构建、加载、停止或删除运行期间，用户态更新和
+服务刷新会在停止 daemon 之前明确拒绝，不能截断长事务。Decky Loader
+替换插件版本时也会调用同一个 backend 卸载 hook，因此 DS5Bridge 不在该 hook 中
+清理持久宿主状态。“删除模块”事务负责停止、卸载并清理管理器拥有的模块和构建状态；
+插件目录只由 Loader 删除。
 
 ## 内核获取与回滚
 
-内嵌 consumer contract 固定仓库、schema、公钥、bundle 名、描述符 revision、
-模块 ABI、加载顺序和最低产品 Stage。
+内嵌 consumer contract 固定仓库、schema、metadata 签名策略、可选公钥、bundle
+名、描述符 revision、模块 ABI、加载顺序和最低产品 Stage。
 
 ```text
 请求桥接
-  -> 识别发行版和精确内核目标
-  -> 验证缓存或签名稳定索引
+  -> 识别发行版和当前完整内核版本
+  -> 按配置的 metadata 策略获取并验证稳定索引
   -> 选择完整 uname -r + 架构
-  -> 验证 manifest、签名、hash、ELF 和依赖
-  -> 没有产物时提供已签名源码的规范本地双构建
+  -> 验证 manifest、hash、ELF、依赖与可选签名
+  -> 没有产物时从源码计划解析当前内核本地构建
+       SteamOS：在临时容器中推导并下载精确 Valve headers
+       其他 Linux：只读挂载已安装的 uname -r build tree
+  -> 准备临时编译链，禁网双构建并验证同一合同
   -> 记录 pending
   -> 固定顺序加载并做健康检查
        成功：记录 ownership 与 last-known-good
@@ -156,7 +178,9 @@ bootstrap 只提供固定的 install/activate/remove/purge/status 动词，不�
 
 缓存与状态位于 `/var/lib/ds5bridge/kernel`。未知 schema fail-closed。跨重启
 遗留 pending 会隔离精确 manifest，避免无限重试可能崩溃的 bundle。稳定索引按
-完整架构和内核版本 append-only，撤销通过新的签名索引表达。
+完整架构和内核版本 append-only，撤销通过新索引表达。项目 metadata 签名默认
+关闭，严格部署仍可要求保留的 Minisign 信任链；关闭 metadata 签名不会关闭
+hash、ABI、Stage、vermagic 或所有权验证。
 
 SteamOS 是主要 provider。Debian/Ubuntu、RPM、Arch 共用 probe 和包契约，但包
 级逻辑通过不代表运行或硬件支持。
