@@ -9,10 +9,9 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current public `v0.1.3` release is an Installer Preview. Starting with
-`v0.1.4`, an off-by-default developer mode allows the product Stage 7 candidate
-to use the normal install, local-build, validation, and load path. Production
-mode still accepts only Stage 8 or later.
+The current `v0.1.5` release is a Stage 7 test candidate. Its off-by-default
+developer mode lets that candidate use the normal install, local-build,
+validation, and load path. Production mode still accepts only Stage 8 or later.
 
 ## SteamOS and Decky
 
@@ -36,9 +35,11 @@ daemon when necessary, republishes the verified integration, starts the daemon
 again and returns setup to pending. It still does not restart Bluetooth or
 WirePlumber by itself.
 
-Overview next offers **Install modules** and **Load modules**. Only after the
-verified bundle is loaded does **Complete first-time setup** appear. That fixed,
-confirmed action first restarts the current SteamOS user's
+Overview next shows the real module phase and one primary action that opens
+**Kernel Modules**. Local build, network check, load, stop, and delete appear
+there according to that phase. Only after the verified bundle is loaded does
+**Complete first-time setup** appear. That fixed, confirmed action first restarts
+the current SteamOS user's
 `wireplumber.service`, then restarts `bluetooth.service`; desktop audio routing
 refreshes briefly and every Bluetooth device disconnects. DS5Bridge records the
 systemd instance IDs present when userspace was installed and considers setup
@@ -59,7 +60,7 @@ mode**, read the warning, and explicitly confirm. The daemon persists that
 choice and changes only the minimum product stage from 8 to 7. ABI, complete
 kernel release, headers identity, hashes, ELF metadata, dependencies, vermagic,
 and byte-for-byte double-build checks remain unchanged. The mode stays visible
-on Overview, the install modal, Kernel Modules, and Diagnostics. Delete modules
+on Overview, Kernel Modules, and Diagnostics. Delete modules
 before turning it off so a Stage 7 runtime, cache, or local build cannot become
 residue that production mode refuses to manage.
 
@@ -78,8 +79,8 @@ management page.
 
 ## SteamOS kernel modules
 
-Overview advances through **Install modules**, **Load modules**, and bridge
-control. Install offers two sources:
+Overview shows the current module phase and opens the Kernel Modules page. That
+page exposes two preparation sources directly, without a detached modal:
 
 - **Build and install locally** performs two rootless-Podman builds for the
   complete current `uname -r`;

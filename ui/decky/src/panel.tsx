@@ -1,10 +1,8 @@
 import {
-  ConfirmModal,
   Focusable,
   ProgressBarWithInfo,
   SteamSpinner,
   ToggleField,
-  showModal,
 } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -48,7 +46,6 @@ import {
   type LifecycleJobStatus,
   type LifecycleStatus,
   type SettingsScope,
-  type Status,
 } from "@ds5bridge/core";
 
 import {
@@ -60,7 +57,6 @@ import {
   PageSection,
   Rows,
   Slider,
-  confirmAction,
 } from "./common.js";
 
 type Page = "overview" | "input" | "audio" | "system" | "diagnostics";
@@ -82,46 +78,10 @@ function capabilityReason(reason: string | undefined): string | undefined {
   return reason ? tOptional(`system.reason.${reason}`) ?? reason : undefined;
 }
 
-function modulesReady(system: LifecycleStatus): boolean {
-  return (
-    system.state === "module_loaded" &&
-    system.bundle.state === "loaded_compatible" &&
-    system.bundle.ownership.state === "owned" &&
-    system.bundle.ownership.current_boot_recorded
-  );
-}
-
-/**
- * A runtime that is not empty must be dealt with before a different bundle
- * can be selected.  The daemon exposes the individual native objects as well
- * as the module aggregate because a half-torn-down load can leave only one of
- * them behind.  Treating only `bundle.state` as authoritative would turn that
- * residue into a misleading "Install" button.
- */
-function runtimeEmpty(system: LifecycleStatus): boolean {
-  return (
-    system.bundle.state === "missing" &&
-    !system.bundle.udc_present &&
-    !system.bundle.uac_state_present &&
-    !system.bundle.uac_device_present
-  );
-}
-
 function ownershipReason(system: LifecycleStatus): string | undefined {
   return system.bundle.ownership.reason
     ? t(`system.ownershipReason.${system.bundle.ownership.reason}`)
     : undefined;
-}
-
-function moduleRuntimeBlocked(system: LifecycleStatus): boolean {
-  // A current-boot record is handled by the explicit Stop recovery action.
-  // Every other non-empty runtime is either foreign, partial, or left behind
-  // by an interrupted teardown; none of those states is safe to overwrite
-  // with an Install operation.
-  if (system.bundle.ownership.current_boot_recorded) return false;
-  if (system.bundle.ownership.state === "missing") return !runtimeEmpty(system);
-  if (system.bundle.ownership.state === "stale") return !runtimeEmpty(system);
-  return true;
 }
 
 function moduleRuntimeBlockMessage(system: LifecycleStatus): string {
@@ -234,15 +194,6 @@ function ConnectionState({ bridge, bootstrap }: { bridge: Bridge; bootstrap?: Bo
   return <Notice tone={bridge.connection.kind === "incompatible" ? "bad" : "warn"}>{message}</Notice>;
 }
 
-function confirmationList(intro: string, keys: string[]) {
-  return (
-    <div>
-      <p>{intro}</p>
-      <ul>{keys.map((key) => <li key={key}>{t(key)}</li>)}</ul>
-    </div>
-  );
-}
-
 function bootstrapReadyForKernel(bootstrap: BootstrapController | undefined): boolean {
   return !bootstrap || (
     bootstrap.phase === "ready" &&
@@ -264,6 +215,10 @@ function BootstrapPrimary({
   bridgeActive: boolean;
   kernelOperationRunning: boolean;
 }) {
+  const [confirmation, setConfirmation] = useState<"install" | "setup" | null>(null);
+  useEffect(() => {
+    if (bootstrap?.phase === "ready") setConfirmation(null);
+  }, [bootstrap?.phase]);
   if (!bootstrap) return null;
   if (bootstrap.phase === "checking" || bootstrap.phase === "idle") {
     return (
@@ -297,6 +252,20 @@ function BootstrapPrimary({
   const actionBlocked = busy || kernelOperationRunning;
   if (!status.installed || status.update_available) {
     const action = bootstrapInstallAction(status);
+    const changes = [
+      "bootstrap.change.versioned",
+      "bootstrap.change.service",
+      "bootstrap.change.audio",
+      "bootstrap.change.startsService",
+      ...(action === "update" ? [
+        "bootstrap.change.updateStopsBridge",
+        "bootstrap.change.updateRequiresSetup",
+      ] : []),
+      ...(action === "repair" ? [
+        "bootstrap.change.repairStopsBridge",
+        "bootstrap.change.repairRequiresSetup",
+      ] : []),
+    ];
     return (
       <PageSection title={t("bootstrap.title")}>
         <Notice tone={action === "install" ? "bad" : "warn"}>
@@ -307,40 +276,44 @@ function BootstrapPrimary({
             : t("bootstrap.missing")}
           <div>{t("bootstrap.package", { version: status.package_version })}</div>
         </Notice>
-        <ActionItem
-          label={busy
-            ? t(action === "repair" ? "bootstrap.workingRepair" : "bootstrap.working")
-            : t(`bootstrap.action.${action}`)}
-          description={t(
-            action === "repair"
-              ? "bootstrap.overview.repairHint"
-              : "bootstrap.overview.installHint",
-          )}
-          icon={action === "repair"
-            ? <FaSyncAlt aria-hidden="true" />
-            : <FaDownload aria-hidden="true" />}
-          disabled={actionBlocked}
-          testId={`bootstrap-${action}`}
-          onClick={() => confirmAction({
-            title: t(`bootstrap.action.${action}`),
-            description: confirmationList(t("bootstrap.confirm"), [
-              "bootstrap.change.versioned",
-              "bootstrap.change.service",
-              "bootstrap.change.audio",
-              "bootstrap.change.startsService",
-              ...(action === "update" ? [
-                "bootstrap.change.updateStopsBridge",
-                "bootstrap.change.updateRequiresSetup",
-              ] : []),
-              ...(action === "repair" ? [
-                "bootstrap.change.repairStopsBridge",
-                "bootstrap.change.repairRequiresSetup",
-              ] : []),
-            ]),
-            confirmLabel: t(`bootstrap.action.confirm.${action}`),
-            onConfirm: bootstrap.install,
-          })}
-        />
+        {confirmation === "install" ? (
+          <>
+            <Notice>
+              {t("bootstrap.confirm")}
+              <ul>{changes.map((key) => <li key={key}>{t(key)}</li>)}</ul>
+            </Notice>
+            <ActionItem
+              label={busy
+                ? t(action === "repair" ? "bootstrap.workingRepair" : "bootstrap.working")
+                : t(`bootstrap.action.confirm.${action}`)}
+              icon={<FaDownload aria-hidden="true" />}
+              disabled={actionBlocked}
+              testId="bootstrap-confirm"
+              onClick={bootstrap.install}
+            />
+            <ActionItem
+              label={t("bootstrap.action.cancel")}
+              disabled={busy}
+              testId="bootstrap-cancel"
+              onClick={() => setConfirmation(null)}
+            />
+          </>
+        ) : (
+          <ActionItem
+            label={t(`bootstrap.action.${action}`)}
+            description={t(
+              action === "repair"
+                ? "bootstrap.overview.repairHint"
+                : "bootstrap.overview.installHint",
+            )}
+            icon={action === "repair"
+              ? <FaSyncAlt aria-hidden="true" />
+              : <FaDownload aria-hidden="true" />}
+            disabled={actionBlocked}
+            testId={`bootstrap-${action}`}
+            onClick={() => setConfirmation("install")}
+          />
+        )}
       </PageSection>
     );
   }
@@ -363,24 +336,43 @@ function BootstrapPrimary({
     return (
       <PageSection title={t("bootstrap.setup.title")}>
         <Notice tone="warn">{t("bootstrap.setup.required")}</Notice>
-        <ActionItem
-          label={busy ? t("bootstrap.workingSetup") : t("bootstrap.action.completeSetup")}
-          description={t("bootstrap.overview.setupHint")}
-          icon={<FaSyncAlt aria-hidden="true" />}
-          disabled={actionBlocked}
-          testId="bootstrap-complete-setup"
-          onClick={() => confirmAction({
-            title: t("bootstrap.action.completeSetup"),
-            description: confirmationList(t("bootstrap.setup.confirm"), [
-              "bootstrap.setup.change.wireplumber",
-              "bootstrap.setup.change.bluetooth",
-              "bootstrap.setup.change.reconnect",
-            ]),
-            confirmLabel: t("bootstrap.action.confirm.completeSetup"),
-            destructive: true,
-            onConfirm: bootstrap.completeSetup,
-          })}
-        />
+        {confirmation === "setup" ? (
+          <>
+            <Notice tone="bad">
+              {t("bootstrap.setup.confirm")}
+              <ul>{[
+                "bootstrap.setup.change.wireplumber",
+                "bootstrap.setup.change.bluetooth",
+                "bootstrap.setup.change.reconnect",
+              ].map((key) => <li key={key}>{t(key)}</li>)}</ul>
+            </Notice>
+            <ActionItem
+              label={busy
+                ? t("bootstrap.workingSetup")
+                : t("bootstrap.action.confirm.completeSetup")}
+              icon={<FaSyncAlt aria-hidden="true" />}
+              disabled={actionBlocked}
+              destructive
+              testId="bootstrap-setup-confirm"
+              onClick={bootstrap.completeSetup}
+            />
+            <ActionItem
+              label={t("bootstrap.action.cancel")}
+              disabled={busy}
+              testId="bootstrap-setup-cancel"
+              onClick={() => setConfirmation(null)}
+            />
+          </>
+        ) : (
+          <ActionItem
+            label={t("bootstrap.action.completeSetup")}
+            description={t("bootstrap.overview.setupHint")}
+            icon={<FaSyncAlt aria-hidden="true" />}
+            disabled={actionBlocked}
+            testId="bootstrap-complete-setup"
+            onClick={() => setConfirmation("setup")}
+          />
+        )}
       </PageSection>
     );
   }
@@ -392,150 +384,6 @@ function BootstrapPrimary({
     );
   }
   return null;
-}
-
-function InstallSourceModal({ bridge, close }: { bridge: Bridge; close: () => void }) {
-  const [snapshot, setSnapshot] = useState<Status>(bridge.status);
-  const openedJobId = useRef(bridge.status.system.job.id);
-  const [connectionKind, setConnectionKind] = useState(() => bridge.currentConnection().kind);
-  const [checking, setChecking] = useState(false);
-  const [checkStartedAt, setCheckStartedAt] = useState<number | null>(null);
-  const [previousCheckJobId, setPreviousCheckJobId] = useState<number | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const system = snapshot.system;
-  const exactDownload = system.release.state === "exact" && system.actions.install_prebuilt.available;
-  const networkCapability = exactDownload
-    ? system.actions.install_prebuilt
-    : system.actions.refresh_releases;
-  const signatureBlocksLoading = system.actions.load.reason === "module_signature_required";
-  const operationBusy = system.job.state === "running";
-  const checkJob = previousCheckJobId !== null &&
-    system.job.id !== previousCheckJobId &&
-    system.job.kind === "refresh_releases"
-    ? system.job
-    : null;
-  const observedJob = system.job.id !== openedJobId.current && system.job.state !== "idle"
-    ? system.job
-    : null;
-  const visibleJob = checkJob ?? observedJob;
-
-  useEffect(() => {
-    const synchronize = () => {
-      const next = bridge.currentStatus();
-      setSnapshot((current) => current === next ? current : next);
-      setConnectionKind(bridge.currentConnection().kind);
-    };
-    synchronize();
-    const timer = window.setInterval(synchronize, 200);
-    return () => window.clearInterval(timer);
-  }, [bridge]);
-
-  const checkDownloads = async () => {
-    const previousJobId = bridge.currentStatus().system.job.id;
-    setPreviousCheckJobId(previousJobId);
-    setChecking(true);
-    setCheckStartedAt(Date.now());
-    setMessage(null);
-    const next = await bridge.refreshSystem();
-    setChecking(false);
-    setCheckStartedAt(null);
-    const latest = next ?? bridge.currentStatus();
-    setSnapshot(latest);
-    if (!next) {
-      const latestJob = latest.system.job;
-      const hasCurrentFailure = latestJob.id !== previousJobId &&
-        latestJob.kind === "refresh_releases" &&
-        latestJob.state === "failed";
-      setMessage(hasCurrentFailure ? null : t("system.installSource.checkFailed"));
-      return;
-    }
-    setMessage(
-      next.system.release.state === "exact" && next.system.actions.install_prebuilt.available
-        ? t("system.installSource.exactFound")
-        : capabilityReason(next.system.actions.install_prebuilt.reason) ?? t("system.installSource.noExact"),
-    );
-  };
-
-  return (
-    <ConfirmModal
-      strTitle={t("system.installSource.title")}
-      strDescription={(
-        <div>
-          <Notice>{t("system.installSource.description")}</Notice>
-          {system.developer_mode ? (
-            <Notice tone="warn">
-              {t("system.developer.active", { stage: system.minimum_implementation_stage })}
-            </Notice>
-          ) : null}
-          {signatureBlocksLoading ? (
-            <Notice tone="warn">
-              {capabilityReason(system.actions.load.reason)} {t("system.installSource.loadBlockedHint")}
-            </Notice>
-          ) : null}
-          {connectionKind !== "connected" ? (
-            <Notice tone="bad">{t(`connection.badge.${connectionKind}`)}</Notice>
-          ) : null}
-          <p>{capabilityReason(system.actions.build_local.reason) ?? t("system.installSource.localHint")}</p>
-          <p>{exactDownload
-            ? t("system.installSource.networkHint")
-            : capabilityReason(networkCapability.reason) ?? t(`system.releaseState.${system.release.state}`)}</p>
-          {checking ? (
-            checkJob?.state === "running" ? (
-              <JobProgressBody job={checkJob} compact />
-            ) : (
-              <Notice>
-                <SteamSpinner background="transparent" /> {t("system.installSource.checking")}
-                {checkStartedAt !== null ? ` · ${elapsed(checkStartedAt, Date.now())}` : ""}
-              </Notice>
-            )
-          ) : null}
-          {!checking && visibleJob ? (
-            <JobProgressBody
-              job={visibleJob}
-              compact={visibleJob.state === "running"}
-            />
-          ) : null}
-          {message ? <Notice tone={exactDownload ? "good" : "warn"}>{message}</Notice> : null}
-        </div>
-      )}
-      strOKButtonText={t("system.installSource.local")}
-      strMiddleButtonText={exactDownload
-        ? t("system.installSource.network")
-        : checking
-          ? t("system.installSource.checking")
-          : t("system.installSource.check")}
-      strCancelButtonText={t("system.installSource.close")}
-      bOKDisabled={
-        checking || operationBusy || connectionKind !== "connected" || !system.actions.build_local.available
-      }
-      bMiddleDisabled={
-        checking || operationBusy || connectionKind !== "connected" || !networkCapability.available
-      }
-      onOK={() => {
-        close();
-        void bridge.buildKernel();
-      }}
-      onMiddleButton={() => {
-        if (exactDownload) {
-          close();
-          void bridge.installKernel();
-        } else {
-          void checkDownloads();
-        }
-      }}
-      onCancel={close}
-    />
-  );
-}
-
-function openInstallModules(bridge: Bridge) {
-  let handle: ReturnType<typeof showModal> | undefined;
-  const close = () => handle?.Close();
-  handle = showModal(
-    <InstallSourceModal bridge={bridge} close={close} />,
-    undefined,
-    { strTitle: t("system.installSource.title"), bNeverPopOut: true },
-  );
 }
 
 function Overview({
@@ -551,24 +399,17 @@ function Overview({
     ? bridge.telemetry
     : null;
   const system = bridge.status.system;
-  const modulesLoaded = modulesReady(system);
+  const modulesLoaded = system.module_phase === "loaded";
   const userspaceReady = bootstrapReadyForKernel(bootstrap);
   const integrationReady = userspaceReady && (
     !bootstrap || bootstrap.status?.integration_active === true
   );
-  const candidateReady = system.candidates.selected.state === "ready";
-  const recordedForStop = system.bundle.ownership.current_boot_recorded;
-  const runtimeBlocked = moduleRuntimeBlocked(system);
-  const staleStateNeedsDelete =
-    runtimeEmpty(system) &&
-    system.bundle.ownership.state === "stale" &&
-    !candidateReady;
   const operationBusy =
-    bridge.connection.kind !== "connected" || bridge.busy || system.job.state === "running";
+    bridge.connection.kind !== "connected" ||
+    bridge.busy ||
+    bridge.lifecycleSubmitting !== null ||
+    system.job.state === "running";
   const canToggle = bridge.status.state === "available" || bridge.status.state === "bridged";
-  const showBridgeSection = (
-    userspaceReady && bridge.connection.kind === "connected" && !modulesLoaded
-  ) || (modulesLoaded && integrationReady);
   return (
     <div className="ds5b-root ds5b-page" data-testid="page-overview">
       <Header bridge={bridge} />
@@ -576,7 +417,9 @@ function Overview({
         {...(bootstrap ? { bootstrap } : {})}
         kernelReady={modulesLoaded}
         bridgeActive={bridge.status.state === "bridged"}
-        kernelOperationRunning={system.job.state === "running"}
+        kernelOperationRunning={
+          bridge.lifecycleSubmitting !== null || system.job.state === "running"
+        }
       />
       <ConnectionState bridge={bridge} {...(bootstrap ? { bootstrap } : {})} />
       {system.developer_mode ? (
@@ -586,71 +429,21 @@ function Overview({
       ) : null}
       {bridge.lastError ? <Notice tone="bad">{bridge.lastError}</Notice> : null}
       {system.job.state !== "idle" ? <JobProgress job={system.job} /> : null}
-      {showBridgeSection ? <PageSection title={t("section.bridge")}>
-        {userspaceReady && bridge.connection.kind === "connected" && !modulesLoaded ? (
-          recordedForStop ? (
-            <ActionItem
-              label={t("system.action.stopModules")}
-              description={capabilityReason(system.actions.unload.reason) ?? t("system.action.stopModulesHint")}
-              icon={<FaStop aria-hidden="true" />}
-              disabled={operationBusy || !system.actions.unload.available}
-              onClick={() => confirmAction({
-                title: t("system.action.stopModules"),
-                description: t("system.confirm.stop"),
-                confirmLabel: t("system.action.stopModules"),
-                onConfirm: () => void bridge.unloadKernel(),
-              })}
-              testId="overview-stop-modules"
-            />
-          ) : runtimeBlocked ? (
-            <>
-              <Notice tone="bad">
-                {t("system.recovery.runtimeBlocked")} {moduleRuntimeBlockMessage(system)}
-              </Notice>
-              <ActionItem
-                label={t("system.action.openDiagnostics")}
-                description={t("system.recovery.openDiagnosticsHint")}
-                icon={<FaChartLine aria-hidden="true" />}
-                onClick={() => navigate("diagnostics")}
-                testId="overview-open-diagnostics"
-              />
-            </>
-          ) : candidateReady ? (
-            <ActionItem
-              label={t("system.action.loadModules")}
-              description={capabilityReason(system.actions.load.reason) ?? t("system.action.loadModulesHint")}
-              icon={<FaPlay aria-hidden="true" />}
-              disabled={operationBusy || !system.actions.load.available}
-              onClick={() => void bridge.loadKernel()}
-              testId="overview-load-modules"
-            />
-          ) : staleStateNeedsDelete ? (
-            <ActionItem
-              label={t("system.action.deleteModules")}
-              description={capabilityReason(system.actions.remove.reason) ?? t("system.recovery.deleteStaleHint")}
-              icon={<FaTrashAlt aria-hidden="true" />}
-              disabled={operationBusy || !system.actions.remove.available}
-              destructive
-              onClick={() => confirmAction({
-                title: t("system.action.deleteModules"),
-                description: t("system.confirm.remove"),
-                confirmLabel: t("system.action.deleteModules"),
-                destructive: true,
-                onConfirm: () => void bridge.removeKernel(),
-              })}
-              testId="overview-delete-modules"
-            />
-          ) : (
-            <ActionItem
-              label={t("system.action.installModules")}
-              description={t("system.action.installModulesHint")}
-              icon={<FaDownload aria-hidden="true" />}
-              disabled={operationBusy}
-              onClick={() => openInstallModules(bridge)}
-              testId="overview-install-modules"
-            />
-          )
-        ) : modulesLoaded && integrationReady ? (
+      {userspaceReady && !modulesLoaded ? (
+        <PageSection title={t("nav.system")}>
+          <Notice tone={system.module_phase === "recovery_required" ? "bad" : "warn"}>
+            {t(`system.phase.${system.module_phase}`)}
+          </Notice>
+          <NavigationItem
+            label={t("system.action.manageModules")}
+            description={t("system.action.manageModulesHint")}
+            icon={<FaCogs aria-hidden="true" />}
+            onClick={() => navigate("system")}
+            testId="overview-open-modules"
+          />
+        </PageSection>
+      ) : null}
+      {modulesLoaded && integrationReady ? <PageSection title={t("section.bridge")}>
           <ToggleField
             label={t("switch.label")}
             description={stateAdvice(bridge.status)}
@@ -658,8 +451,7 @@ function Overview({
             disabled={!canToggle || operationBusy}
             onChange={bridge.toggle}
           />
-        ) : null}
-        {modulesLoaded && integrationReady && !canToggle ? (
+        {!canToggle ? (
           <div className="ds5b-helper">{stateAdvice(bridge.status)}</div>
         ) : null}
         {bridge.status.uptime_ms !== undefined ? (
@@ -731,6 +523,29 @@ function RestoreDefaults({
   disabled: boolean;
   bridge: Bridge;
 }) {
+  const [confirming, setConfirming] = useState(false);
+  if (confirming) {
+    return (
+      <>
+        <Notice>{t(`defaults.confirm.${scope}`)}</Notice>
+        <ActionItem
+          label={t("defaults.confirmAction")}
+          icon={<FaUndo aria-hidden="true" />}
+          disabled={disabled}
+          testId={`${scope}-reset-defaults-confirm`}
+          onClick={() => {
+            bridge.resetSettings(scope);
+            setConfirming(false);
+          }}
+        />
+        <ActionItem
+          label={t("defaults.cancelAction")}
+          testId={`${scope}-reset-defaults-cancel`}
+          onClick={() => setConfirming(false)}
+        />
+      </>
+    );
+  }
   return (
     <ActionItem
       label={t("defaults.action")}
@@ -738,12 +553,7 @@ function RestoreDefaults({
       icon={<FaUndo aria-hidden="true" />}
       disabled={disabled}
       testId={`${scope}-reset-defaults`}
-      onClick={() => confirmAction({
-        title: t("defaults.action"),
-        description: t(`defaults.confirm.${scope}`),
-        confirmLabel: t("defaults.confirmAction"),
-        onConfirm: () => bridge.resetSettings(scope),
-      })}
+      onClick={() => setConfirming(true)}
     />
   );
 }
@@ -1090,13 +900,6 @@ function JobProgressBody({
 
 function SystemSummary({ system }: { system: LifecycleStatus }) {
   const platform = system.platform;
-  const moduleStatus = modulesReady(system)
-    ? t("system.moduleStatus.loaded")
-    : system.bundle.ownership.state !== "missing"
-      ? t("system.moduleStatus.foreign")
-      : system.candidates.selected.state === "ready"
-        ? t("system.moduleStatus.installed")
-        : t("system.moduleStatus.missing");
   const source = system.candidates.selected.origin
     ? t(`system.origin.${system.candidates.selected.origin}`)
     : t("system.unavailable");
@@ -1105,25 +908,186 @@ function SystemSummary({ system }: { system: LifecycleStatus }) {
       [t("system.distribution"), platform ? `${platform.distribution.name}${platform.distribution.version_id ? ` ${platform.distribution.version_id}` : ""}` : t("system.unavailable")],
       [t("system.kernel"), platform?.target.kernel_release ?? t("system.unavailable")],
       [t("system.developer.acceptedStage"), `Stage ${system.minimum_implementation_stage}+`],
-      [t("system.moduleStatus.label"), moduleStatus],
+      [t("system.moduleStatus.label"), t(`system.phaseLabel.${system.module_phase}`)],
       [t("system.installedSource"), source],
     ]} />
   );
 }
 
-function KernelActions({ bridge }: { bridge: Bridge }) {
+function KernelActions({
+  bridge,
+  onDiagnostics,
+}: {
+  bridge: Bridge;
+  onDiagnostics: () => void;
+}) {
   const system = bridge.status.system;
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const operationBusy =
-    bridge.connection.kind !== "connected" || bridge.busy || system.job.state === "running";
-  const recordedForStop = system.bundle.ownership.current_boot_recorded;
-  const runtimeBlocked = moduleRuntimeBlocked(system);
-  const canOfferInstall =
-    !recordedForStop &&
-    !runtimeBlocked &&
-    system.candidates.selected.state !== "ready" &&
-    system.bundle.ownership.state === "missing";
+    bridge.connection.kind !== "connected" ||
+    bridge.busy ||
+    bridge.lifecycleSubmitting !== null ||
+    system.job.state === "running";
+  const exactDownload = system.release.state === "exact";
+  const showDelete = system.module_phase !== "absent" || system.managed_state_present;
+  useEffect(() => {
+    if (!showDelete) setConfirmingDelete(false);
+  }, [showDelete]);
+
+  const deleteControls = showDelete ? (
+    confirmingDelete ? (
+      <>
+        <Notice tone="bad" testId="system-delete-confirmation">
+          {t("system.confirm.remove")}
+        </Notice>
+        <ActionItem
+          label={t("system.action.confirmDeleteModules")}
+          icon={<FaTrashAlt aria-hidden="true" />}
+          disabled={operationBusy || !system.actions.remove.available}
+          destructive
+          testId="system-delete-modules-confirm"
+          onClick={() => {
+            void bridge.removeKernel().then((result) => {
+              if (result.ok) setConfirmingDelete(false);
+            });
+          }}
+        />
+        <ActionItem
+          label={t("system.cancelAction")}
+          disabled={operationBusy}
+          testId="system-delete-modules-cancel"
+          onClick={() => setConfirmingDelete(false)}
+        />
+      </>
+    ) : (
+      <ActionItem
+        label={t("system.action.deleteModules")}
+        description={capabilityReason(system.actions.remove.reason) ?? t("system.action.deleteModulesHint")}
+        icon={<FaTrashAlt aria-hidden="true" />}
+        disabled={operationBusy || !system.actions.remove.available}
+        destructive
+        testId="system-delete-modules"
+        onClick={() => setConfirmingDelete(true)}
+      />
+    )
+  ) : null;
+
   return (
     <>
+      {bridge.lifecycleSubmitting ? (
+        <Notice testId="system-submitting">
+          <SteamSpinner background="transparent" /> {t("system.job.submitting")}
+        </Notice>
+      ) : null}
+      {system.module_phase === "absent" ? (
+        <>
+          <Notice>{t("system.phase.absent")}</Notice>
+          <ActionItem
+            label={t("system.action.build")}
+            description={capabilityReason(system.actions.build_local.reason) ?? t("system.installSource.localHint")}
+            icon={<FaCogs aria-hidden="true" />}
+            disabled={operationBusy || !system.actions.build_local.available}
+            testId="system-build-local"
+            onClick={() => void bridge.buildKernel()}
+          />
+          {exactDownload ? (
+            <ActionItem
+              label={t("system.action.install")}
+              description={capabilityReason(system.actions.install_prebuilt.reason) ?? t("system.installSource.networkHint")}
+              icon={<FaDownload aria-hidden="true" />}
+              disabled={operationBusy || !system.actions.install_prebuilt.available}
+              testId="system-install-prebuilt"
+              onClick={() => void bridge.installKernel()}
+            />
+          ) : (
+            <ActionItem
+              label={t("system.installSource.check")}
+              description={capabilityReason(system.actions.refresh_releases.reason) ?? t("system.installSource.networkHint")}
+              icon={<FaDownload aria-hidden="true" />}
+              disabled={operationBusy || !system.actions.refresh_releases.available}
+              testId="system-check-downloads"
+              onClick={() => void bridge.refreshSystem()}
+            />
+          )}
+          {system.release.state === "no_exact" ? (
+            <Notice testId="system-no-exact">{t("system.installSource.noExact")}</Notice>
+          ) : null}
+          {system.release.state === "failed" ? (
+            <Notice tone="bad">
+              {capabilityReason(system.release.reason) ?? t("system.installSource.checkFailed")}
+            </Notice>
+          ) : null}
+        </>
+      ) : null}
+      {system.module_phase === "data_present" ? (
+        <>
+          <Notice>{t("system.phase.data_present")}</Notice>
+          <ActionItem
+            label={t("system.action.revalidate")}
+            description={t("system.action.revalidateHint")}
+            icon={<FaSyncAlt aria-hidden="true" />}
+            disabled={operationBusy || !system.actions.refresh_platform.available}
+            testId="system-revalidate"
+            onClick={() => void bridge.refreshPlatform()}
+          />
+          {deleteControls}
+        </>
+      ) : null}
+      {system.module_phase === "prepared" ? (
+        <>
+          <Notice tone="good">{t("system.phase.prepared")}</Notice>
+          <ActionItem
+            label={t("system.action.loadModules")}
+            description={capabilityReason(system.actions.load.reason) ?? t("system.action.loadModulesHint")}
+            icon={<FaPlay aria-hidden="true" />}
+            disabled={operationBusy || !system.actions.load.available}
+            testId="system-load-modules"
+            onClick={() => void bridge.loadKernel()}
+          />
+          {deleteControls}
+        </>
+      ) : null}
+      {system.module_phase === "loaded" ? (
+        <>
+          <Notice tone="good">{t("system.phase.loaded")}</Notice>
+          <ActionItem
+            label={t("system.action.stopModules")}
+            description={capabilityReason(system.actions.unload.reason) ?? t("system.action.stopModulesHint")}
+            icon={<FaStop aria-hidden="true" />}
+            disabled={operationBusy || !system.actions.unload.available}
+            testId="system-stop-modules"
+            onClick={() => void bridge.unloadKernel()}
+          />
+          {deleteControls}
+        </>
+      ) : null}
+      {system.module_phase === "recovery_required" ? (
+        <>
+        <Notice tone="bad" testId="system-runtime-blocked">
+          {t("system.recovery.runtimeBlocked")} {moduleRuntimeBlockMessage(system)} {t("system.recovery.useDiagnostics")}
+        </Notice>
+          {system.actions.unload.available ? (
+            <ActionItem
+              label={t("system.action.stopModules")}
+              icon={<FaStop aria-hidden="true" />}
+              disabled={operationBusy}
+              testId="system-recovery-stop"
+              onClick={() => void bridge.unloadKernel()}
+            />
+          ) : null}
+          {system.actions.remove.available ? deleteControls : null}
+          <ActionItem
+            label={t("system.action.openDiagnostics")}
+            description={t("system.recovery.openDiagnosticsHint")}
+            icon={<FaChartLine aria-hidden="true" />}
+            onClick={onDiagnostics}
+            testId="system-open-diagnostics"
+          />
+        </>
+      ) : null}
+      {system.module_phase === "unavailable" ? (
+        <Notice tone="bad">{t("system.phase.unavailable")}</Notice>
+      ) : null}
       <ActionItem
         label={t("system.action.refresh")}
         description={t("system.action.refreshHint")}
@@ -1132,63 +1096,6 @@ function KernelActions({ bridge }: { bridge: Bridge }) {
         testId="system-refresh"
         onClick={() => void bridge.refreshPlatform()}
       />
-      {runtimeBlocked ? (
-        <Notice tone="bad" testId="system-runtime-blocked">
-          {t("system.recovery.runtimeBlocked")} {moduleRuntimeBlockMessage(system)} {t("system.recovery.useDiagnostics")}
-        </Notice>
-      ) : null}
-      {canOfferInstall ? (
-        <ActionItem
-          label={t("system.action.installModules")}
-          description={t("system.action.installModulesHint")}
-          icon={<FaDownload aria-hidden="true" />}
-          disabled={operationBusy}
-          testId="system-install-modules"
-          onClick={() => openInstallModules(bridge)}
-        />
-      ) : null}
-      {!recordedForStop && !runtimeBlocked && system.candidates.selected.state === "ready" ? (
-        <ActionItem
-          label={t("system.action.loadModules")}
-          description={capabilityReason(system.actions.load.reason) ?? t("system.action.loadModulesHint")}
-          icon={<FaPlay aria-hidden="true" />}
-          disabled={operationBusy || !system.actions.load.available}
-          testId="system-load-modules"
-          onClick={() => void bridge.loadKernel()}
-        />
-      ) : null}
-      {recordedForStop ? (
-        <ActionItem
-          label={t("system.action.stopModules")}
-          description={capabilityReason(system.actions.unload.reason) ?? t("system.action.stopModulesHint")}
-          icon={<FaStop aria-hidden="true" />}
-          disabled={operationBusy || !system.actions.unload.available}
-          testId="system-stop-modules"
-          onClick={() => confirmAction({
-            title: t("system.action.stopModules"),
-            description: t("system.confirm.stop"),
-            confirmLabel: t("system.action.stopModules"),
-            onConfirm: () => void bridge.unloadKernel(),
-          })}
-        />
-      ) : null}
-      {system.managed_state_present || recordedForStop || system.candidates.selected.state !== "missing" ? (
-        <ActionItem
-          label={t("system.action.deleteModules")}
-          description={capabilityReason(system.actions.remove.reason) ?? t("system.action.deleteModulesHint")}
-          icon={<FaTrashAlt aria-hidden="true" />}
-          disabled={operationBusy || !system.actions.remove.available}
-          destructive
-          testId="system-delete-modules"
-          onClick={() => confirmAction({
-            title: t("system.action.deleteModules"),
-            description: t("system.confirm.remove"),
-            confirmLabel: t("system.action.deleteModules"),
-            destructive: true,
-            onConfirm: () => void bridge.removeKernel(),
-          })}
-        />
-      ) : null}
     </>
   );
 }
@@ -1197,15 +1104,33 @@ function SystemPage({
   bridge,
   bootstrap,
   onBack,
+  onDiagnostics,
 }: {
   bridge: Bridge;
   bootstrap?: BootstrapController;
   onBack: () => void;
+  onDiagnostics: () => void;
 }) {
   const system = bridge.status.system;
   const userspaceReady = bootstrapReadyForKernel(bootstrap);
+  const [confirmingDeveloper, setConfirmingDeveloper] = useState(false);
+  const [savingDeveloper, setSavingDeveloper] = useState(false);
   const operationBusy =
-    bridge.connection.kind !== "connected" || bridge.busy || system.job.state === "running";
+    bridge.connection.kind !== "connected" ||
+    bridge.busy ||
+    savingDeveloper ||
+    bridge.lifecycleSubmitting !== null ||
+    system.job.state === "running";
+  useEffect(() => {
+    if (system.developer_mode) setConfirmingDeveloper(false);
+  }, [system.developer_mode]);
+
+  const saveDeveloperMode = async (enabled: boolean) => {
+    setSavingDeveloper(true);
+    const result = await bridge.setDeveloperMode(enabled);
+    setSavingDeveloper(false);
+    if (result.ok) setConfirmingDeveloper(false);
+  };
   return (
     <div className="ds5b-root ds5b-page" data-testid="page-system-content">
       <PageBack onBack={onBack} />
@@ -1221,20 +1146,6 @@ function SystemPage({
       {system.bundle.ownership.reason ? (
         <PageSection><Notice tone="bad">{t(`system.ownershipReason.${system.bundle.ownership.reason}`)}</Notice></PageSection>
       ) : null}
-      <PageSection title={t("system.loadingPolicy")}>
-        <Choice
-          label={t("system.loadingPolicy")}
-          {...(system.applies_when_idle ? { description: t("system.appliesWhenIdle") } : {})}
-          value={system.load_policy}
-          choices={system.load_policy_choices}
-          choiceLabel={(policy) => t(`system.policy.${policy}`)}
-          onChange={bridge.setLoadPolicy}
-          disabled={
-            !userspaceReady || operationBusy || !system.actions.set_load_policy.available
-          }
-          testId="system-load-policy"
-        />
-      </PageSection>
       <PageSection title={t("system.developer.title")}>
         {system.developer_mode ? (
           <Notice tone="warn" testId="system-developer-warning">
@@ -1253,27 +1164,55 @@ function SystemPage({
             }
             onChange={(enabled) => {
               if (!enabled) {
-                bridge.setDeveloperMode(false);
+                void saveDeveloperMode(false);
                 return;
               }
-              confirmAction({
-                title: t("system.developer.confirmTitle"),
-                description: t("system.developer.confirm", { stage: 7 }),
-                confirmLabel: t("system.developer.enable"),
-                onConfirm: () => bridge.setDeveloperMode(true),
-              });
+              setConfirmingDeveloper(true);
             }}
           />
         </div>
+        {confirmingDeveloper ? (
+          <>
+            <Notice tone="bad" testId="system-developer-confirmation">
+              {t("system.developer.confirm", { stage: 7 })}
+            </Notice>
+            <ActionItem
+              label={savingDeveloper ? t("system.developer.saving") : t("system.developer.enable")}
+              disabled={operationBusy}
+              testId="system-developer-confirm"
+              onClick={() => void saveDeveloperMode(true)}
+            />
+            <ActionItem
+              label={t("system.cancelAction")}
+              disabled={savingDeveloper}
+              testId="system-developer-cancel"
+              onClick={() => setConfirmingDeveloper(false)}
+            />
+          </>
+        ) : null}
       </PageSection>
       <PageSection title={t("decky.kernelActions")}>
         {userspaceReady ? (
-          <KernelActions bridge={bridge} />
+          <KernelActions bridge={bridge} onDiagnostics={onDiagnostics} />
         ) : (
           <div data-testid="system-userspace-blocked">
             <Notice>{t("bootstrap.kernelBlocked")}</Notice>
           </div>
         )}
+      </PageSection>
+      <PageSection title={t("system.loadingPolicy")}>
+        <Choice
+          label={t("system.loadingPolicy")}
+          {...(system.applies_when_idle ? { description: t("system.appliesWhenIdle") } : {})}
+          value={system.load_policy}
+          choices={system.load_policy_choices}
+          choiceLabel={(policy) => t(`system.policy.${policy}`)}
+          onChange={bridge.setLoadPolicy}
+          disabled={
+            !userspaceReady || operationBusy || !system.actions.set_load_policy.available
+          }
+          testId="system-load-policy"
+        />
         <RestoreDefaults
           scope="system"
           disabled={!userspaceReady || operationBusy || bridge.connection.kind !== "connected" || !system.actions.set_load_policy.available || system.load_policy === "startup"}
@@ -1434,7 +1373,12 @@ export function DeckyPanel({
       {page === "input" ? <InputPage bridge={bridge} onBack={back} /> : null}
       {page === "audio" ? <AudioPage bridge={bridge} onBack={back} /> : null}
       {page === "system" ? (
-        <SystemPage bridge={bridge} {...(bootstrap ? { bootstrap } : {})} onBack={back} />
+        <SystemPage
+          bridge={bridge}
+          {...(bootstrap ? { bootstrap } : {})}
+          onBack={back}
+          onDiagnostics={() => setPage("diagnostics")}
+        />
       ) : null}
       {page === "diagnostics" ? <DiagnosticsPage bridge={bridge} onBack={back} /> : null}
     </Subpage>

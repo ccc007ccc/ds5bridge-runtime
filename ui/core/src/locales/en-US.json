@@ -65,6 +65,22 @@
     }
   },
   "system": {
+    "phase": {
+      "absent": "No DS5Bridge modules are prepared for this kernel. Build locally now, or check for an exact network package.",
+      "data_present": "DS5Bridge module data exists, but no candidate is usable for the current kernel. Revalidate it, or delete it before changing version or rebuilding.",
+      "prepared": "The modules are installed and verified for the current kernel, but are not loaded.",
+      "loaded": "The modules are loaded and their runtime health is verified.",
+      "recovery_required": "A partial, mismatched, or unowned module runtime needs recovery before it can be changed.",
+      "unavailable": "The current kernel and module environment cannot be confirmed yet. Review the reason above and probe again."
+    },
+    "phaseLabel": {
+      "absent": "Not installed",
+      "data_present": "Data needs attention",
+      "prepared": "Installed, not loaded",
+      "loaded": "Loaded",
+      "recovery_required": "Recovery required",
+      "unavailable": "Unavailable"
+    },
     "state": {
       "probe_failed": "Probe failed",
       "module_missing": "Module required",
@@ -147,6 +163,7 @@
         "failed": "Failed"
       },
       "preparing": "Preparing…",
+      "submitting": "Submitting the operation to the daemon…",
       "elapsed": "{seconds}s elapsed",
       "steps": "Step {completed} of {total}",
       "resultManifest": "Result manifest: {manifest}",
@@ -214,7 +231,8 @@
       "active": "Developer mode is enabled: Stage {stage} and later are accepted. This candidate has not completed stability, reconnect, game, headset, or human audio/haptics qualification.",
       "confirmTitle": "Enable developer mode",
       "confirm": "This permits building and loading a Stage {stage} candidate for the running SteamOS kernel. It may leave USB/audio residue, fail to bridge, or in an extreme case trigger a kernel fault. ABI, vermagic, hash, ELF, dependency, and double-build checks remain mandatory. Continue?",
-      "enable": "Enable and test"
+      "enable": "Enable and test",
+      "saving": "Saving developer mode…"
     },
     "policy": {
       "startup": "At startup",
@@ -238,6 +256,11 @@
       "stopModulesHint": "Stop the bridge and unload modules while keeping their files for a later load.",
       "deleteModules": "Delete modules",
       "deleteModulesHint": "Stop and unload automatically, then clean module files, caches, downloads, builds, and manager state.",
+      "confirmDeleteModules": "Confirm module data deletion",
+      "manageModules": "Manage kernel modules",
+      "manageModulesHint": "Open the module page to build, download, load, stop, delete, or inspect the current task.",
+      "revalidate": "Revalidate module data",
+      "revalidateHint": "Probe existing candidates against the current kernel, developer mode, and full safety contract without downloading or deleting files.",
       "openDiagnostics": "Open diagnostics"
     },
     "recovery": {

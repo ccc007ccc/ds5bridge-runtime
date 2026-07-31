@@ -211,9 +211,13 @@ describe("client", () => {
     transport.deliver({
       version: PROTOCOL_VERSION,
       id: transport.idOf(3),
-      result: { state: "available" },
+      result: { job_id: 4, accepted: true, snapshot_revision: 12 },
     });
-    await refresh;
+    await expect(refresh).resolves.toEqual({
+      job_id: 4,
+      accepted: true,
+      snapshot_revision: 12,
+    });
   });
 
   it("routes events by whether they carry an id", async () => {

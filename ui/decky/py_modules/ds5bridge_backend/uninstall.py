@@ -40,7 +40,7 @@ MAX_SOURCE_SIZE = 512 * 1024
 CONTROL_TIMEOUT_SECONDS = 300.0
 CLEANUP_IDLE_TIMEOUT_SECONDS = 2 * 60 * 60.0
 CLEANUP_IDLE_POLL_SECONDS = 5.0
-SUPPORTED_PROTOCOLS = {13, 14, 15}
+SUPPORTED_PROTOCOLS = {13, 14, 15, 16}
 FIXED_METHODS = {"status", "system.remove", "system.unload"}
 TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 JOB_RE = re.compile(r"job-([0-9a-f]{64})[.]pyz")
@@ -179,6 +179,49 @@ def _job_running(status: dict[str, object]) -> bool:
     return isinstance(job, dict) and job.get("state") == "running"
 
 
+def _wait_for_protocol16_remove(
+    receipt: dict[str, object],
+    request: ControlRequest,
+    continue_if: ContinueCheck,
+    deadline: float,
+) -> None:
+    protocol = receipt.pop("_protocol_version", None)
+    job_id = receipt.get("job_id")
+    if (
+        protocol != 16
+        or receipt.get("accepted") is not True
+        or type(job_id) is not int
+        or job_id <= 0
+    ):
+        raise UninstallError("daemon returned an invalid module-removal receipt")
+
+    while True:
+        _require_continuation(continue_if)
+        status = request("status")
+        if status.pop("_protocol_version", None) != 16:
+            raise UninstallError("daemon protocol changed while removing modules")
+        system = status.get("system")
+        job = system.get("job") if isinstance(system, dict) else None
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            raise UninstallError("daemon lost the accepted module-removal job")
+        state = job.get("state")
+        if state == "succeeded":
+            if system.get("module_phase") != "absent":
+                raise UninstallError(
+                    "daemon completed module removal without reaching the absent state"
+                )
+            return
+        if state == "failed":
+            reason = job.get("reason", "unknown")
+            detail = job.get("detail", "no detail")
+            raise UninstallError(f"daemon module removal failed ({reason}): {detail}")
+        if state != "running":
+            raise UninstallError(f"daemon returned invalid module-removal state {state!r}")
+        if time.monotonic() >= deadline:
+            raise UninstallError("timed out waiting for daemon module removal")
+        time.sleep(CLEANUP_IDLE_POLL_SECONDS)
+
+
 def _require_continuation(check: ContinueCheck) -> None:
     if not check():
         raise UninstallCancelled("a replacement Decky plugin cancelled cleanup")
@@ -224,7 +267,14 @@ def cleanup_installation(
                 time.sleep(CLEANUP_IDLE_POLL_SECONDS)
                 continue
             try:
-                if protocol in {14, 15}:
+                if protocol == 16:
+                    _require_continuation(continue_if)
+                    receipt = request("system.remove")
+                    _wait_for_protocol16_remove(
+                        receipt, request, continue_if, deadline
+                    )
+                    completed.append("kernel_state_removed")
+                elif protocol in {14, 15}:
                     _require_continuation(continue_if)
                     request("system.remove")
                     completed.append("kernel_state_removed")
@@ -236,7 +286,7 @@ def cleanup_installation(
                     raise UninstallError(
                         "legacy daemon reports kernel runtime that it does not own"
                     )
-                elif protocol not in {13, 14, 15}:
+                elif protocol not in SUPPORTED_PROTOCOLS:
                     raise UninstallError(f"unsupported daemon protocol {protocol!r}")
             except DaemonRejected as error:
                 if error.code != "lifecycle_busy" or time.monotonic() >= deadline:

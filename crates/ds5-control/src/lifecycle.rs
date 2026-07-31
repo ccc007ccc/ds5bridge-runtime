@@ -11,7 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -147,6 +147,11 @@ fn contract_for_developer_mode(contract: &Contract, enabled: bool) -> Contract {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LifecycleStatus {
+    /// Monotonic version of the lifecycle snapshot. Front ends must not let an
+    /// older response overwrite a newer pushed status.
+    pub revision: u64,
+    /// The one product-level module state consumed by user interfaces.
+    pub module_phase: ModulePhase,
     pub state: LifecycleState,
     pub service_version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +178,8 @@ impl Default for LifecycleStatus {
     fn default() -> Self {
         let unavailable = ActionCapability::unavailable("status_not_probed");
         Self {
+            revision: 0,
+            module_phase: ModulePhase::Unavailable,
             state: LifecycleState::ProbeFailed,
             service_version: env!("CARGO_PKG_VERSION"),
             platform: None,
@@ -209,6 +216,17 @@ impl Default for LifecycleStatus {
             },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModulePhase {
+    Absent,
+    DataPresent,
+    Prepared,
+    Loaded,
+    RecoveryRequired,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -375,6 +393,13 @@ pub struct LifecycleJobStatus {
     pub reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct LifecycleJobReceipt {
+    pub job_id: u64,
+    pub accepted: bool,
+    pub snapshot_revision: u64,
 }
 
 impl Default for LifecycleJobStatus {
@@ -858,6 +883,7 @@ impl LifecycleOperationError {
 
 struct JobCompletion<'a> {
     status: &'a RwLock<LifecycleJobStatus>,
+    revision: &'a AtomicU64,
     id: u64,
     manifest_sha256: Option<String>,
     finished: bool,
@@ -889,6 +915,7 @@ impl JobCompletion<'_> {
             if detail.is_some() || state != LifecycleJobState::Succeeded {
                 status.detail = detail;
             }
+            bump_revision(self.revision);
         }
         self.finished = true;
     }
@@ -909,6 +936,7 @@ impl Drop for JobCompletion<'_> {
 
 struct JobProgress<'a> {
     status: &'a RwLock<LifecycleJobStatus>,
+    revision: &'a AtomicU64,
     id: u64,
     total_steps: u32,
 }
@@ -932,6 +960,7 @@ impl JobProgress<'_> {
                 status.history.drain(..excess);
             }
         }
+        bump_revision(self.revision);
     }
 
     fn detail(&self, detail: String) {
@@ -948,6 +977,7 @@ impl JobProgress<'_> {
         }
         status.detail = Some(detail);
         status.updated_at_ms = Some(unix_time_ms());
+        bump_revision(self.revision);
     }
 }
 
@@ -969,6 +999,10 @@ fn unix_time_ms() -> u64 {
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64
+}
+
+fn bump_revision(revision: &AtomicU64) -> u64 {
+    revision.fetch_add(1, Ordering::AcqRel).saturating_add(1)
 }
 
 struct LifecycleOperationGuard<'a> {
@@ -1028,6 +1062,8 @@ pub struct Lifecycle {
     runtime_paths: RuntimePaths,
     manager_paths: ManagerPaths,
     operation: Mutex<()>,
+    job_start: Mutex<()>,
+    revision: AtomicU64,
     next_job_id: AtomicU64,
     job: RwLock<LifecycleJobStatus>,
     build_user: Mutex<Option<BuildUser>>,
@@ -1127,6 +1163,8 @@ impl Lifecycle {
             runtime_paths,
             manager_paths,
             operation: Mutex::new(()),
+            job_start: Mutex::new(()),
+            revision: AtomicU64::new(1),
             next_job_id: AtomicU64::new(1),
             job: RwLock::new(LifecycleJobStatus::default()),
             build_user: Mutex::new(build_user),
@@ -1154,6 +1192,7 @@ impl Lifecycle {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             PlatformSnapshot::probe(&contract, &self.manager_paths);
+        bump_revision(&self.revision);
     }
 
     /// Re-probe host-only facts without contacting the release service.
@@ -1164,17 +1203,31 @@ impl Lifecycle {
     }
 
     pub fn refresh_system(&self) -> Result<(), LifecycleOperationError> {
+        self.refresh_system_with_reservation(None)
+    }
+
+    fn refresh_system_with_reservation(
+        &self,
+        reservation: Option<u64>,
+    ) -> Result<(), LifecycleOperationError> {
         if !self.contract.metadata_access_configured() {
+            if let Some(id) = reservation {
+                let error = LifecycleOperationError::ReleaseTrustUnavailable;
+                self.fail_reserved_job(id, &error);
+                return Err(error);
+            }
             let _operation = self.try_operation_lock()?;
             self.refresh_platform();
             *self
                 .release
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = ReleaseRecord::new(false);
+            bump_revision(&self.revision);
             return Ok(());
         }
 
-        self.run_lifecycle_job(
+        self.run_lifecycle_job_with_reservation(
+            reservation,
             LifecycleJobKind::RefreshReleases,
             None,
             3,
@@ -1220,6 +1273,7 @@ impl Lifecycle {
                         };
                     }
                 }
+                bump_revision(&self.revision);
                 outcome
             },
             |snapshot| {
@@ -1232,7 +1286,18 @@ impl Lifecycle {
     }
 
     pub fn install_prebuilt(&self) -> Result<CachedBundle, LifecycleOperationError> {
+        self.install_prebuilt_with_reservation(None)
+    }
+
+    fn install_prebuilt_with_reservation(
+        &self,
+        reservation: Option<u64>,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
         if !self.contract.metadata_access_configured() {
+            if let Some(id) = reservation {
+                let error = LifecycleOperationError::ReleaseTrustUnavailable;
+                self.fail_reserved_job(id, &error);
+            }
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
         let manifest_sha256 = self
@@ -1242,7 +1307,8 @@ impl Lifecycle {
             .status
             .manifest_sha256
             .clone();
-        self.run_lifecycle_job(
+        self.run_lifecycle_job_with_reservation(
+            reservation,
             LifecycleJobKind::InstallPrebuilt,
             manifest_sha256,
             6,
@@ -1285,6 +1351,7 @@ impl Lifecycle {
                         status,
                         snapshot: None,
                     };
+                    bump_revision(&self.revision);
                 }
                 result
             },
@@ -1293,10 +1360,22 @@ impl Lifecycle {
     }
 
     pub fn build_local(&self) -> Result<CachedBundle, LifecycleOperationError> {
+        self.build_local_with_reservation(None)
+    }
+
+    fn build_local_with_reservation(
+        &self,
+        reservation: Option<u64>,
+    ) -> Result<CachedBundle, LifecycleOperationError> {
         if !self.contract.metadata_access_configured() {
+            if let Some(id) = reservation {
+                let error = LifecycleOperationError::ReleaseTrustUnavailable;
+                self.fail_reserved_job(id, &error);
+            }
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
-        self.run_lifecycle_job(
+        self.run_lifecycle_job_with_reservation(
+            reservation,
             LifecycleJobKind::BuildLocal,
             None,
             13,
@@ -1399,6 +1478,7 @@ impl Lifecycle {
             return false;
         };
         *selected = Some(user);
+        bump_revision(&self.revision);
         true
     }
 
@@ -1427,6 +1507,7 @@ impl Lifecycle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        bump_revision(&self.revision);
         Ok(())
     }
 
@@ -1466,6 +1547,7 @@ impl Lifecycle {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             ReleaseRecord::new(contract.metadata_access_configured());
+        bump_revision(&self.revision);
         Ok(())
     }
 
@@ -1603,6 +1685,178 @@ impl Lifecycle {
         self.job_status().state == LifecycleJobState::Running
     }
 
+    fn reserve_lifecycle_job(
+        &self,
+        kind: LifecycleJobKind,
+        manifest_sha256: Option<String>,
+        total_steps: u32,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        let _start = self
+            .job_start
+            .lock()
+            .map_err(|_| LifecycleOperationError::OperationLockPoisoned)?;
+        // Hold both transaction boundaries until the running job is recorded.
+        // Otherwise an immediate setting command can enter after the probe but
+        // before the reservation, leaving the client with an accepted receipt
+        // for a worker that can only fail busy.
+        let operation = self.try_operation_lock()?;
+
+        let mut job = self
+            .job
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if job.state == LifecycleJobState::Running {
+            return Err(LifecycleOperationError::Busy);
+        }
+        let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let now = unix_time_ms();
+        *job = LifecycleJobStatus {
+            id,
+            state: LifecycleJobState::Running,
+            kind: Some(kind),
+            stage: None,
+            completed_steps: 0,
+            total_steps,
+            started_at_ms: Some(now),
+            updated_at_ms: Some(now),
+            history: Vec::new(),
+            manifest_sha256,
+            reason: None,
+            detail: None,
+        };
+        let snapshot_revision = bump_revision(&self.revision);
+        drop(operation);
+        Ok(LifecycleJobReceipt {
+            job_id: id,
+            accepted: true,
+            snapshot_revision,
+        })
+    }
+
+    fn spawn_reserved_job<T, F>(
+        self: &Arc<Self>,
+        receipt: LifecycleJobReceipt,
+        thread_name: &'static str,
+        operation: F,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError>
+    where
+        T: 'static,
+        F: FnOnce() -> Result<T, LifecycleOperationError> + Send + 'static,
+    {
+        match thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let _ = operation();
+            }) {
+            Ok(_) => Ok(receipt),
+            Err(error) => {
+                let failure = LifecycleOperationError::OperationLockUnavailable(format!(
+                    "start background lifecycle worker: {error}"
+                ));
+                self.fail_reserved_job(receipt.job_id, &failure);
+                Err(failure)
+            }
+        }
+    }
+
+    pub fn start_refresh_system(
+        self: &Arc<Self>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        if !self.contract.metadata_access_configured() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::RefreshReleases, None, 3)?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-release-refresh", move || {
+            lifecycle.refresh_system_with_reservation(Some(job_id))
+        })
+    }
+
+    pub fn start_install_prebuilt(
+        self: &Arc<Self>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        if !self.contract.metadata_access_configured() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        let manifest_sha256 = self
+            .release
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status
+            .manifest_sha256
+            .clone();
+        let receipt =
+            self.reserve_lifecycle_job(LifecycleJobKind::InstallPrebuilt, manifest_sha256, 6)?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-prebuilt-install", move || {
+            lifecycle.install_prebuilt_with_reservation(Some(job_id))
+        })
+    }
+
+    pub fn start_build_local(
+        self: &Arc<Self>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        if !self.contract.metadata_access_configured() {
+            return Err(LifecycleOperationError::ReleaseTrustUnavailable);
+        }
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 13)?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-local-build", move || {
+            lifecycle.build_local_with_reservation(Some(job_id))
+        })
+    }
+
+    pub fn start_load_kernel(
+        self: &Arc<Self>,
+        source: CandidateSource,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        let kind = match source {
+            CandidateSource::Selected => LifecycleJobKind::LoadSelected,
+            CandidateSource::LastKnownGood => LifecycleJobKind::LoadLastKnownGood,
+        };
+        let receipt = self.reserve_lifecycle_job(kind, self.candidate_manifest(source), 6)?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-module-load", move || {
+            lifecycle.load_kernel_with_reservation(source, Some(job_id))
+        })
+    }
+
+    pub fn start_unload_kernel(
+        self: &Arc<Self>,
+        supervisor: Arc<Supervisor>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        let receipt = self.reserve_lifecycle_job(
+            LifecycleJobKind::Unload,
+            self.runtime_bundle().ownership.manifest_sha256,
+            3,
+        )?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-module-unload", move || {
+            lifecycle.unload_kernel_with_reservation(&supervisor, Some(job_id))
+        })
+    }
+
+    pub fn start_remove_kernel(
+        self: &Arc<Self>,
+        supervisor: Arc<Supervisor>,
+    ) -> Result<LifecycleJobReceipt, LifecycleOperationError> {
+        let receipt = self.reserve_lifecycle_job(
+            LifecycleJobKind::Remove,
+            self.runtime_bundle().ownership.manifest_sha256,
+            9,
+        )?;
+        let lifecycle = Arc::clone(self);
+        let job_id = receipt.job_id;
+        self.spawn_reserved_job(receipt, "ds5-module-remove", move || {
+            lifecycle.remove_kernel_with_reservation(&supervisor, Some(job_id))
+        })
+    }
+
     pub fn candidate_manifest(&self, source: CandidateSource) -> Option<String> {
         let snapshot = self
             .platform
@@ -1618,12 +1872,21 @@ impl Lifecycle {
     }
 
     pub fn load_kernel(&self, source: CandidateSource) -> Result<Attempt, LifecycleOperationError> {
+        self.load_kernel_with_reservation(source, None)
+    }
+
+    fn load_kernel_with_reservation(
+        &self,
+        source: CandidateSource,
+        reservation: Option<u64>,
+    ) -> Result<Attempt, LifecycleOperationError> {
         let kind = match source {
             CandidateSource::Selected => LifecycleJobKind::LoadSelected,
             CandidateSource::LastKnownGood => LifecycleJobKind::LoadLastKnownGood,
         };
         let manifest_sha256 = self.candidate_manifest(source);
-        self.run_lifecycle_job(
+        self.run_lifecycle_job_with_reservation(
+            reservation,
             kind,
             manifest_sha256,
             6,
@@ -1666,8 +1929,17 @@ impl Lifecycle {
         &self,
         supervisor: &Supervisor,
     ) -> Result<Attempt, LifecycleOperationError> {
+        self.unload_kernel_with_reservation(supervisor, None)
+    }
+
+    fn unload_kernel_with_reservation(
+        &self,
+        supervisor: &Supervisor,
+        reservation: Option<u64>,
+    ) -> Result<Attempt, LifecycleOperationError> {
         let manifest_sha256 = self.runtime_bundle().ownership.manifest_sha256;
-        self.run_lifecycle_job(
+        self.run_lifecycle_job_with_reservation(
+            reservation,
             LifecycleJobKind::Unload,
             manifest_sha256,
             3,
@@ -1702,8 +1974,17 @@ impl Lifecycle {
         &self,
         supervisor: &Supervisor,
     ) -> Result<CleanupReport, LifecycleOperationError> {
+        self.remove_kernel_with_reservation(supervisor, None)
+    }
+
+    fn remove_kernel_with_reservation(
+        &self,
+        supervisor: &Supervisor,
+        reservation: Option<u64>,
+    ) -> Result<CleanupReport, LifecycleOperationError> {
         let manifest_sha256 = self.runtime_bundle().ownership.manifest_sha256;
-        self.run_lifecycle_job(
+        self.run_lifecycle_job_with_reservation(
+            reservation,
             LifecycleJobKind::Remove,
             manifest_sha256,
             9,
@@ -1878,6 +2159,7 @@ impl Lifecycle {
             ))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn run_lifecycle_job<T>(
         &self,
         kind: LifecycleJobKind,
@@ -1886,34 +2168,83 @@ impl Lifecycle {
         operation: impl FnOnce(&JobProgress<'_>) -> Result<T, LifecycleOperationError>,
         success_manifest: impl FnOnce(&T) -> Option<String>,
     ) -> Result<T, LifecycleOperationError> {
-        let _operation = self.try_operation_lock()?;
-        let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let now = unix_time_ms();
-        *self
-            .job
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = LifecycleJobStatus {
-            id,
-            state: LifecycleJobState::Running,
-            kind: Some(kind),
-            stage: None,
-            completed_steps: 0,
+        self.run_lifecycle_job_with_reservation(
+            None,
+            kind,
+            manifest_sha256,
             total_steps,
-            started_at_ms: Some(now),
-            updated_at_ms: Some(now),
-            history: Vec::new(),
-            manifest_sha256: manifest_sha256.clone(),
-            reason: None,
-            detail: None,
+            operation,
+            success_manifest,
+        )
+    }
+
+    fn run_lifecycle_job_with_reservation<T>(
+        &self,
+        reservation: Option<u64>,
+        kind: LifecycleJobKind,
+        manifest_sha256: Option<String>,
+        total_steps: u32,
+        operation: impl FnOnce(&JobProgress<'_>) -> Result<T, LifecycleOperationError>,
+        success_manifest: impl FnOnce(&T) -> Option<String>,
+    ) -> Result<T, LifecycleOperationError> {
+        let _operation = match self.try_operation_lock_for(reservation) {
+            Ok(operation) => operation,
+            Err(error) => {
+                if let Some(id) = reservation {
+                    self.fail_reserved_job(id, &error);
+                }
+                return Err(error);
+            }
+        };
+        let id = if let Some(id) = reservation {
+            let current = self
+                .job
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.id != id
+                || current.state != LifecycleJobState::Running
+                || current.kind != Some(kind)
+                || current.total_steps != total_steps
+            {
+                drop(current);
+                let error = LifecycleOperationError::OperationLockPoisoned;
+                self.fail_reserved_job(id, &error);
+                return Err(error);
+            }
+            id
+        } else {
+            let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+            let now = unix_time_ms();
+            *self
+                .job
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = LifecycleJobStatus {
+                id,
+                state: LifecycleJobState::Running,
+                kind: Some(kind),
+                stage: None,
+                completed_steps: 0,
+                total_steps,
+                started_at_ms: Some(now),
+                updated_at_ms: Some(now),
+                history: Vec::new(),
+                manifest_sha256: manifest_sha256.clone(),
+                reason: None,
+                detail: None,
+            };
+            bump_revision(&self.revision);
+            id
         };
         let mut completion = JobCompletion {
             status: &self.job,
+            revision: &self.revision,
             id,
             manifest_sha256: manifest_sha256.clone(),
             finished: false,
         };
         let progress = JobProgress {
             status: &self.job,
+            revision: &self.revision,
             id,
             total_steps,
         };
@@ -1942,6 +2273,17 @@ impl Lifecycle {
     }
 
     fn try_operation_lock(&self) -> Result<LifecycleOperationGuard<'_>, LifecycleOperationError> {
+        self.try_operation_lock_for(None)
+    }
+
+    fn try_operation_lock_for(
+        &self,
+        reservation: Option<u64>,
+    ) -> Result<LifecycleOperationGuard<'_>, LifecycleOperationError> {
+        let current = self.job_status();
+        if current.state == LifecycleJobState::Running && reservation != Some(current.id) {
+            return Err(LifecycleOperationError::Busy);
+        }
         let process = match self.operation.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return Err(LifecycleOperationError::Busy),
@@ -1992,6 +2334,21 @@ impl Lifecycle {
         }
     }
 
+    fn fail_reserved_job(&self, id: u64, error: &LifecycleOperationError) {
+        let mut job = self
+            .job
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if job.id != id || job.state != LifecycleJobState::Running {
+            return;
+        }
+        job.state = LifecycleJobState::Failed;
+        job.updated_at_ms = Some(unix_time_ms());
+        job.reason = Some(error.code());
+        job.detail = Some(bounded_job_detail(error.to_string()));
+        bump_revision(&self.revision);
+    }
+
     pub fn runtime_bundle(&self) -> RuntimeBundleStatus {
         let contract = self.effective_contract();
         let snapshot = self
@@ -2002,217 +2359,252 @@ impl Lifecycle {
     }
 
     pub fn status(&self, bridge_active: bool) -> LifecycleStatus {
-        let developer_mode = self.developer_mode();
-        let contract = contract_for_developer_mode(&self.contract, developer_mode);
-        let snapshot = self
-            .platform
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let load_policy = self.load_policy();
-        let bundle = runtime_bundle(&contract, &self.runtime_paths, &snapshot.ownership);
-        let managed_state_present = self.managed_kernel_state_present();
-        let job = self.job_status();
-        let release_record = self
-            .release
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let release_snapshot_ready = release_record.snapshot.is_some();
-        let release = release_record.status;
-        let selected_revoked = candidate_matches_revoked_release(
-            snapshot.candidates.selected.manifest_sha256.as_deref(),
-            &release,
-        );
-        let release_trust_configured = contract.metadata_access_configured();
-        let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
-            platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
-        });
-        let state = if snapshot.platform.is_none() {
-            LifecycleState::ProbeFailed
-        } else if bundle.can_attach() {
-            LifecycleState::ModuleLoaded
-        } else if bundle.ownership.state != RuntimeOwnershipState::Missing {
-            LifecycleState::ModuleUnowned
-        } else if security_blocked {
-            LifecycleState::SecurityBlocked
-        } else {
-            match bundle.state {
-                RuntimeBundleState::Missing => LifecycleState::ModuleMissing,
-                RuntimeBundleState::Partial => LifecycleState::ModulePartial,
-                RuntimeBundleState::Incompatible => LifecycleState::ModuleIncompatible,
-                RuntimeBundleState::LoadedCompatible => LifecycleState::ModuleUnowned,
-            }
-        };
-        let operation_busy = job.state == LifecycleJobState::Running;
-        let set_load_policy = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else {
-            ActionCapability::available()
-        };
-        let set_developer_mode = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if developer_mode && (managed_state_present || !bundle.empty_for_load()) {
-            ActionCapability::unavailable("developer_mode_cleanup_required")
-        } else {
-            ActionCapability::available()
-        };
-        let refresh_platform = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else {
-            ActionCapability::available()
-        };
-        let refresh_releases = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if snapshot.platform.is_none() {
-            ActionCapability::unavailable("platform_unavailable")
-        } else if !release_trust_configured {
-            ActionCapability::unavailable("release_key_not_configured")
-        } else {
-            ActionCapability::available()
-        };
-        let install_prebuilt = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if snapshot.platform.is_none() {
-            ActionCapability::unavailable("platform_unavailable")
-        } else if !release_trust_configured {
-            ActionCapability::unavailable("release_key_not_configured")
-        } else if snapshot.candidates.selected.state == CandidateState::Ready {
-            ActionCapability::unavailable("candidate_already_installed")
-        } else if !bundle.empty_for_load()
-            || (bundle.ownership.state != RuntimeOwnershipState::Missing
-                && bundle.ownership.state != RuntimeOwnershipState::Stale)
-        {
-            ActionCapability::unavailable("module_runtime_not_empty")
-        } else {
-            match release.state {
-                ReleaseState::Exact if release_snapshot_ready => ActionCapability::available(),
-                ReleaseState::Exact => ActionCapability::unavailable("release_snapshot_stale"),
-                ReleaseState::Unconfigured => {
-                    ActionCapability::unavailable("release_key_not_configured")
+        loop {
+            let snapshot_revision = self.revision.load(Ordering::Acquire);
+            let developer_mode = self.developer_mode();
+            let contract = contract_for_developer_mode(&self.contract, developer_mode);
+            let snapshot = self
+                .platform
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let load_policy = self.load_policy();
+            let bundle = runtime_bundle(&contract, &self.runtime_paths, &snapshot.ownership);
+            let managed_state_present = self.managed_kernel_state_present();
+            let job = self.job_status();
+            let release_record = self
+                .release
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let release_snapshot_ready = release_record.snapshot.is_some();
+            let release = release_record.status;
+            let selected_revoked = candidate_matches_revoked_release(
+                snapshot.candidates.selected.manifest_sha256.as_deref(),
+                &release,
+            );
+            let release_trust_configured = contract.metadata_access_configured();
+            let security_blocked = snapshot.platform.as_ref().is_some_and(|platform| {
+                platform.security.unsigned_module_policy == UnsignedModulePolicy::Blocked
+            });
+            let state = if snapshot.platform.is_none() {
+                LifecycleState::ProbeFailed
+            } else if bundle.can_attach() {
+                LifecycleState::ModuleLoaded
+            } else if bundle.ownership.state != RuntimeOwnershipState::Missing {
+                LifecycleState::ModuleUnowned
+            } else if security_blocked {
+                LifecycleState::SecurityBlocked
+            } else {
+                match bundle.state {
+                    RuntimeBundleState::Missing => LifecycleState::ModuleMissing,
+                    RuntimeBundleState::Partial => LifecycleState::ModulePartial,
+                    RuntimeBundleState::Incompatible => LifecycleState::ModuleIncompatible,
+                    RuntimeBundleState::LoadedCompatible => LifecycleState::ModuleUnowned,
                 }
-                ReleaseState::NotRefreshed => {
-                    ActionCapability::unavailable("release_not_refreshed")
-                }
-                ReleaseState::NoExact => ActionCapability::unavailable("release_no_exact_artifact"),
-                ReleaseState::Revoked => ActionCapability::unavailable("release_artifact_revoked"),
-                ReleaseState::Failed => ActionCapability::unavailable(
-                    release.reason.unwrap_or("release_refresh_failed"),
-                ),
-            }
-        };
-        let build_local = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if snapshot.platform.is_none() {
-            ActionCapability::unavailable("platform_unavailable")
-        } else if !release_trust_configured {
-            ActionCapability::unavailable("release_key_not_configured")
-        } else if snapshot.candidates.selected.state == CandidateState::Ready {
-            ActionCapability::unavailable("candidate_already_installed")
-        } else if !bundle.empty_for_load()
-            || (bundle.ownership.state != RuntimeOwnershipState::Missing
-                && bundle.ownership.state != RuntimeOwnershipState::Stale)
-        {
-            ActionCapability::unavailable("module_runtime_not_empty")
-        } else if !self.build_user_available() {
-            ActionCapability::unavailable("local_build_user_unavailable")
-        } else {
-            let platform = snapshot.platform.as_ref().unwrap();
-            if platform.build.container_engine != Some(ContainerEngine::Podman) {
-                ActionCapability::unavailable("local_build_requires_podman")
-            } else if matches!(
-                platform.build.readiness,
-                platform::BuildReadiness::MissingHeaders
-            ) {
-                ActionCapability::unavailable("local_build_missing_headers")
-            } else if matches!(
-                platform.build.readiness,
-                platform::BuildReadiness::MissingExecutorTools
-            ) {
-                ActionCapability::unavailable("local_build_missing_executor_tools")
-            } else if matches!(
-                platform.build.readiness,
-                platform::BuildReadiness::UnsupportedArchitecture
-            ) {
-                ActionCapability::unavailable("local_build_architecture_unsupported")
+            };
+            let module_phase = if snapshot.platform.is_none() {
+                ModulePhase::Unavailable
+            } else if bundle.can_attach() {
+                ModulePhase::Loaded
+            } else if !bundle.empty_for_load()
+                || !matches!(
+                    bundle.ownership.state,
+                    RuntimeOwnershipState::Missing | RuntimeOwnershipState::Stale
+                )
+            {
+                ModulePhase::RecoveryRequired
+            } else if snapshot.candidates.selected.state == CandidateState::Ready {
+                ModulePhase::Prepared
+            } else if managed_state_present
+                || snapshot.candidates.selected.state != CandidateState::Missing
+                || snapshot.candidates.last_known_good.state != CandidateState::Missing
+                || bundle.ownership.state == RuntimeOwnershipState::Stale
+            {
+                ModulePhase::DataPresent
+            } else {
+                ModulePhase::Absent
+            };
+            let operation_busy = job.state == LifecycleJobState::Running;
+            let set_load_policy = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
             } else {
                 ActionCapability::available()
+            };
+            let set_developer_mode = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if developer_mode && (managed_state_present || !bundle.empty_for_load()) {
+                ActionCapability::unavailable("developer_mode_cleanup_required")
+            } else {
+                ActionCapability::available()
+            };
+            let refresh_platform = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else {
+                ActionCapability::available()
+            };
+            let refresh_releases = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if !release_trust_configured {
+                ActionCapability::unavailable("release_key_not_configured")
+            } else {
+                ActionCapability::available()
+            };
+            let install_prebuilt = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if !release_trust_configured {
+                ActionCapability::unavailable("release_key_not_configured")
+            } else if snapshot.candidates.selected.state == CandidateState::Ready {
+                ActionCapability::unavailable("candidate_already_installed")
+            } else if !bundle.empty_for_load()
+                || (bundle.ownership.state != RuntimeOwnershipState::Missing
+                    && bundle.ownership.state != RuntimeOwnershipState::Stale)
+            {
+                ActionCapability::unavailable("module_runtime_not_empty")
+            } else {
+                match release.state {
+                    ReleaseState::Exact if release_snapshot_ready => ActionCapability::available(),
+                    ReleaseState::Exact => ActionCapability::unavailable("release_snapshot_stale"),
+                    ReleaseState::Unconfigured => {
+                        ActionCapability::unavailable("release_key_not_configured")
+                    }
+                    ReleaseState::NotRefreshed => {
+                        ActionCapability::unavailable("release_not_refreshed")
+                    }
+                    ReleaseState::NoExact => {
+                        ActionCapability::unavailable("release_no_exact_artifact")
+                    }
+                    ReleaseState::Revoked => {
+                        ActionCapability::unavailable("release_artifact_revoked")
+                    }
+                    ReleaseState::Failed => ActionCapability::unavailable(
+                        release.reason.unwrap_or("release_refresh_failed"),
+                    ),
+                }
+            };
+            let build_local = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if !release_trust_configured {
+                ActionCapability::unavailable("release_key_not_configured")
+            } else if snapshot.candidates.selected.state == CandidateState::Ready {
+                ActionCapability::unavailable("candidate_already_installed")
+            } else if !bundle.empty_for_load()
+                || (bundle.ownership.state != RuntimeOwnershipState::Missing
+                    && bundle.ownership.state != RuntimeOwnershipState::Stale)
+            {
+                ActionCapability::unavailable("module_runtime_not_empty")
+            } else if !self.build_user_available() {
+                ActionCapability::unavailable("local_build_user_unavailable")
+            } else {
+                let platform = snapshot.platform.as_ref().unwrap();
+                if platform.build.container_engine != Some(ContainerEngine::Podman) {
+                    ActionCapability::unavailable("local_build_requires_podman")
+                } else if matches!(
+                    platform.build.readiness,
+                    platform::BuildReadiness::MissingHeaders
+                ) {
+                    ActionCapability::unavailable("local_build_missing_headers")
+                } else if matches!(
+                    platform.build.readiness,
+                    platform::BuildReadiness::MissingExecutorTools
+                ) {
+                    ActionCapability::unavailable("local_build_missing_executor_tools")
+                } else if matches!(
+                    platform.build.readiness,
+                    platform::BuildReadiness::UnsupportedArchitecture
+                ) {
+                    ActionCapability::unavailable("local_build_architecture_unsupported")
+                } else {
+                    ActionCapability::available()
+                }
+            };
+            let load = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if security_blocked {
+                ActionCapability::unavailable("module_signature_required")
+            } else if selected_revoked {
+                ActionCapability::unavailable("release_artifact_revoked")
+            } else if bundle.ownership.current_boot_recorded {
+                ActionCapability::unavailable("module_already_loaded")
+            } else if !bundle.empty_for_load() {
+                ActionCapability::unavailable("module_runtime_not_empty")
+            } else {
+                match snapshot.candidates.selected.state {
+                    CandidateState::Ready => ActionCapability::available(),
+                    CandidateState::Missing => ActionCapability::unavailable("candidate_missing"),
+                    CandidateState::Stale => ActionCapability::unavailable("candidate_stale"),
+                    CandidateState::Invalid => ActionCapability::unavailable("candidate_invalid"),
+                }
+            };
+            let unload = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if snapshot.platform.is_none() {
+                ActionCapability::unavailable("platform_unavailable")
+            } else if bundle.ownership.current_boot_recorded {
+                ActionCapability::available()
+            } else {
+                ActionCapability::unavailable("module_not_owned")
+            };
+            let remove = if operation_busy {
+                ActionCapability::unavailable("lifecycle_busy")
+            } else if bundle.ownership.current_boot_recorded
+                || (bundle.ownership.state == RuntimeOwnershipState::Stale
+                    && bundle.empty_for_load())
+            {
+                ActionCapability::available()
+            } else if bundle.ownership.state != RuntimeOwnershipState::Missing {
+                ActionCapability::unavailable("module_not_owned")
+            } else if !bundle.empty_for_load() {
+                ActionCapability::unavailable("module_runtime_not_empty")
+            } else {
+                ActionCapability::available()
+            };
+            let status = LifecycleStatus {
+                revision: snapshot_revision,
+                module_phase,
+                state,
+                service_version: env!("CARGO_PKG_VERSION"),
+                platform: snapshot.platform,
+                platform_error: snapshot.error,
+                load_policy,
+                load_policy_choices: LoadPolicy::CHOICES,
+                applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
+                developer_mode,
+                minimum_implementation_stage: contract.bundle.minimum_implementation_stage,
+                bundle,
+                managed_state_present,
+                candidates: snapshot.candidates,
+                release,
+                job,
+                release_trust_configured,
+                settings_error: self
+                    .settings_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+                actions: LifecycleActions {
+                    set_load_policy,
+                    set_developer_mode,
+                    refresh_platform,
+                    refresh_releases,
+                    install_prebuilt,
+                    build_local,
+                    load,
+                    unload,
+                    remove,
+                },
+            };
+            if self.revision.load(Ordering::Acquire) == snapshot_revision {
+                return status;
             }
-        };
-        let load = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if snapshot.platform.is_none() {
-            ActionCapability::unavailable("platform_unavailable")
-        } else if security_blocked {
-            ActionCapability::unavailable("module_signature_required")
-        } else if selected_revoked {
-            ActionCapability::unavailable("release_artifact_revoked")
-        } else if bundle.ownership.current_boot_recorded {
-            ActionCapability::unavailable("module_already_loaded")
-        } else if !bundle.empty_for_load() {
-            ActionCapability::unavailable("module_runtime_not_empty")
-        } else {
-            match snapshot.candidates.selected.state {
-                CandidateState::Ready => ActionCapability::available(),
-                CandidateState::Missing => ActionCapability::unavailable("candidate_missing"),
-                CandidateState::Stale => ActionCapability::unavailable("candidate_stale"),
-                CandidateState::Invalid => ActionCapability::unavailable("candidate_invalid"),
-            }
-        };
-        let unload = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if snapshot.platform.is_none() {
-            ActionCapability::unavailable("platform_unavailable")
-        } else if bundle.ownership.current_boot_recorded {
-            ActionCapability::available()
-        } else {
-            ActionCapability::unavailable("module_not_owned")
-        };
-        let remove = if operation_busy {
-            ActionCapability::unavailable("lifecycle_busy")
-        } else if bundle.ownership.current_boot_recorded
-            || (bundle.ownership.state == RuntimeOwnershipState::Stale && bundle.empty_for_load())
-        {
-            ActionCapability::available()
-        } else if bundle.ownership.state != RuntimeOwnershipState::Missing {
-            ActionCapability::unavailable("module_not_owned")
-        } else if !bundle.empty_for_load() {
-            ActionCapability::unavailable("module_runtime_not_empty")
-        } else {
-            ActionCapability::available()
-        };
-        LifecycleStatus {
-            state,
-            service_version: env!("CARGO_PKG_VERSION"),
-            platform: snapshot.platform,
-            platform_error: snapshot.error,
-            load_policy,
-            load_policy_choices: LoadPolicy::CHOICES,
-            applies_when_idle: bridge_active && load_policy != LoadPolicy::Startup,
-            developer_mode,
-            minimum_implementation_stage: contract.bundle.minimum_implementation_stage,
-            bundle,
-            managed_state_present,
-            candidates: snapshot.candidates,
-            release,
-            job,
-            release_trust_configured,
-            settings_error: self
-                .settings_error
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
-            actions: LifecycleActions {
-                set_load_policy,
-                set_developer_mode,
-                refresh_platform,
-                refresh_releases,
-                install_prebuilt,
-                build_local,
-                load,
-                unload,
-                remove,
-            },
         }
     }
 }
@@ -3348,9 +3740,21 @@ mod tests {
         );
         assert_eq!(status.job, LifecycleJobStatus::default());
         assert_eq!(status.actions.unload.reason, Some("module_not_owned"));
+        assert_eq!(status.module_phase, ModulePhase::Absent);
+        let initial_revision = status.revision;
 
         lifecycle.refresh_system().unwrap();
         assert_eq!(lifecycle.job_status(), LifecycleJobStatus::default());
+        let refreshed = lifecycle.status(false);
+        assert!(refreshed.revision > initial_revision);
+        assert_eq!(refreshed.module_phase, ModulePhase::Absent);
+
+        fs::create_dir_all(directory.path().join("kernel")).unwrap();
+        lifecycle.refresh_platform_only().unwrap();
+        assert_eq!(
+            lifecycle.status(false).module_phase,
+            ModulePhase::DataPresent
+        );
         assert!(matches!(
             lifecycle.install_prebuilt(),
             Err(LifecycleOperationError::ReleaseTrustUnavailable)
@@ -3554,6 +3958,7 @@ mod tests {
             Some("candidate_already_installed")
         );
         assert!(status.actions.load.available);
+        assert_eq!(status.module_phase, ModulePhase::Prepared);
     }
 
     #[test]
@@ -3570,6 +3975,7 @@ mod tests {
             status.actions.remove.reason,
             Some("module_runtime_not_empty")
         );
+        assert_eq!(status.module_phase, ModulePhase::RecoveryRequired);
         assert!(matches!(
             lifecycle.require_empty_runtime(),
             Err(LifecycleOperationError::RuntimeNotEmpty)
@@ -3675,6 +4081,75 @@ mod tests {
     }
 
     #[test]
+    fn background_job_returns_a_receipt_and_keeps_running_without_a_client() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = Arc::new(open_lifecycle(directory.path()));
+        let receipt = lifecycle
+            .reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 2)
+            .unwrap();
+        let job_id = receipt.job_id;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_lifecycle = Arc::clone(&lifecycle);
+
+        let returned = lifecycle
+            .spawn_reserved_job(receipt, "ds5-test-background", move || {
+                worker_lifecycle.run_lifecycle_job_with_reservation(
+                    Some(job_id),
+                    LifecycleJobKind::BuildLocal,
+                    None,
+                    2,
+                    |progress| {
+                        progress.update(LifecycleJobStage::CreatingBuildWorkspace, 0);
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        progress.update(LifecycleJobStage::CompilingFirst, 1);
+                        Ok(())
+                    },
+                    |_| None,
+                )
+            })
+            .unwrap();
+
+        assert!(returned.accepted);
+        assert_eq!(returned.job_id, job_id);
+        assert!(returned.snapshot_revision > 0);
+        started_rx.recv().unwrap();
+        assert_eq!(lifecycle.job_status().state, LifecycleJobState::Running);
+
+        // Nothing in the worker refers to a client connection. Releasing this
+        // test gate stands in for a panel closing after acceptance.
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if lifecycle.job_status().state == LifecycleJobState::Succeeded {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lifecycle.job_status().state, LifecycleJobState::Succeeded);
+    }
+
+    #[test]
+    fn accepted_job_reservation_blocks_immediate_lifecycle_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let lifecycle = open_lifecycle(directory.path());
+        let receipt = lifecycle
+            .reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 2)
+            .unwrap();
+
+        assert!(matches!(
+            lifecycle.set_load_policy(LoadPolicy::Manual),
+            Err(LifecycleOperationError::Busy)
+        ));
+        assert_eq!(lifecycle.load_policy(), LoadPolicy::Startup);
+
+        lifecycle.fail_reserved_job(
+            receipt.job_id,
+            &LifecycleOperationError::OperationLockUnavailable("test reservation released".into()),
+        );
+    }
+
+    #[test]
     fn previous_boot_ownership_can_be_deleted_when_the_runtime_is_empty() {
         let directory = tempfile::tempdir().unwrap();
         let initial = open_lifecycle(directory.path());
@@ -3705,6 +4180,7 @@ mod tests {
         assert_eq!(status.bundle.state, RuntimeBundleState::Missing);
         assert_eq!(status.bundle.ownership.state, RuntimeOwnershipState::Stale);
         assert!(status.actions.remove.available);
+        assert_eq!(status.module_phase, ModulePhase::DataPresent);
 
         let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
         lifecycle.remove_kernel(&supervisor).unwrap();

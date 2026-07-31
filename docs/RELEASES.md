@@ -31,7 +31,7 @@ on Debian/Ubuntu, Fedora/RPM or Arch hosts.
    enable developer mode on **Kernel Modules**; the daemon changes only the
    product minimum to 7 while retaining every kernel, ABI, hash, ELF,
    dependency, vermagic, and double-build check.
-5. **Install modules** then offers a current-kernel local build or an exact
+5. **Kernel Modules** directly offers a current-kernel local build or an exact
    network download. The current stable index has no matching prebuilt module,
    so Stage 7 testers use the local build.
 6. After the build validates, Overview advances to **Load modules**. After
@@ -41,7 +41,7 @@ on Debian/Ubuntu, Fedora/RPM or Arch hosts.
 7. Bridge control appears only after userspace, modules and both service
    integrations are actually ready. These remain distinct actions.
 
-`v0.1.4` is a Stage 7 qualification candidate, not a stable bridge release.
+`v0.1.5` is a Stage 7 qualification candidate, not a stable bridge release.
 Developer mode remains visibly marked and never relabels the kernel as Stage 8.
 
 ## Ordinary Linux installation

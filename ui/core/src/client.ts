@@ -22,6 +22,7 @@ import {
   type AudioOutputRoute,
   type HidPollMode,
   type LoadPolicy,
+  type LifecycleJobReceipt,
   type SettingsScope,
   type MicrophoneSource,
 } from "./types.js";
@@ -165,8 +166,8 @@ export class BridgeClient {
     return this.request<Status>("system.refresh_platform");
   }
 
-  refreshSystem(): Promise<Status> {
-    return this.request<Status>("system.refresh");
+  refreshSystem(): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.refresh");
   }
 
   setLoadPolicy(policy: LoadPolicy): Promise<Status> {
@@ -182,24 +183,24 @@ export class BridgeClient {
     return this.request<Status>("settings.reset", { scope });
   }
 
-  installKernel(): Promise<Status> {
-    return this.request<Status>("system.install");
+  installKernel(): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.install");
   }
 
-  buildKernel(): Promise<Status> {
-    return this.request<Status>("system.build_local");
+  buildKernel(): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.build_local");
   }
 
-  loadKernel(): Promise<Status> {
-    return this.request<Status>("system.load");
+  loadKernel(): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.load");
   }
 
-  unloadKernel(): Promise<Status> {
-    return this.request<Status>("system.unload");
+  unloadKernel(): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.unload");
   }
 
-  removeKernel(): Promise<Status> {
-    return this.request<Status>("system.remove");
+  removeKernel(): Promise<LifecycleJobReceipt> {
+    return this.request<LifecycleJobReceipt>("system.remove");
   }
 
   setInputPoll(mode: HidPollMode): Promise<Status> {

@@ -583,8 +583,8 @@ fn optional_choice<T: std::str::FromStr>(
 /// Answer one request. `None` means the client asked not to be answered.
 fn handle(
     line: &str,
-    supervisor: &Supervisor,
-    lifecycle: &Lifecycle,
+    supervisor: &Arc<Supervisor>,
+    lifecycle: &Arc<Lifecycle>,
     subscription: &AtomicU32,
 ) -> Option<Vec<u8>> {
     let request: Request = match serde_json::from_str(line) {
@@ -960,13 +960,8 @@ fn handle(
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
-        "system.refresh" if lifecycle.operation_running() => Response::failed(
-            id.unwrap_or(0),
-            "lifecycle_busy",
-            "a kernel lifecycle operation is running",
-        ),
-        "system.refresh" => match lifecycle.refresh_system() {
-            Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.refresh" => match lifecycle.start_refresh_system() {
+            Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -1020,40 +1015,40 @@ fn handle(
                 Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
             }
         }
-        "system.load" => match lifecycle.load_kernel(CandidateSource::Selected) {
-            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.load" => match lifecycle.start_load_kernel(CandidateSource::Selected) {
+            Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
-        "system.install" => match lifecycle.install_prebuilt() {
-            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.install" => match lifecycle.start_install_prebuilt() {
+            Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
-        "system.build_local" => match lifecycle.build_local() {
-            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.build_local" => match lifecycle.start_build_local() {
+            Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
-        "system.unload" => match lifecycle.unload_kernel(supervisor) {
-            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.unload" => match lifecycle.start_unload_kernel(Arc::clone(supervisor)) {
+            Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
                 }),
             Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
         },
-        "system.remove" => match lifecycle.remove_kernel(supervisor) {
-            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "system.remove" => match lifecycle.start_remove_kernel(Arc::clone(supervisor)) {
+            Ok(receipt) => serde_json::to_value(receipt)
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -1280,9 +1275,11 @@ mod tests {
         path
     }
 
-    fn direct_request(supervisor: &Supervisor, request: &str) -> serde_json::Value {
-        let lifecycle = Lifecycle::open(temp_socket("direct").with_file_name("lifecycle.json"))
-            .expect("lifecycle opens");
+    fn direct_request(supervisor: &Arc<Supervisor>, request: &str) -> serde_json::Value {
+        let lifecycle = Arc::new(
+            Lifecycle::open(temp_socket("direct").with_file_name("lifecycle.json"))
+                .expect("lifecycle opens"),
+        );
         let response =
             handle(request, supervisor, &lifecycle, &AtomicU32::new(0)).expect("request has an id");
         serde_json::from_slice(&response).expect("response is JSON")
@@ -1290,7 +1287,7 @@ mod tests {
 
     #[test]
     fn runtime_control_methods_update_every_advertised_setting() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
         let response = direct_request(
             &supervisor,
             r#"{"id":1,"method":"audio.set","params":{"output_route":"headset","haptics":false,"mic":true,"microphone_source":"builtin"}}"#,
@@ -1330,7 +1327,7 @@ mod tests {
 
     #[test]
     fn invalid_runtime_control_values_leave_the_previous_state_intact() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
         let response = direct_request(
             &supervisor,
             r#"{"id":1,"method":"audio.set","params":{"output_route":"telepathy"}}"#,
@@ -1351,7 +1348,7 @@ mod tests {
 
     #[test]
     fn scoped_reset_is_atomic_and_rejects_unknown_scopes() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
         supervisor
             .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed250)
             .unwrap();
@@ -1389,9 +1386,9 @@ mod tests {
     fn system_reset_persists_the_default_load_policy() {
         let directory = tempfile::tempdir().unwrap();
         let settings_path = directory.path().join("state/lifecycle.json");
-        let lifecycle = Lifecycle::open_unconfigured_for_test(&settings_path).unwrap();
+        let lifecycle = Arc::new(Lifecycle::open_unconfigured_for_test(&settings_path).unwrap());
         lifecycle.set_load_policy(LoadPolicy::Manual).unwrap();
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
 
         let response = handle(
             r#"{"id":12,"method":"settings.reset","params":{"scope":"system"}}"#,
@@ -1411,8 +1408,8 @@ mod tests {
     fn lifecycle_status_and_policy_share_the_versioned_control_protocol() {
         let directory = tempfile::tempdir().unwrap();
         let settings_path = directory.path().join("state/lifecycle.json");
-        let lifecycle = Lifecycle::open_unconfigured_for_test(&settings_path).unwrap();
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let lifecycle = Arc::new(Lifecycle::open_unconfigured_for_test(&settings_path).unwrap());
+        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
         let subscription = AtomicU32::new(0);
 
         let request = |line: &str| {
@@ -1434,6 +1431,8 @@ mod tests {
             "unconfigured"
         );
         assert_eq!(status["result"]["system"]["job"]["state"], "idle");
+        assert!(status["result"]["system"]["revision"].as_u64().is_some());
+        assert!(status["result"]["system"]["module_phase"].is_string());
         assert_eq!(
             status["result"]["system"]["actions"]["install_prebuilt"]["available"],
             false
@@ -1445,10 +1444,7 @@ mod tests {
             "unconfigured"
         );
         let refreshed = request(r#"{"id":5,"method":"system.refresh"}"#);
-        assert_eq!(
-            refreshed["result"]["system"]["release"]["state"],
-            "unconfigured"
-        );
+        assert_eq!(refreshed["error"]["code"], "release_key_not_configured");
         let install = request(r#"{"id":6,"method":"system.install"}"#);
         assert_eq!(install["error"]["code"], "release_key_not_configured");
         let build = request(r#"{"id":7,"method":"system.build_local"}"#);

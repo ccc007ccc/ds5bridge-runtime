@@ -51,8 +51,9 @@ Decky Loader 按文件位置导入插件根目录的 `main.py`，Python module p
 复现这一 Loader 边界，ZIP 审计也拒绝 Python cache。
 
 浏览器焦点不等于 Steam 手柄焦点。桌面保留共享 HTML panel；Decky 单独拥有只负责
-呈现的纵向页面栈，使用 CommonUI 的 `Field`、`ToggleField`、`DropdownItem`、
-`SliderField` 和 `ConfirmModal`，两边仍共享同一个 `Bridge` hook 与 core type。
+呈现的纵向页面栈，使用 CommonUI 的 `Field`、`ToggleField`、`DropdownItem` 和
+`SliderField`，两边仍共享同一个 `Bridge` hook 与 core type。生命周期确认必须留在
+当前页面，不能把连接控制器交给脱离渲染树的 Modal。
 概览不得拦截 B，每个子页通过 `Focusable.onCancelButton` 返回父页。Decky 不得出现
 横排的独立焦点目标：应改用下拉、滑杆或纵向全宽 action。测试必须覆盖启动、B
 导航，以及有符号滑杆的左右边界。

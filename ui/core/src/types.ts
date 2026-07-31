@@ -8,7 +8,7 @@
  */
 
 /** Must match `PROTOCOL_VERSION` in the daemon. */
-export const PROTOCOL_VERSION = 15;
+export const PROTOCOL_VERSION = 16;
 
 export type BridgeState =
   | "no_controller"
@@ -49,6 +49,8 @@ export type RuntimeBundleState =
   | "loaded_compatible";
 
 export interface LifecycleStatus {
+  revision: number;
+  module_phase: ModulePhase;
   state: LifecycleState;
   service_version: string;
   platform?: HostPlatform;
@@ -67,6 +69,14 @@ export interface LifecycleStatus {
   settings_error?: string;
   actions: LifecycleActions;
 }
+
+export type ModulePhase =
+  | "absent"
+  | "data_present"
+  | "prepared"
+  | "loaded"
+  | "recovery_required"
+  | "unavailable";
 
 export type CandidateState = "missing" | "ready" | "stale" | "invalid";
 export type ArtifactOrigin = "signed_release" | "explicit_local_build";
@@ -163,6 +173,12 @@ export interface LifecycleJobStatus {
   manifest_sha256?: string;
   reason?: string;
   detail?: string;
+}
+
+export interface LifecycleJobReceipt {
+  job_id: number;
+  accepted: boolean;
+  snapshot_revision: number;
 }
 
 export interface HostPlatform {
@@ -267,6 +283,8 @@ const UNAVAILABLE_ACTION: ActionCapability = {
 };
 
 export const DEFAULT_SYSTEM_STATUS: LifecycleStatus = {
+  revision: 0,
+  module_phase: "unavailable",
   state: "probe_failed",
   service_version: "",
   load_policy: "startup",

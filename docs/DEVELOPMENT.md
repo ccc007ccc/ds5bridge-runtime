@@ -58,8 +58,10 @@ bytecode writes disabled, and the ZIP audit rejects Python caches.
 
 Browser focus is not Steam gamepad focus. The desktop keeps the shared HTML
 panel, while Decky owns a presentation-only vertical page stack built from
-CommonUI `Field`, `ToggleField`, `DropdownItem`, `SliderField` and
-`ConfirmModal`. Both use the same `Bridge` hook and core types. Overview must
+CommonUI `Field`, `ToggleField`, `DropdownItem` and `SliderField`. Both use the
+same `Bridge` hook and core types. Lifecycle confirmations stay inside the
+current page and must not hand a live controller to a detached modal. Overview
+must
 not capture B; every subpage uses `Focusable.onCancelButton` to return to its
 parent. Never add a horizontal row of independent focus targets to Decky: use a
 dropdown, slider or full-width vertical action instead. Tests must cover

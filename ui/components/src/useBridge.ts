@@ -24,9 +24,15 @@ import {
   type AudioOutputRoute,
   type HidPollMode,
   type LoadPolicy,
+  type LifecycleJobKind,
+  type LifecycleJobReceipt,
   type MicrophoneSource,
   type SettingsScope,
 } from "@ds5bridge/core";
+
+export type CommandResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: string };
 
 export interface Bridge {
   status: Status;
@@ -38,23 +44,21 @@ export interface Bridge {
   busy: boolean;
   /** The last command that failed, cleared by the next one. */
   lastError: string | null;
-  /** Read the newest pushed status from UI that outlives the rendering tree. */
-  currentStatus: () => Status;
-  /** Read the live connection state from a modal outside the rendering tree. */
-  currentConnection: () => Connection;
+  /** A lifecycle request being submitted before its daemon job is visible. */
+  lifecycleSubmitting: LifecycleJobKind | null;
   /** Bypass reconnect backoff after an explicit daemon install or recovery. */
   reconnect: () => void;
   toggle: (on: boolean) => void;
   /** Refresh only host kernel, Podman and headers facts; never uses the network. */
-  refreshPlatform: () => Promise<Status | undefined>;
-  refreshSystem: () => Promise<Status | undefined>;
+  refreshPlatform: () => Promise<CommandResult<Status>>;
+  refreshSystem: () => Promise<CommandResult<LifecycleJobReceipt>>;
   setLoadPolicy: (policy: LoadPolicy) => void;
-  setDeveloperMode: (enabled: boolean) => void;
-  installKernel: () => Promise<Status | undefined>;
-  buildKernel: () => Promise<Status | undefined>;
-  loadKernel: () => Promise<Status | undefined>;
-  unloadKernel: () => Promise<Status | undefined>;
-  removeKernel: () => Promise<Status | undefined>;
+  setDeveloperMode: (enabled: boolean) => Promise<CommandResult<Status>>;
+  installKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
+  buildKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
+  loadKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
+  unloadKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
+  removeKernel: () => Promise<CommandResult<LifecycleJobReceipt>>;
   resetSettings: (scope: SettingsScope) => void;
   setOutputRoute: (route: AudioOutputRoute) => void;
   setHaptics: (on: boolean) => void;
@@ -98,19 +102,26 @@ export function useBridge(
   const [rateHz, setRateHz] = useState(0);
   const [busy, setBusy] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [lifecycleSubmitting, setLifecycleSubmitting] =
+    useState<LifecycleJobKind | null>(null);
 
   const smoothed = useMemo(() => new Smoothed(), []);
   const clientRef = useRef<BridgeClient | null>(null);
   const statusRef = useRef(status);
+  const acceptedLifecycleRevision = useRef(0);
   statusRef.current = status;
-  const connectionRef = useRef(connection);
-  connectionRef.current = connection;
   const acceptStatus = useCallback((next: Status) => {
+    const current = statusRef.current;
+    const accepted = next.system.revision < acceptedLifecycleRevision.current
+      ? { ...next, system: current.system }
+      : next;
+    if (accepted.system === next.system) {
+      acceptedLifecycleRevision.current = next.system.revision;
+    }
     // Keep imperative readers current in the same turn as a response or push.
-    // React may render later, but a modal waiting for a terminal daemon job
-    // must not inspect the previous snapshot in that gap.
-    statusRef.current = next;
-    setStatus(next);
+    // React may render later, while another response can already arrive.
+    statusRef.current = accepted;
+    setStatus(accepted);
   }, []);
 
   useEffect(() => {
@@ -123,11 +134,14 @@ export function useBridge(
           setRateHz(smoothed.push(value.rate_hz));
         },
         onConnection: (value) => {
-          connectionRef.current = value;
           setConnection(value);
           // Numbers from a connection that has ended are stale, and leaving
           // them on screen makes a dead daemon look like a working one.
           if (value.kind !== "connected") {
+            // Lifecycle revisions are monotonic only for one daemon process.
+            // A userspace update restarts the daemon at a lower revision, so a
+            // new connection generation must establish its own ordering base.
+            acceptedLifecycleRevision.current = 0;
             setTelemetry(null);
             smoothed.reset();
             setRateHz(0);
@@ -155,10 +169,10 @@ export function useBridge(
   }) => {
     const client = clientRef.current;
     if (!client) return;
-    client.setAudio(options).then(setStatus, (error: unknown) => {
+    client.setAudio(options).then(acceptStatus, (error: unknown) => {
       setLastError(error instanceof Error ? error.message : String(error));
     });
-  }, []);
+  }, [acceptStatus]);
   const setOutputRoute = useCallback(
     (output_route: AudioOutputRoute) => setAudio({ output_route }),
     [setAudio],
@@ -180,11 +194,11 @@ export function useBridge(
         ...current,
         audio: { ...current.audio, ...change },
       }));
-      request.then(setStatus, (error: unknown) => {
+      request.then(acceptStatus, (error: unknown) => {
         setLastError(error instanceof Error ? error.message : String(error));
       });
     },
-    [],
+    [acceptStatus],
   );
 
   const updateControllerStatus = useCallback(
@@ -194,11 +208,11 @@ export function useBridge(
         ...current,
         controller: { ...current.controller, ...change },
       }));
-      request.then(setStatus, (error: unknown) => {
+      request.then(acceptStatus, (error: unknown) => {
         setLastError(error instanceof Error ? error.message : String(error));
       });
     },
-    [],
+    [acceptStatus],
   );
 
   const setRumbleIntensityAdjustment = useCallback(
@@ -269,10 +283,10 @@ export function useBridge(
       ...current,
       input: { ...current.input, poll_mode: mode },
     }));
-    client.setInputPoll(mode).then(setStatus, (error: unknown) => {
+    client.setInputPoll(mode).then(acceptStatus, (error: unknown) => {
       setLastError(error instanceof Error ? error.message : String(error));
     });
-  }, []);
+  }, [acceptStatus]);
 
   // Applied optimistically so the slider tracks the finger. The daemon clamps
   // and echoes the value back; if it disagrees, the pushed status corrects it.
@@ -326,20 +340,20 @@ export function useBridge(
             }
           : current,
       );
-      client.setAudioTrim({ [channel]: value }).then(setStatus, (error: unknown) => {
+      client.setAudioTrim({ [channel]: value }).then(acceptStatus, (error: unknown) => {
         setLastError(error instanceof Error ? error.message : String(error));
       });
     },
-    [],
+    [acceptStatus],
   );
 
   const resetTrim = useCallback(() => {
     const client = clientRef.current;
     if (!client) return;
-    client.setAudioTrim({ reset: true }).then(setStatus, (error: unknown) => {
+    client.setAudioTrim({ reset: true }).then(acceptStatus, (error: unknown) => {
       setLastError(error instanceof Error ? error.message : String(error));
     });
-  }, []);
+  }, [acceptStatus]);
 
   const [testing, setTesting] = useState(false);
   const selfTest = useCallback((what: { tone: boolean; rumble: boolean }) => {
@@ -376,7 +390,7 @@ export function useBridge(
     const done = (next: Status) => {
       // Applied straight away rather than waiting for the pushed status, so the
       // switch does not sit visibly behind the thing it just did.
-      setStatus(next);
+      acceptStatus(next);
       setBusy(false);
     };
     const failed = (error: unknown) => {
@@ -388,79 +402,124 @@ export function useBridge(
     } else {
       client.stopBridge().then(done, failed);
     }
-  }, []);
+  }, [acceptStatus]);
 
   const reconnect = useCallback(() => {
     clientRef.current?.reconnectNow();
   }, []);
 
-  const currentStatus = useCallback(() => statusRef.current, []);
-  const currentConnection = useCallback(() => connectionRef.current, []);
-
-  const runSystem = useCallback(async (request: (client: BridgeClient) => Promise<Status>) => {
+  const runStatusCommand = useCallback(async (
+    request: (client: BridgeClient) => Promise<Status>,
+  ): Promise<CommandResult<Status>> => {
     const client = clientRef.current;
-    if (!client) return undefined;
+    if (!client) {
+      const error = "bridge daemon connection is not available";
+      setLastError(error);
+      return { ok: false, error };
+    }
     setBusy(true);
     setLastError(null);
     try {
       const next = await request(client);
       acceptStatus(next);
-      return next;
+      return { ok: true, value: next };
     } catch (error: unknown) {
-      setLastError(error instanceof Error ? error.message : String(error));
-      // Lifecycle RPCs are synchronous: when one rejects, the daemon has
-      // already committed the failed job snapshot. Read it explicitly instead
-      // of depending on the next subscription tick to expose stage/reason/log.
+      const message = error instanceof Error ? error.message : String(error);
+      setLastError(message);
+      // Read once after a rejected setting so daemon-side validation details
+      // are reflected without waiting for the next subscription tick.
       try {
         acceptStatus(await client.getStatus());
       } catch {
         // The original operation error remains the useful one. A dropped
         // connection is independently reflected by the connection listener.
       }
-      return undefined;
+      return { ok: false, error: message };
     } finally {
       setBusy(false);
     }
   }, [acceptStatus]);
 
+  const runLifecycleCommand = useCallback(async (
+    kind: LifecycleJobKind,
+    request: (client: BridgeClient) => Promise<LifecycleJobReceipt>,
+  ): Promise<CommandResult<LifecycleJobReceipt>> => {
+    const client = clientRef.current;
+    if (!client) {
+      const error = "bridge daemon connection is not available";
+      setLastError(error);
+      return { ok: false, error };
+    }
+    setLifecycleSubmitting(kind);
+    setLastError(null);
+    try {
+      const receipt = await request(client);
+      if (!receipt.accepted) {
+        throw new Error(`daemon did not accept lifecycle job ${receipt.job_id}`);
+      }
+      // The command response is intentionally only a receipt. Read the
+      // canonical snapshot immediately so the task card appears without
+      // waiting for the next subscription interval.
+      try {
+        acceptStatus(await client.getStatus());
+      } catch {
+        // The accepted daemon job continues independently. Reconnection will
+        // restore its snapshot; do not turn an accepted task into a fake
+        // operation failure merely because this UI connection ended.
+      }
+      return { ok: true, value: receipt };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLastError(message);
+      try {
+        acceptStatus(await client.getStatus());
+      } catch {
+        // Connection state is reported independently by the client listener.
+      }
+      return { ok: false, error: message };
+    } finally {
+      setLifecycleSubmitting(null);
+    }
+  }, [acceptStatus]);
+
   const refreshSystem = useCallback(
-    () => runSystem((client) => client.refreshSystem()),
-    [runSystem],
+    () => runLifecycleCommand("refresh_releases", (client) => client.refreshSystem()),
+    [runLifecycleCommand],
   );
   const refreshPlatform = useCallback(
-    () => runSystem((client) => client.refreshPlatform()),
-    [runSystem],
+    () => runStatusCommand((client) => client.refreshPlatform()),
+    [runStatusCommand],
   );
   const setLoadPolicy = useCallback(
-    (policy: LoadPolicy) => runSystem((client) => client.setLoadPolicy(policy)),
-    [runSystem],
+    (policy: LoadPolicy) => void runStatusCommand((client) => client.setLoadPolicy(policy)),
+    [runStatusCommand],
   );
   const setDeveloperMode = useCallback(
-    (enabled: boolean) => runSystem((client) => client.setDeveloperMode(enabled)),
-    [runSystem],
+    (enabled: boolean) => runStatusCommand((client) => client.setDeveloperMode(enabled)),
+    [runStatusCommand],
   );
   const resetSettings = useCallback((scope: SettingsScope) => {
-    runSystem((client) => client.resetSettings(scope));
-  }, [runSystem]);
+    void runStatusCommand((client) => client.resetSettings(scope));
+  }, [runStatusCommand]);
   const installKernel = useCallback(
-    () => runSystem((client) => client.installKernel()),
-    [runSystem],
+    () => runLifecycleCommand("install_prebuilt", (client) => client.installKernel()),
+    [runLifecycleCommand],
   );
   const buildKernel = useCallback(
-    () => runSystem((client) => client.buildKernel()),
-    [runSystem],
+    () => runLifecycleCommand("build_local", (client) => client.buildKernel()),
+    [runLifecycleCommand],
   );
   const loadKernel = useCallback(
-    () => runSystem((client) => client.loadKernel()),
-    [runSystem],
+    () => runLifecycleCommand("load_selected", (client) => client.loadKernel()),
+    [runLifecycleCommand],
   );
   const unloadKernel = useCallback(
-    () => runSystem((client) => client.unloadKernel()),
-    [runSystem],
+    () => runLifecycleCommand("unload", (client) => client.unloadKernel()),
+    [runLifecycleCommand],
   );
   const removeKernel = useCallback(
-    () => runSystem((client) => client.removeKernel()),
-    [runSystem],
+    () => runLifecycleCommand("remove", (client) => client.removeKernel()),
+    [runLifecycleCommand],
   );
 
   return {
@@ -477,8 +536,7 @@ export function useBridge(
     rateHz,
     busy,
     lastError,
-    currentStatus,
-    currentConnection,
+    lifecycleSubmitting,
     reconnect,
     toggle,
     refreshPlatform,

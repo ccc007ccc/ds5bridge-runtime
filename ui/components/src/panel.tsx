@@ -101,11 +101,12 @@ export function Section({
 }
 
 function systemColour(status: LifecycleStatus, tokens: Tokens): string {
-  switch (status.state) {
-    case "module_loaded":
+  switch (status.module_phase) {
+    case "loaded":
+    case "prepared":
       return tokens.good;
-    case "module_missing":
-    case "module_partial":
+    case "absent":
+    case "data_present":
       return tokens.fair;
     default:
       return tokens.poor;
@@ -114,22 +115,6 @@ function systemColour(status: LifecycleStatus, tokens: Tokens): string {
 
 function capabilityReason(reason: string | undefined): string | null {
   return reason ? tOptional(`system.reason.${reason}`) ?? reason : null;
-}
-
-function runtimeEmpty(system: LifecycleStatus): boolean {
-  return (
-    system.bundle.state === "missing" &&
-    !system.bundle.udc_present &&
-    !system.bundle.uac_state_present &&
-    !system.bundle.uac_device_present
-  );
-}
-
-function runtimeBlocked(system: LifecycleStatus): boolean {
-  if (system.bundle.ownership.current_boot_recorded) return false;
-  if (system.bundle.ownership.state === "missing") return !runtimeEmpty(system);
-  if (system.bundle.ownership.state === "stale") return !runtimeEmpty(system);
-  return true;
 }
 
 function candidateColour(state: LifecycleStatus["candidates"]["selected"]["state"], tokens: Tokens) {
@@ -326,8 +311,8 @@ export function SystemSection({
   const platform = system.platform;
   const operationBusy = busy || system.job.state === "running";
   const bundleOwned = system.bundle.ownership.state === "owned";
-  const bundleRecorded = system.bundle.ownership.current_boot_recorded;
-  const unsafeRuntime = runtimeBlocked(system);
+  const bundleRecorded = system.module_phase === "loaded";
+  const unsafeRuntime = system.module_phase === "recovery_required";
   const candidates = [
     ["selected", system.candidates.selected],
     ["lastKnownGood", system.candidates.last_known_good],
@@ -380,7 +365,7 @@ export function SystemSection({
       tokens={tokens}
       right={
         <span style={{ color: systemColour(system, tokens) }}>
-          {t(`system.state.${system.state}`)}
+          {t(`system.phaseLabel.${system.module_phase}`)}
         </span>
       }
     >

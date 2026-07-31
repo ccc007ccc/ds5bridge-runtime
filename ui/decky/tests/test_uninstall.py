@@ -84,6 +84,86 @@ class FakeBootstrap:
 
 
 class UninstallTests(unittest.TestCase):
+    def test_protocol_sixteen_waits_for_async_module_removal(self) -> None:
+        bootstrap = FakeBootstrap(Path("/plugin"))
+        methods: list[str] = []
+        statuses = iter(
+            (
+                daemon_status(16, owned=True, empty=False),
+                {
+                    "_protocol_version": 16,
+                    "system": {
+                        "module_phase": "loaded",
+                        "job": {"id": 41, "state": "running"},
+                    },
+                },
+                {
+                    "_protocol_version": 16,
+                    "system": {
+                        "module_phase": "absent",
+                        "job": {"id": 41, "state": "succeeded"},
+                    },
+                },
+            )
+        )
+
+        def request(method: str) -> dict[str, object]:
+            methods.append(method)
+            if method == "status":
+                return next(statuses)
+            return {
+                "_protocol_version": 16,
+                "job_id": 41,
+                "accepted": True,
+                "snapshot_revision": 9,
+            }
+
+        with patch.object(uninstall.time, "sleep") as wait:
+            completed = uninstall.cleanup_installation(bootstrap, request)
+
+        self.assertEqual(
+            methods,
+            ["status", "system.remove", "status", "status"],
+        )
+        wait.assert_called_once_with(uninstall.CLEANUP_IDLE_POLL_SECONDS)
+        self.assertEqual(bootstrap.calls, ["remove", "purge"])
+        self.assertIn("kernel_state_removed", completed)
+
+    def test_protocol_sixteen_refuses_to_remove_userspace_after_failed_job(self) -> None:
+        bootstrap = FakeBootstrap(Path("/plugin"))
+        statuses = iter(
+            (
+                daemon_status(16, owned=True, empty=False),
+                {
+                    "_protocol_version": 16,
+                    "system": {
+                        "module_phase": "loaded",
+                        "job": {
+                            "id": 42,
+                            "state": "failed",
+                            "reason": "module_not_owned",
+                            "detail": "runtime ownership could not be proven",
+                        },
+                    },
+                },
+            )
+        )
+
+        def request(method: str) -> dict[str, object]:
+            if method == "status":
+                return next(statuses)
+            return {
+                "_protocol_version": 16,
+                "job_id": 42,
+                "accepted": True,
+                "snapshot_revision": 10,
+            }
+
+        with self.assertRaisesRegex(uninstall.UninstallError, "module_not_owned"):
+            uninstall.cleanup_installation(bootstrap, request)
+
+        self.assertEqual(bootstrap.calls, [])
+
     def test_protocol_fifteen_removes_modules_before_integration_and_state(self) -> None:
         bootstrap = FakeBootstrap(Path("/plugin"))
         methods: list[str] = []

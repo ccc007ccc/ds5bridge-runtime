@@ -1,11 +1,9 @@
 import {
-  ConfirmModal,
   DropdownItem,
   Field,
   PanelSection,
   PanelSectionRow,
   SliderField,
-  showModal,
 } from "@decky/ui";
 import {
   Children,
@@ -244,38 +242,5 @@ export function Slider({
         }}
       />
     </div>
-  );
-}
-
-export function confirmAction({
-  title,
-  description,
-  confirmLabel,
-  destructive = false,
-  onConfirm,
-}: {
-  title: string;
-  description: ReactNode;
-  confirmLabel: string;
-  destructive?: boolean;
-  onConfirm: () => void;
-}) {
-  let handle: ReturnType<typeof showModal> | undefined;
-  const close = () => handle?.Close();
-  handle = showModal(
-    <ConfirmModal
-      strTitle={title}
-      strDescription={description}
-      strOKButtonText={confirmLabel}
-      strCancelButtonText={t("defaults.cancelAction")}
-      bDestructiveWarning={destructive}
-      onOK={() => {
-        onConfirm();
-        close();
-      }}
-      onCancel={close}
-    />,
-    undefined,
-    { strTitle: title, bNeverPopOut: true },
   );
 }

@@ -70,7 +70,9 @@ The module UI has four literal verbs:
 Delete is one backend transaction. It never requires the user to press Stop
 first. If ownership cannot be proven, deletion stops and reports the evidence.
 
-Install opens a source chooser; modules are never bundled into the plugin:
+The module page shows both preparation sources directly. It does not detach a
+source chooser from the live page connection, and modules are never bundled
+into the plugin:
 
 - **Build locally** fetches an immutable source plan and source archive under
   the configured metadata policy, derives a target from the complete current
@@ -135,8 +137,8 @@ Primary-action state machine:
 userspace missing       -> Install DS5Bridge
 recorded install damaged -> Repair DS5Bridge (stop old daemon, setup becomes pending)
 installed, daemon down  -> Restore DS5Bridge (no Bluetooth restart)
-daemon up, no modules   -> Install modules
-modules installed       -> Load modules
+daemon up, modules not ready -> Open Kernel Modules
+modules installed       -> Open Kernel Modules
 modules loaded, setup pending -> Complete first-time setup (WirePlumber, then Bluetooth)
 setup active, no pad    -> Wait for Bluetooth DualSense
 controller available    -> Start bridge
@@ -172,11 +174,13 @@ The top of the page states in plain language:
 - installed source: local build or network release;
 - load timing.
 
-Only actions valid for the current state follow: Install, Load, Stop and
-Delete. The module page also keeps one **Re-detect** action so a user who has
+A visible developer qualification gate comes first, followed only by actions
+valid for the current state: local build, network check/download, Load, Stop,
+or Delete. The module page also keeps one **Re-detect** action so a user who has
 just installed Podman or matching headers can refresh host prerequisites
-without abusing the network-download check. Exact release-index lookup remains
-inside the source chooser and is not promoted to Overview.
+without abusing the network-download check. Exact release-index lookup is a
+visible task on this page and is not promoted to Overview. No exact package is
+a successful check result, not a generic failure.
 
 ### Task progress
 
@@ -214,7 +218,8 @@ Implementation follows current Decky Loader and `@decky/ui`:
   it;
 - `PanelSection`, `PanelSectionRow`, `Field`, `ToggleField`, `DropdownItem` and
   `SliderField` provide native vertical controls;
-- `ConfirmModal` confirms Bluetooth interruption and data deletion;
+- lifecycle and install confirmations stay inline on the current page, so a
+  detached modal cannot outlive and disconnect its owning panel;
 - `ProgressBarWithInfo` and `SteamSpinner` represent staged and waiting work;
 - targets are at least 48 logical px, copy wraps, and no action relies on hover
   or mouse input.

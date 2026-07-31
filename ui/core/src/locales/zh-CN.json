@@ -65,6 +65,22 @@
     }
   },
   "system": {
+    "phase": {
+      "absent": "当前内核还没有 DS5Bridge 模块。可以直接本地构建，或先检查是否有精确匹配的网络包。",
+      "data_present": "检测到 DS5Bridge 模块数据，但当前内核没有可用候选。可以重新验证，或删除后换版本/重新构建。",
+      "prepared": "模块已安装并通过当前内核校验，尚未加载。",
+      "loaded": "模块已加载并通过运行状态校验。",
+      "recovery_required": "检测到部分、失配或无法证明所有权的模块运行状态，需要先恢复。",
+      "unavailable": "暂时无法确认当前内核与模块环境，请查看上方原因并重新探测。"
+    },
+    "phaseLabel": {
+      "absent": "未安装",
+      "data_present": "存在待处理数据",
+      "prepared": "已安装，尚未加载",
+      "loaded": "已加载",
+      "recovery_required": "需要恢复",
+      "unavailable": "不可用"
+    },
     "state": {
       "probe_failed": "探测失败",
       "module_missing": "需要安装模块",
@@ -147,6 +163,7 @@
         "failed": "失败"
       },
       "preparing": "正在准备…",
+      "submitting": "正在把操作提交给后台…",
       "elapsed": "已用 {seconds} 秒",
       "steps": "进度 {completed} / {total}",
       "resultManifest": "结果清单：{manifest}",
@@ -214,7 +231,8 @@
       "active": "开发者模式已开启：当前接受 Stage {stage} 及更高版本。此候选内核尚未完成稳定性、重连、游戏、耳机和人工音频/触觉资格测试。",
       "confirmTitle": "开启开发者模式",
       "confirm": "开启后可以为当前 SteamOS 内核构建并加载 Stage {stage} 候选模块。它可能导致 USB/音频残留、桥接失败，极端情况下可能触发内核故障。真实 ABI、vermagic、哈希、ELF、依赖和双构建校验仍保持强制。是否继续？",
-      "enable": "开启并参与测试"
+      "enable": "开启并参与测试",
+      "saving": "正在保存开发者模式…"
     },
     "policy": {
       "startup": "开机后",
@@ -238,6 +256,11 @@
       "stopModulesHint": "停止桥接并卸载模块；保留模块文件，以后可以再次加载。",
       "deleteModules": "删除模块",
       "deleteModulesHint": "自动停止并卸载模块，再清除模块文件、缓存、下载、构建和管理状态。",
+      "confirmDeleteModules": "确认删除模块数据",
+      "manageModules": "管理内核模块",
+      "manageModulesHint": "进入模块页完成构建、下载、加载、停止、删除或查看当前任务。",
+      "revalidate": "重新验证模块数据",
+      "revalidateHint": "按当前内核、开发者模式和完整安全合同重新探测现有候选，不下载也不删除文件。",
       "openDiagnostics": "打开诊断"
     },
     "recovery": {

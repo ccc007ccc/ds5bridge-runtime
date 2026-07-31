@@ -90,8 +90,7 @@ function bridgeFixture(): Bridge {
     rateHz: 638,
     busy: false,
     lastError: null,
-    currentStatus: () => bridged,
-    currentConnection: () => ({ kind: "connected" }),
+    lifecycleSubmitting: null,
     reconnect: vi.fn(),
     toggle: vi.fn(),
     refreshPlatform: vi.fn(),
@@ -422,6 +421,7 @@ describe("the switch", () => {
 describe("kernel lifecycle controls", () => {
   const system = {
     ...DEFAULT_SYSTEM_STATUS,
+    module_phase: "recovery_required" as const,
     state: "module_incompatible" as const,
     platform: {
       target: {
@@ -538,7 +538,7 @@ describe("kernel lifecycle controls", () => {
         onRemove={() => {}}
       />,
     );
-    expect(screen.getByText("模块不兼容")).toBeTruthy();
+    expect(screen.getByText("需要恢复")).toBeTruthy();
     expect(screen.getByText("不属于当前管理器")).toBeTruthy();
     expect(screen.getByText(/不会自动接管/)).toBeTruthy();
     expect(screen.getByRole("radio", { name: "连接手柄时" })).toBeTruthy();
@@ -609,6 +609,7 @@ describe("kernel lifecycle controls", () => {
     const install = vi.fn();
     const available = {
       ...system,
+      module_phase: "absent" as const,
       state: "module_missing" as const,
       bundle: {
         ...system.bundle,
@@ -659,6 +660,7 @@ describe("kernel lifecycle controls", () => {
     const build = vi.fn();
     const available = {
       ...system,
+      module_phase: "absent" as const,
       state: "module_missing" as const,
       bundle: {
         ...system.bundle,
@@ -1037,9 +1039,28 @@ describe("useBridge", () => {
         <span data-testid="connection">{bridge.connection.kind}</span>
         <span data-testid="last-error">{bridge.lastError}</span>
         <span data-testid="job-state">{bridge.status.system.job.state}</span>
-        <span data-testid="current-job">{bridge.currentStatus().system.job.id}</span>
+        <span data-testid="current-job">{bridge.status.system.job.id}</span>
+        <span data-testid="module-phase">{bridge.status.system.module_phase}</span>
+        <span data-testid="lifecycle-revision">{bridge.status.system.revision}</span>
         <button onClick={() => bridge.toggle(true)}>start</button>
         <button onClick={() => void bridge.refreshSystem()}>refresh system</button>
+        <button onClick={() => void bridge.buildKernel()}>build kernel</button>
+      </div>
+    );
+  }
+
+  function ReconnectProbe({ transports }: { transports: Scripted[] }) {
+    const bridge = useBridge(async () => {
+      const transport = transports.shift();
+      if (!transport) throw new Error("no scripted reconnect transport");
+      return transport;
+    });
+    return (
+      <div>
+        <span data-testid="connection">{bridge.connection.kind}</span>
+        <span data-testid="module-phase">{bridge.status.system.module_phase}</span>
+        <span data-testid="lifecycle-revision">{bridge.status.system.revision}</span>
+        <button onClick={bridge.reconnect}>reconnect now</button>
       </div>
     );
   }
@@ -1119,6 +1140,100 @@ describe("useBridge", () => {
     );
     expect(screen.getByTestId("last-error").textContent).toBe("release fetch failed");
     expect(screen.getByTestId("current-job").textContent).toBe("19");
+  });
+
+  it("sends a lifecycle command from the mounted UI and reconciles its job receipt", async () => {
+    const transport = new Scripted();
+    let buildAccepted = false;
+    const running: Status = {
+      ...bridged,
+      system: {
+        ...bridged.system,
+        revision: 8,
+        module_phase: "absent",
+        job: {
+          id: 31,
+          state: "running",
+          kind: "build_local",
+          stage: "preparing_container",
+          completed_steps: 5,
+          total_steps: 13,
+          history: ["preparing_container"],
+        },
+      },
+    };
+    transport.respond = (method) => {
+      if (method === "system.build_local") {
+        buildAccepted = true;
+        return {
+          result: { job_id: 31, accepted: true, snapshot_revision: 7 },
+        };
+      }
+      if (method === "status" && buildAccepted) return { result: running };
+      return undefined;
+    };
+
+    render(<Probe transport={transport} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("connection").textContent).toBe("connected"),
+    );
+    fireEvent.click(screen.getByText("build kernel"));
+
+    await waitFor(() => expect(screen.getByTestId("current-job").textContent).toBe("31"));
+    expect(transport.sent.map((line) => JSON.parse(line).method)).toContain("system.build_local");
+    expect(screen.getByTestId("job-state").textContent).toBe("running");
+  });
+
+  it("does not let an older lifecycle revision overwrite a newer snapshot", async () => {
+    const transport = new Scripted();
+    render(<Probe transport={transport} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("connection").textContent).toBe("connected"),
+    );
+    const newer: Status = {
+      ...bridged,
+      system: { ...bridged.system, revision: 20, module_phase: "prepared" },
+    };
+    const stale: Status = {
+      ...bridged,
+      system: { ...bridged.system, revision: 19, module_phase: "absent" },
+    };
+    await act(async () => {
+      transport.push({ version: PROTOCOL_VERSION, event: "status", data: newer });
+      transport.push({ version: PROTOCOL_VERSION, event: "status", data: stale });
+    });
+
+    expect(screen.getByTestId("lifecycle-revision").textContent).toBe("20");
+    expect(screen.getByTestId("module-phase").textContent).toBe("prepared");
+  });
+
+  it("accepts a new daemon revision epoch after userspace restart", async () => {
+    const first = new Scripted();
+    const second = new Scripted();
+    const beforeRestart: Status = {
+      ...bridged,
+      system: { ...bridged.system, revision: 20, module_phase: "prepared" },
+    };
+    const afterRestart: Status = {
+      ...bridged,
+      system: { ...bridged.system, revision: 1, module_phase: "absent" },
+    };
+    first.respond = (method) => method === "status" ? { result: beforeRestart } : undefined;
+    second.respond = (method) => method === "status" ? { result: afterRestart } : undefined;
+
+    render(<ReconnectProbe transports={[first, second]} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("lifecycle-revision").textContent).toBe("20"),
+    );
+
+    await act(async () => first.close_?.("daemon restarted"));
+    fireEvent.click(screen.getByText("reconnect now"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("connection").textContent).toBe("connected"),
+    );
+    expect(screen.getByTestId("lifecycle-revision").textContent).toBe("1");
+    expect(screen.getByTestId("module-phase").textContent).toBe("absent");
   });
 });
 
