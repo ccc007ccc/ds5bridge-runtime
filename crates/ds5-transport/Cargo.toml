@@ -7,6 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 ds5-hidraw = { path = "../ds5-hidraw" }
-ds5-protocol = { path = "../ds5-protocol" }
-ds5-diagnostic = { path = "../ds5-diagnostic" }
-ds5-telemetry = { path = "../ds5-telemetry" }
+ds5bridge-protocol = { path = "../ds5bridge-protocol" }

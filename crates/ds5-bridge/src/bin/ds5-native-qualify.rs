@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ds5_bridge::native::session::{NativeSession, Options};
 use ds5_bridge::native::SonyIdentityAuthorization;
-use ds5_telemetry::Metrics;
+use ds5bridge_protocol::telemetry::Metrics;
 
 const TICK: Duration = Duration::from_millis(100);
 

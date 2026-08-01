@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ds5_hidraw::HidRaw;
-use ds5_usb::{
+use ds5bridge_protocol::usb::{
     feature, HidControlState, BRIDGE_DESCRIPTOR_SHA256, NATIVE_FEATURE_REPORTS,
     NATIVE_HID_REPORT_SHA256, WIRED_REPORT_DESCRIPTOR,
 };
@@ -94,7 +94,7 @@ fn hooked_controller(entry: &Path) -> Option<HookedController> {
     let address = uevent_value(&uevent, "HID_UNIQ")?
         .trim()
         .to_ascii_lowercase();
-    ds5_protocol::microphone_socket_path(&address)?;
+    ds5bridge_protocol::protocol::microphone_socket_path(&address)?;
     let descriptor = fs::read(entry.join("report_descriptor")).ok()?;
     if descriptor != WIRED_REPORT_DESCRIPTOR {
         return None;

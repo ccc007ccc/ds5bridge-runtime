@@ -11,5 +11,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 libc.workspace = true
-ds5-protocol = { path = "../ds5-protocol" }
-ds5-usb = { path = "../ds5-usb" }
+ds5bridge-protocol = { path = "../ds5bridge-protocol" }

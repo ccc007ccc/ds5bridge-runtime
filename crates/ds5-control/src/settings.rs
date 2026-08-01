@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_every_user_control() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
         supervisor.set_audio(
             Some(AudioOutputRoute::Headset),
             Some(false),
@@ -325,14 +325,14 @@ mod tests {
         supervisor.set_audio_interval(20_500);
 
         let captured = PersistedSettings::capture(&supervisor);
-        let restored = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let restored = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
         captured.apply(&restored).unwrap();
         assert_eq!(PersistedSettings::capture(&restored), captured);
     }
 
     #[test]
     fn malformed_enum_is_rejected_before_any_setting_is_applied() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
         let settings = PersistedSettings {
             output_route: "somewhere".into(),
             microphone: true,
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn out_of_range_trim_is_rejected_before_any_setting_is_applied() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
         let settings = PersistedSettings {
             microphone: true,
             trim: PersistedTrim {
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn input_reset_is_scoped_and_preserves_audio_only_settings() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
         supervisor
             .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed500)
             .unwrap();
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn audio_reset_is_scoped_and_restores_every_audio_default() {
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
         let changed = PersistedSettings {
             output_route: "headset".into(),
             haptics: false,
@@ -451,7 +451,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let supervisor = Supervisor::new(Arc::new(ds5_telemetry::Metrics::new()));
+        let supervisor = Supervisor::new(Arc::new(ds5bridge_protocol::telemetry::Metrics::new()));
 
         legacy.apply(&supervisor).unwrap();
 

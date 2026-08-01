@@ -8,8 +8,6 @@
 //! A UI polling at 10 Hz, or ten UIs polling at 10 Hz, cannot affect the
 //! controller. That property is the whole design constraint.
 
-#![forbid(unsafe_code)]
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Fixed logarithmic buckets of atomic counters.

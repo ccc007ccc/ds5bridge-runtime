@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ds5_telemetry::Metrics;
+use ds5bridge_protocol::telemetry::Metrics;
 
 use crate::POLL_SLICE;
 
@@ -29,7 +29,7 @@ impl MicrophoneReceiver {
             std::fs::create_dir_all(parent)?;
         }
         let socket = bind_runtime_socket(&path)?;
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "microphone",
             format_args!("socket_bound path={}", path.display()),
         );
@@ -50,7 +50,7 @@ impl MicrophoneReceiver {
         let thread = match std::thread::Builder::new()
             .name("ds5-microphone-input".into())
             .spawn(move || {
-                let mut frame = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN + 1];
+                let mut frame = [0u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN + 1];
                 let mut since = Instant::now();
                 let mut received = 0u64;
                 let mut queued = 0u64;
@@ -62,13 +62,13 @@ impl MicrophoneReceiver {
                 let mut gaps_over_60ms = 0u64;
                 while !thread_stop.load(Ordering::Relaxed) {
                     match socket.recv(&mut frame) {
-                        Ok(ds5_protocol::MIC_OPUS_FRAME_LEN) => {
+                        Ok(ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN) => {
                             let arrived = Instant::now();
                             if let Some(previous) = last_arrival.replace(arrived) {
                                 let gap = arrived.duration_since(previous);
                                 let gap_us = gap.as_micros();
                                 if gap >= Duration::from_millis(100) {
-                                    ds5_diagnostic::record(
+                                    ds5bridge_protocol::diagnostic::record(
                                         "microphone",
                                         format_args!("stream_resumed gap_us={gap_us}"),
                                     );
@@ -78,11 +78,11 @@ impl MicrophoneReceiver {
                                 gaps_over_40ms += u64::from(gap >= Duration::from_millis(40));
                                 gaps_over_60ms += u64::from(gap >= Duration::from_millis(60));
                             } else {
-                                ds5_diagnostic::record("microphone", "stream_started");
+                                ds5bridge_protocol::diagnostic::record("microphone", "stream_started");
                             }
                             received += 1;
                             metrics.record_mic_frame();
-                            let opus = frame[..ds5_protocol::MIC_OPUS_FRAME_LEN]
+                            let opus = frame[..ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN]
                                 .try_into()
                                 .expect("fixed microphone frame length");
                             if shared.mic.push(opus) {
@@ -99,7 +99,7 @@ impl MicrophoneReceiver {
                                     | ErrorKind::Interrupted
                             ) => {}
                         Err(error) => {
-                            ds5_diagnostic::record(
+                            ds5bridge_protocol::diagnostic::record(
                                 "microphone",
                                 format_args!("socket_error error={error}"),
                             );
@@ -113,7 +113,7 @@ impl MicrophoneReceiver {
                         }
                     }
                     if since.elapsed() >= Duration::from_secs(1) {
-                        ds5_diagnostic::record(
+                        ds5bridge_protocol::diagnostic::record(
                             "microphone",
                             format_args!(
                                 "window received={} queued={} malformed={} max_gap_us={} gaps_over_20ms={} gaps_over_40ms={} gaps_over_60ms={}",
@@ -136,7 +136,7 @@ impl MicrophoneReceiver {
                         since = Instant::now();
                     }
                 }
-                ds5_diagnostic::record("microphone", "receiver_stopped");
+                ds5bridge_protocol::diagnostic::record("microphone", "receiver_stopped");
             }) {
             Ok(thread) => thread,
             Err(error) => {
@@ -175,7 +175,7 @@ impl MicrophoneReceiver {
 
 impl Drop for MicrophoneReceiver {
     fn drop(&mut self) {
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "microphone",
             format_args!("receiver_stop_requested path={}", self.path.display()),
         );

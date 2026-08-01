@@ -36,10 +36,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use ds5_telemetry::Metrics;
 use ds5_transport::{Message, ReportSink, Transmitter};
+use ds5bridge_protocol::telemetry::Metrics;
 
-pub use ds5_protocol::output::{
+pub use ds5bridge_protocol::protocol::output::{
     MicrophoneSource, FEEDBACK_INTENSITY_ADJUSTMENT_STEP, MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
     MAX_SPEAKER_HARDWARE_GAIN, MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
 };
@@ -175,7 +175,7 @@ impl MicGate {
         }
         state.effective = Some(effective);
         let _ = self.outbox.send(Message::SetMic(effective));
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "audio",
             format_args!(
                 "mic_gate allowed={} host_active={} effective={}",

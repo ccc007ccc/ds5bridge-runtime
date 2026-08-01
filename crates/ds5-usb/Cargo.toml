@@ -1,9 +1,0 @@
-[package]
-name = "ds5-usb"
-version = "0.1.11"
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
-
-[dev-dependencies]
-sha2.workspace = true

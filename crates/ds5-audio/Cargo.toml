@@ -11,6 +11,4 @@ libc.workspace = true
 thiserror.workspace = true
 opus.workspace = true
 ds5-transport = { path = "../ds5-transport" }
-ds5-protocol = { path = "../ds5-protocol" }
-ds5-diagnostic = { path = "../ds5-diagnostic" }
-ds5-telemetry = { path = "../ds5-telemetry" }
+ds5bridge-protocol = { path = "../ds5bridge-protocol" }

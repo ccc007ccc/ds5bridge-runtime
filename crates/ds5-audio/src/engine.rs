@@ -17,9 +17,9 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ds5_protocol::output::{HAPTICS_BLOCK_LEN, SPEAKER_OPUS_LEN};
-use ds5_telemetry::Metrics;
 use ds5_transport::{AudioPair, Message};
+use ds5bridge_protocol::protocol::output::{HAPTICS_BLOCK_LEN, SPEAKER_OPUS_LEN};
+use ds5bridge_protocol::telemetry::Metrics;
 
 use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
 use crate::gain::ChannelGains;
@@ -381,7 +381,7 @@ impl Engine {
         speaker_pcm: Arc<ByteRing>,
         mic_pcm: Arc<ByteRing>,
     ) -> Result<Self, codec::Error> {
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "audio",
             format_args!("microphone_channel aux={}", codec::MIC_AUX_CHANNEL),
         );
@@ -727,7 +727,7 @@ impl Engine {
         let Some(decoder) = self.decoder.as_mut() else {
             return false;
         };
-        let mut frame = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let mut frame = [0u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
         let mut pcm = [0i16; FRAME_SAMPLES];
         let mut bytes = [0u8; FRAME_SAMPLES * 2];
         let mut worked = false;
@@ -1105,7 +1105,7 @@ mod tests {
     #[test]
     fn mic_frames_decode_into_the_source_ring() {
         let (mut engine, _outbox, shared, _, mic_pcm) = engine();
-        let mut frame = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let mut frame = [0u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
         frame.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
         shared.mic.push(&frame);
         engine.pump_mic();
@@ -1126,7 +1126,7 @@ mod tests {
         // it has already played, so a frame that will not decode should still
         // produce ten milliseconds of something.
         let (mut engine, _outbox, shared, _, mic_pcm) = engine();
-        let mut good = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let mut good = [0u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
         good.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
         shared.mic.push(&good);
         engine.pump_mic();
@@ -1134,7 +1134,7 @@ mod tests {
         assert!(mic_pcm.pop(&mut scratch), "the good frame decoded");
 
         // A TOC that cannot describe a 10 ms frame at this rate.
-        let mut corrupt = [0xFFu8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let mut corrupt = [0xFFu8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
         corrupt[0] = 0x00;
         shared.mic.push(&corrupt);
         engine.pump_mic();

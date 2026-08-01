@@ -10,8 +10,6 @@
 //! are the source of truth. Community firmware is useful only as corroboration
 //! for private fields that have also been verified against real hardware.
 
-#![forbid(unsafe_code)]
-
 pub mod crc;
 
 use thiserror::Error;

@@ -176,7 +176,7 @@ impl Waker {
 /// preallocated slot and two atomic operations — no allocation, no lock, and
 /// a full ring drops the frame rather than delaying a controller report.
 pub struct MicRing {
-    slots: Box<[std::cell::UnsafeCell<[u8; ds5_protocol::MIC_OPUS_FRAME_LEN]>]>,
+    slots: Box<[std::cell::UnsafeCell<[u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN]>]>,
     mask: usize,
     head: AtomicUsize,
     tail: AtomicUsize,
@@ -192,7 +192,11 @@ impl MicRing {
         let slots = slots.next_power_of_two();
         MicRing {
             slots: (0..slots)
-                .map(|_| std::cell::UnsafeCell::new([0u8; ds5_protocol::MIC_OPUS_FRAME_LEN]))
+                .map(|_| {
+                    std::cell::UnsafeCell::new(
+                        [0u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN],
+                    )
+                })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             mask: slots - 1,
@@ -206,7 +210,7 @@ impl MicRing {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    pub fn push(&self, frame: &[u8; ds5_protocol::MIC_OPUS_FRAME_LEN]) -> bool {
+    pub fn push(&self, frame: &[u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN]) -> bool {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= self.slots.len() {
@@ -219,7 +223,7 @@ impl MicRing {
         true
     }
 
-    pub fn pop(&self, out: &mut [u8; ds5_protocol::MIC_OPUS_FRAME_LEN]) -> bool {
+    pub fn pop(&self, out: &mut [u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN]) -> bool {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         if head == tail {
@@ -294,15 +298,15 @@ mod tests {
     #[test]
     fn mic_slots_preserve_frames_and_drop_when_full() {
         let ring = MicRing::new(2);
-        let frame_a = [0xAAu8; ds5_protocol::MIC_OPUS_FRAME_LEN];
-        let frame_b = [0xBBu8; ds5_protocol::MIC_OPUS_FRAME_LEN];
-        let frame_c = [0xCCu8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let frame_a = [0xAAu8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
+        let frame_b = [0xBBu8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
+        let frame_c = [0xCCu8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
         assert!(ring.push(&frame_a));
         assert!(ring.push(&frame_b));
         assert!(!ring.push(&frame_c), "full: the hot path must not wait");
         assert_eq!(ring.dropped(), 1);
 
-        let mut out = [0u8; ds5_protocol::MIC_OPUS_FRAME_LEN];
+        let mut out = [0u8; ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN];
         assert!(ring.pop(&mut out));
         assert_eq!(out, frame_a);
         assert!(ring.pop(&mut out));

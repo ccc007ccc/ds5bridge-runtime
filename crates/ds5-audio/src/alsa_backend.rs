@@ -232,7 +232,7 @@ fn open_controls(device: &str) -> Result<(Mixer, Arc<AudioControls>), String> {
 }
 
 fn configure(device: &str, direction: Direction, channels: u32) -> Result<PCM, String> {
-    ds5_diagnostic::record(
+    ds5bridge_protocol::diagnostic::record(
         "alsa",
         format_args!("configure_begin device={device} direction={direction:?} channels={channels}"),
     );
@@ -298,7 +298,7 @@ fn configure(device: &str, direction: Direction, channels: u32) -> Result<PCM, S
     }
     pcm.prepare()
         .map_err(|error| format!("{device} prepare: {error}"))?;
-    ds5_diagnostic::record(
+    ds5bridge_protocol::diagnostic::record(
         "alsa",
         format_args!(
             "configure_complete device={device} direction={direction:?} channels={channels}"
@@ -338,7 +338,7 @@ pub(crate) fn spawn(
     let capture_pcm = configure(&config.device, Direction::Capture, SINK_CHANNELS as u32)?;
     let playback_pcm = configure(&config.device, Direction::Playback, MIC_CHANNELS as u32)?;
     let (mixer, controls_state) = open_controls(&config.device)?;
-    ds5_diagnostic::record(
+    ds5bridge_protocol::diagnostic::record(
         "alsa",
         format_args!("backend_open device={}", config.device),
     );
@@ -445,7 +445,7 @@ fn run_controls(
     controls: Arc<AudioControls>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    ds5_diagnostic::record("alsa", "controls_worker_start");
+    ds5bridge_protocol::diagnostic::record("alsa", "controls_worker_start");
     while !stop.load(Ordering::Acquire) {
         mixer
             .wait(Some(WAIT_MILLIS))
@@ -458,10 +458,13 @@ fn run_controls(
             .map_err(|error| format!("handle mixer event: {error}"))?;
         if events > 0 {
             refresh_control_settings(&mixer, &controls)?;
-            ds5_diagnostic::record("alsa", format_args!("controls_changed events={events}"));
+            ds5bridge_protocol::diagnostic::record(
+                "alsa",
+                format_args!("controls_changed events={events}"),
+            );
         }
     }
-    ds5_diagnostic::record("alsa", "controls_worker_stop");
+    ds5bridge_protocol::diagnostic::record("alsa", "controls_worker_stop");
     Ok(())
 }
 
@@ -516,7 +519,7 @@ fn run_capture(
     let mut since = Instant::now();
     let mut window_frames = 0usize;
     let mut stream_active = false;
-    ds5_diagnostic::record("alsa", "speaker_capture_worker_start");
+    ds5bridge_protocol::diagnostic::record("alsa", "speaker_capture_worker_start");
 
     while !stop.load(Ordering::Acquire) {
         match io.readi(&mut samples) {
@@ -525,7 +528,7 @@ fn run_capture(
             }
             Ok(frames) => {
                 if !stream_active {
-                    ds5_diagnostic::record(
+                    ds5bridge_protocol::diagnostic::record(
                         "alsa",
                         format_args!("speaker_capture_started first_frames={frames}"),
                     );
@@ -545,7 +548,7 @@ fn run_capture(
             Err(error) => recover(&pcm, error)?,
         }
         if since.elapsed() >= Duration::from_secs(1) {
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "alsa",
                 format_args!(
                     "speaker_capture_window frames={} ring_bytes={}",
@@ -557,7 +560,7 @@ fn run_capture(
             since = Instant::now();
         }
     }
-    ds5_diagnostic::record("alsa", "speaker_capture_worker_stop");
+    ds5bridge_protocol::diagnostic::record("alsa", "speaker_capture_worker_stop");
     Ok(())
 }
 
@@ -711,7 +714,7 @@ fn run_playback(
     let mut window_source_frames = 0usize;
     let mut window_zero_frames = 0usize;
     let mut window_discarded = 0usize;
-    ds5_diagnostic::record("alsa", "microphone_playback_worker_start");
+    ds5bridge_protocol::diagnostic::record("alsa", "microphone_playback_worker_start");
 
     while !stop.load(Ordering::Acquire) {
         if offset == PLAYBACK_FRAMES {
@@ -773,7 +776,7 @@ fn run_playback(
             Err(error) => recover(&pcm, error)?,
         }
         if since.elapsed() >= Duration::from_secs(1) {
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "alsa",
                 format_args!(
                     "microphone_playback_window frames={} source_frames={} zero_frames={} ring_bytes={} discarded_bytes={} correction_ppm={}",
@@ -792,7 +795,7 @@ fn run_playback(
             since = Instant::now();
         }
     }
-    ds5_diagnostic::record("alsa", "microphone_playback_worker_stop");
+    ds5bridge_protocol::diagnostic::record("alsa", "microphone_playback_worker_stop");
     Ok(())
 }
 

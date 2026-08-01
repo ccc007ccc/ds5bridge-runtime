@@ -8,7 +8,7 @@ use ds5_gadget_hid::functionfs::{
     Error as FunctionFsError, Event, FunctionFsHid, FunctionFsInput, FunctionFsOutput,
 };
 use ds5_hidraw::HidRaw;
-use ds5_usb::HidControlState;
+use ds5bridge_protocol::usb::HidControlState;
 
 const INPUT_REPORT_LENGTH: usize = 64;
 const OUTPUT_REPORT_LENGTH: usize = 48;

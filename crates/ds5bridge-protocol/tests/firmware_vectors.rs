@@ -3,7 +3,7 @@
 //! against real hardware. They exist so this crate is checked against an
 //! external truth rather than only being self-consistent.
 
-use ds5_protocol::crc;
+use ds5bridge_protocol::protocol::crc;
 
 /// Firmware output report 0x31.
 const REPORT_31_BODY: &[u8] = &[

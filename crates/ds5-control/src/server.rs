@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ds5_bridge::Supervisor;
-use ds5_telemetry::Snapshot;
+use ds5bridge_protocol::telemetry::Snapshot;
 use rustix::fs::{flock, open, renameat_with, FlockOperation, Mode, OFlags, RenameFlags, CWD};
 use rustix::net::sockopt::socket_peercred;
 
@@ -1130,7 +1130,9 @@ mod tests {
 
     #[test]
     fn runtime_control_methods_update_every_advertised_setting() {
-        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(
+            ds5bridge_protocol::telemetry::Metrics::new(),
+        )));
         let response = direct_request(
             &supervisor,
             r#"{"id":1,"method":"audio.set","params":{"output_route":"headset","haptics":false,"mic":true,"microphone_source":"builtin"}}"#,
@@ -1170,7 +1172,9 @@ mod tests {
 
     #[test]
     fn invalid_runtime_control_values_leave_the_previous_state_intact() {
-        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(
+            ds5bridge_protocol::telemetry::Metrics::new(),
+        )));
         let response = direct_request(
             &supervisor,
             r#"{"id":1,"method":"audio.set","params":{"output_route":"telepathy"}}"#,
@@ -1191,7 +1195,9 @@ mod tests {
 
     #[test]
     fn scoped_reset_is_atomic_and_rejects_unknown_scopes() {
-        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
+        let supervisor = Arc::new(Supervisor::new(Arc::new(
+            ds5bridge_protocol::telemetry::Metrics::new(),
+        )));
         supervisor
             .set_hid_poll_mode(ds5_bridge::HidPollMode::Fixed250)
             .unwrap();
@@ -1237,7 +1243,9 @@ mod tests {
         fn start(name: &str) -> Self {
             let path = temp_socket(name);
             let server = Arc::new(ControlServer::bind(&path, None).expect("bind failed"));
-            let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
+            let supervisor = Arc::new(Supervisor::new(Arc::new(
+                ds5bridge_protocol::telemetry::Metrics::new(),
+            )));
             let stop = Arc::new(AtomicBool::new(false));
 
             let thread = {

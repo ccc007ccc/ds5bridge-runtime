@@ -116,7 +116,7 @@ fn run(reports: usize, root: &Path) -> Result<(), String> {
 
     let mut features = Vec::new();
     for id in REQUIRED_FEATURES {
-        let length = ds5_usb::native_feature_length(id)
+        let length = ds5bridge_protocol::usb::native_feature_length(id)
             .ok_or_else(|| format!("feature 0x{id:02x} has no native length"))?;
         let report = device
             .feature_report(id, length)

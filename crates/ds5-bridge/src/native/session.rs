@@ -10,8 +10,8 @@ use std::{ffi::OsStr, path::Path, process::Command};
 use ds5_audio::{Audio, AudioHandle, AudioOutputRoute, MicrophoneSource};
 use ds5_gadget_hid::functionfs::{Error as FunctionFsError, Event};
 use ds5_hidraw::HidRaw;
-use ds5_telemetry::Metrics;
-use ds5_usb::{HidControlState, HidReportType};
+use ds5bridge_protocol::telemetry::Metrics;
+use ds5bridge_protocol::usb::{HidControlState, HidReportType};
 
 use super::gadget::{GadgetPaths, HidTransport, NativeGadget};
 use super::microphone::MicrophoneReceiver;
@@ -84,7 +84,7 @@ pub struct Options {
     pub trigger_intensity_adjustment: i8,
     pub buffer_len: u8,
     pub interval_us: u32,
-    pub hid_poll_mode: ds5_usb::HidPollMode,
+    pub hid_poll_mode: ds5bridge_protocol::usb::HidPollMode,
     pub trim: ds5_audio::AudioTrim,
 }
 
@@ -101,7 +101,7 @@ impl Default for Options {
             trigger_intensity_adjustment: 0,
             buffer_len: ds5_audio::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: ds5_audio::DEFAULT_AUDIO_INTERVAL_US,
-            hid_poll_mode: ds5_usb::DEFAULT_HID_POLL_MODE,
+            hid_poll_mode: ds5bridge_protocol::usb::DEFAULT_HID_POLL_MODE,
             trim: ds5_audio::AudioTrim::UNITY,
         }
     }
@@ -325,7 +325,7 @@ impl NativeSession {
         authorization: Option<SonyIdentityAuthorization>,
         external_claim: Option<(&str, &ds5_access::Claim)>,
     ) -> Result<Self> {
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "native",
             format_args!(
                 "start output_route={} haptics={} mic={} buffer_len={} interval_us={} hid_poll_mode={} sony_identity={} external_claim={}",
@@ -344,7 +344,7 @@ impl NativeSession {
         // a dead owner's exact objects are recovered while the lock is held.
         let ownership = NativeGadget::acquire(GadgetPaths::default())?;
         let initial = exactly_one(discover_hooked())?;
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "native",
             format_args!(
                 "controller_selected address={} hidraw={}",
@@ -393,7 +393,7 @@ impl NativeSession {
                 let real_mac = features.real_mac().to_owned();
                 let virtual_mac = features.virtual_mac().to_owned();
                 let unavailable_features = features.unavailable().keys().copied().collect();
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "native",
                     format_args!(
                         "features real_mac={} virtual_mac={} unavailable={:?}",
@@ -404,13 +404,12 @@ impl NativeSession {
                 );
                 let control_state = features.control_state().clone();
                 let shared = Arc::new(ds5_audio::Shared::new());
-                let microphone_path = ds5_protocol::microphone_socket_path(
-                    &controller_info.address,
-                )
-                .ok_or_else(|| Error::IdentityMismatch {
-                    hooked: controller_info.address.clone(),
-                    feature: features.real_mac().into(),
-                })?;
+                let microphone_path =
+                    ds5bridge_protocol::protocol::microphone_socket_path(&controller_info.address)
+                        .ok_or_else(|| Error::IdentityMismatch {
+                            hooked: controller_info.address.clone(),
+                            feature: features.real_mac().into(),
+                        })?;
                 let microphone = MicrophoneReceiver::start(
                     microphone_path.into(),
                     Arc::clone(&shared),
@@ -424,7 +423,7 @@ impl NativeSession {
                     }
                     None => NativeGadget::create_non_sony_owned(ownership)?,
                 };
-                ds5_diagnostic::record("native", "gadget_created_disconnected");
+                ds5bridge_protocol::diagnostic::record("native", "gadget_created_disconnected");
 
                 Ok(PreparedSession {
                     controller,
@@ -478,7 +477,7 @@ impl NativeSession {
                 .as_ref()
                 .expect("session owns the gadget")
                 .set_hid_poll_mode(options.hid_poll_mode)?;
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "native",
                 format_args!("hid_poll_configured mode={}", options.hid_poll_mode),
             );
@@ -487,7 +486,7 @@ impl NativeSession {
                 .as_ref()
                 .expect("session owns the gadget")
                 .wait_for_internal_pcm(START_TIMEOUT)?;
-            ds5_diagnostic::record("native", "internal_pcm_ready");
+            ds5bridge_protocol::diagnostic::record("native", "internal_pcm_ready");
             let audio = Audio::start_alsa(
                 writer,
                 Arc::clone(&shared),
@@ -496,7 +495,7 @@ impl NativeSession {
             )
             .map_err(|error| Error::Audio(error.to_string()))?;
             session.audio = Some(audio);
-            ds5_diagnostic::record("native", "audio_pipeline_started");
+            ds5bridge_protocol::diagnostic::record("native", "audio_pipeline_started");
             let audio = session
                 .audio
                 .as_ref()
@@ -524,7 +523,7 @@ impl NativeSession {
                 ds5_audio::MIN_AUDIO_INTERVAL_US,
                 ds5_audio::MAX_AUDIO_INTERVAL_US,
             ));
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "native",
                 format_args!(
                     "audio_configured output_route={} haptics={} mic={} mic_source={} speaker_hardware_gain={} rumble_intensity_adjustment={} haptics_intensity_adjustment={} trigger_intensity_adjustment={} buffer_len={} interval_us={}",
@@ -548,7 +547,7 @@ impl NativeSession {
                 .take()
                 .expect("transport remains owned until workers start");
             session.spawn_workers(controller, transport, control_state, shared, metrics)?;
-            ds5_diagnostic::record("native", "workers_started");
+            ds5bridge_protocol::diagnostic::record("native", "workers_started");
 
             if !session.is_healthy() {
                 return Err(Error::WorkerFailed(
@@ -562,17 +561,20 @@ impl NativeSession {
                 .as_mut()
                 .expect("session owns the gadget")
                 .connect()?;
-            ds5_diagnostic::record("native", "usb_connected");
+            ds5bridge_protocol::diagnostic::record("native", "usb_connected");
             Ok(())
         })();
 
         match startup {
             Ok(()) => {
-                ds5_diagnostic::record("native", "start_complete");
+                ds5bridge_protocol::diagnostic::record("native", "start_complete");
                 Ok(session)
             }
             Err(error) => {
-                ds5_diagnostic::record("native", format_args!("startup_error error={error}"));
+                ds5bridge_protocol::diagnostic::record(
+                    "native",
+                    format_args!("startup_error error={error}"),
+                );
                 let startup_reason = error.to_string();
                 match session.shutdown_inner() {
                     Ok(()) => Err(error),
@@ -663,13 +665,14 @@ impl NativeSession {
                 name.to_ascii_lowercase().replace(' ', "-")
             ))
             .spawn(move || {
-                ds5_diagnostic::record("worker", format_args!("start name={name}"));
+                ds5bridge_protocol::diagnostic::record("worker", format_args!("start name={name}"));
                 let result = run(&stop);
                 match &result {
-                    Ok(()) => {
-                        ds5_diagnostic::record("worker", format_args!("stop name={name} result=ok"))
-                    }
-                    Err(error) => ds5_diagnostic::record(
+                    Ok(()) => ds5bridge_protocol::diagnostic::record(
+                        "worker",
+                        format_args!("stop name={name} result=ok"),
+                    ),
+                    Err(error) => ds5bridge_protocol::diagnostic::record(
                         "worker",
                         format_args!("stop name={name} error={error}"),
                     ),
@@ -761,12 +764,15 @@ impl NativeSession {
         }
     }
 
-    pub fn set_hid_poll_mode(&self, mode: ds5_usb::HidPollMode) -> Result<()> {
+    pub fn set_hid_poll_mode(&self, mode: ds5bridge_protocol::usb::HidPollMode) -> Result<()> {
         self.gadget
             .as_ref()
             .ok_or_else(|| Error::WorkerFailed("native gadget is not available".into()))?
             .set_hid_poll_mode(mode)?;
-        ds5_diagnostic::record("native", format_args!("hid_poll_changed mode={mode}"));
+        ds5bridge_protocol::diagnostic::record(
+            "native",
+            format_args!("hid_poll_changed mode={mode}"),
+        );
         Ok(())
     }
 
@@ -818,7 +824,7 @@ impl NativeSession {
             return Ok(());
         }
         let mut failures = Vec::new();
-        ds5_diagnostic::record("native", "shutdown_begin");
+        ds5bridge_protocol::diagnostic::record("native", "shutdown_begin");
 
         if let Some(gadget) = self.gadget.as_mut() {
             if let Err(error) = gadget.disconnect() {
@@ -856,10 +862,10 @@ impl NativeSession {
         }
 
         if failures.is_empty() {
-            ds5_diagnostic::record("native", "shutdown_complete");
+            ds5bridge_protocol::diagnostic::record("native", "shutdown_complete");
             Ok(())
         } else {
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "native",
                 format_args!("shutdown_error failures={}", failures.join(" | ")),
             );
@@ -914,7 +920,7 @@ fn run_uac_state(audio: AudioHandle, stop: &AtomicBool) -> std::result::Result<(
         };
         audio.set_host_playback_active(state.playback_active);
         audio.set_host_mic_active(state.capture_active);
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "uac",
             format_args!(
                 "state generation={} playback_active={} capture_active={}",
@@ -962,7 +968,7 @@ fn run_control(
         }
         match control.service_next_within(&mut state, POLL_SLICE) {
             Ok(Some(result)) => {
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "functionfs",
                     format_args!(
                         "event={:?} received_report={}",
@@ -983,7 +989,7 @@ fn run_control(
                         && report.data.len() == WIRED_OUTPUT_LENGTH
                         && report.data.first() == Some(&WIRED_OUTPUT_ID)
                     {
-                        ds5_diagnostic::record(
+                        ds5bridge_protocol::diagnostic::record(
                             "functionfs",
                             format_args!(
                                 "wired_output report_id={} length={}",
@@ -1000,7 +1006,7 @@ fn run_control(
                         // DualSense during application probing. Forwarding the
                         // same command over Bluetooth powers the controller
                         // off, so successful local consumption is intentional.
-                        ds5_diagnostic::record(
+                        ds5bridge_protocol::diagnostic::record(
                             "functionfs",
                             format_args!(
                                 "feature_consumed report_id={} command={}",
@@ -1065,7 +1071,7 @@ fn run_input_reader(
             .jack
             .store(report[WIRED_JACK_OFFSET], Ordering::Relaxed);
         if since.elapsed() >= Duration::from_secs(1) {
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "hid",
                 format_args!(
                     "bluetooth_input_window reports={} malformed={} dropped_oldest={} last_length={}",
@@ -1128,7 +1134,7 @@ fn run_input_writer(
         let latency = started.elapsed().as_nanos() as u64 - frame.arrival_ns;
         metrics.record_report(frame.arrival_ns, latency);
         if since.elapsed() >= Duration::from_secs(1) {
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "hid",
                 format_args!(
                     "usb_input_window reports={} write_timeouts={} last_latency_ns={}",
@@ -1179,7 +1185,7 @@ fn run_output(
         };
         if length == WIRED_OUTPUT_LENGTH && report[0] == WIRED_OUTPUT_ID {
             metrics.record_output_report();
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "hid",
                 format_args!("usb_output length={} report_id={}", length, report[0]),
             );

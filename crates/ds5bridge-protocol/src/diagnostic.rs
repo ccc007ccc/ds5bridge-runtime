@@ -7,8 +7,6 @@
 //! A record is flushed as soon as it is written.  When the queue is full the
 //! producer drops the record and increments a counter instead of waiting.
 
-#![forbid(unsafe_code)]
-
 use std::fmt::Display;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};

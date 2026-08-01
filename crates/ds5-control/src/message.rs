@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use ds5_bridge::supervisor::AudioState;
 use ds5_bridge::{AudioTrim, State};
-use ds5_telemetry::{LinkQuality, Snapshot};
+use ds5bridge_protocol::telemetry::{LinkQuality, Snapshot};
 
 /// Bumped when a change would confuse an older front end.
 ///
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn telemetry_reports_the_buckets_a_ui_needs_to_draw_a_distribution() {
-        let metrics = ds5_telemetry::Metrics::new();
+        let metrics = ds5bridge_protocol::telemetry::Metrics::new();
         let first = metrics.snapshot(0);
         let mut at = 0u64;
         for index in 0..1000u64 {

@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ds5_gadget_hid::functionfs::{FunctionFsHid, FunctionFsInput, FunctionFsOutput};
-use ds5_usb::{HidPollMode, UsbIdentity, NATIVE_IDENTITY, STAGE8_TEST_IDENTITY};
+use ds5bridge_protocol::usb::{HidPollMode, UsbIdentity, NATIVE_IDENTITY, STAGE8_TEST_IDENTITY};
 use rustix::fs::{flock, linkat, openat, AtFlags, FlockOperation, Mode, OFlags, CWD};
 
 use super::SonyIdentityAuthorization;

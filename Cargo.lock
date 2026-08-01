@@ -125,10 +125,8 @@ name = "ds5-audio"
 version = "0.1.11"
 dependencies = [
  "alsa",
- "ds5-diagnostic",
- "ds5-protocol",
- "ds5-telemetry",
  "ds5-transport",
+ "ds5bridge-protocol",
  "libc",
  "opus",
  "thiserror",
@@ -140,12 +138,9 @@ version = "0.1.11"
 dependencies = [
  "ds5-access",
  "ds5-audio",
- "ds5-diagnostic",
  "ds5-gadget-hid",
  "ds5-hidraw",
- "ds5-protocol",
- "ds5-telemetry",
- "ds5-usb",
+ "ds5bridge-protocol",
  "libc",
  "rustix",
  "signal-hook",
@@ -157,8 +152,7 @@ name = "ds5-control"
 version = "0.1.11"
 dependencies = [
  "ds5-bridge",
- "ds5-diagnostic",
- "ds5-telemetry",
+ "ds5bridge-protocol",
  "libc",
  "rustix",
  "serde",
@@ -169,19 +163,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ds5-diagnostic"
-version = "0.1.11"
-dependencies = [
- "signal-hook",
-]
-
-[[package]]
 name = "ds5-gadget-hid"
 version = "0.1.11"
 dependencies = [
  "anyhow",
  "ds5-hidraw",
- "ds5-usb",
+ "ds5bridge-protocol",
  "libc",
  "thiserror",
 ]
@@ -195,40 +182,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "ds5-protocol"
-version = "0.1.11"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "ds5-telemetry"
-version = "0.1.11"
-
-[[package]]
 name = "ds5-transport"
 version = "0.1.11"
 dependencies = [
- "ds5-diagnostic",
  "ds5-hidraw",
- "ds5-protocol",
- "ds5-telemetry",
+ "ds5bridge-protocol",
 ]
 
 [[package]]
 name = "ds5-uhid-hook"
 version = "0.1.11"
 dependencies = [
- "ds5-protocol",
- "ds5-usb",
+ "ds5bridge-protocol",
  "libc",
 ]
 
 [[package]]
-name = "ds5-usb"
+name = "ds5bridge-protocol"
 version = "0.1.11"
 dependencies = [
  "sha2",
+ "signal-hook",
+ "thiserror",
 ]
 
 [[package]]

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ds5_access::Claim;
-use ds5_telemetry::Metrics;
+use ds5bridge_protocol::telemetry::Metrics;
 
 use crate::native::gadget::{GadgetPaths, NativeGadget};
 use crate::native::session::{NativeSession, Options as NativeOptions};
@@ -89,7 +89,7 @@ impl Supervisor {
             idle_disconnect_minutes: AtomicU16::new(0),
             buffer_len: AtomicU8::new(ds5_audio::DEFAULT_AUDIO_BUFFER_LEN),
             audio_interval: AtomicU32::new(ds5_audio::DEFAULT_AUDIO_INTERVAL_US),
-            hid_poll_mode: AtomicU8::new(ds5_usb::DEFAULT_HID_POLL_MODE.code()),
+            hid_poll_mode: AtomicU8::new(ds5bridge_protocol::usb::DEFAULT_HID_POLL_MODE.code()),
             audio_trim: Mutex::new(AudioTrim::UNITY),
             claim: Mutex::new(None),
             cleanup_failure: Mutex::new(None),
@@ -232,7 +232,7 @@ impl Supervisor {
                 .session
                 .set_audio(output_route, haptics, mic, microphone_source);
         }
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "supervisor",
             format_args!(
                 "audio_set output_route={:?} haptics={:?} mic={:?} mic_source={:?} effective_output_route={} effective_haptics={} effective_mic={} effective_mic_source={}",
@@ -357,17 +357,20 @@ impl Supervisor {
         self.audio_interval.load(Ordering::Relaxed)
     }
 
-    pub fn set_hid_poll_mode(&self, mode: ds5_usb::HidPollMode) -> Result<()> {
+    pub fn set_hid_poll_mode(&self, mode: ds5bridge_protocol::usb::HidPollMode) -> Result<()> {
         if let Phase::Active(running) = &*self.lock() {
             running.session.set_hid_poll_mode(mode)?;
         }
         self.hid_poll_mode.store(mode.code(), Ordering::Relaxed);
-        ds5_diagnostic::record("supervisor", format_args!("hid_poll_set mode={mode}"));
+        ds5bridge_protocol::diagnostic::record(
+            "supervisor",
+            format_args!("hid_poll_set mode={mode}"),
+        );
         Ok(())
     }
 
-    pub fn hid_poll_mode(&self) -> ds5_usb::HidPollMode {
-        ds5_usb::HidPollMode::from_code(self.hid_poll_mode.load(Ordering::Relaxed))
+    pub fn hid_poll_mode(&self) -> ds5bridge_protocol::usb::HidPollMode {
+        ds5bridge_protocol::usb::HidPollMode::from_code(self.hid_poll_mode.load(Ordering::Relaxed))
             .expect("the supervisor stores only valid HID poll modes")
     }
 
@@ -414,7 +417,7 @@ impl Supervisor {
     }
 
     pub fn start(&self) -> Result<State> {
-        ds5_diagnostic::record("supervisor", "start_requested");
+        ds5bridge_protocol::diagnostic::record("supervisor", "start_requested");
         // Finish any session whose mandatory worker already ended before
         // deciding whether this call is idempotent or starts a new one.
         self.reap();
@@ -422,11 +425,11 @@ impl Supervisor {
             let mut phase = self.lock();
             match &*phase {
                 Phase::Active(running) => {
-                    ds5_diagnostic::record("supervisor", "start_idempotent_active");
+                    ds5bridge_protocol::diagnostic::record("supervisor", "start_idempotent_active");
                     return Ok(Self::running_state(running));
                 }
                 Phase::Starting { .. } | Phase::Stopping => {
-                    ds5_diagnostic::record("supervisor", "start_rejected_busy");
+                    ds5bridge_protocol::diagnostic::record("supervisor", "start_rejected_busy");
                     return Err(Error::Busy);
                 }
                 Phase::Idle => {
@@ -447,7 +450,10 @@ impl Supervisor {
         let (address, engaged) = match self.ensure_claim() {
             Ok(value) => value,
             Err(error) => {
-                ds5_diagnostic::record("supervisor", format_args!("claim_error error={error}"));
+                ds5bridge_protocol::diagnostic::record(
+                    "supervisor",
+                    format_args!("claim_error error={error}"),
+                );
                 let mut phase = self.lock();
                 let aborted = matches!(&*phase, Phase::Starting { abort: true });
                 *phase = Phase::Idle;
@@ -465,7 +471,7 @@ impl Supervisor {
                 return Err(error);
             }
         };
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "supervisor",
             format_args!("claim_ready address={address} newly_engaged={engaged}"),
         );
@@ -476,7 +482,7 @@ impl Supervisor {
         match built {
             Ok(running) if !aborted => {
                 let state = Self::running_state(&running);
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "supervisor",
                     format_args!("start_complete state={state:?}"),
                 );
@@ -485,7 +491,7 @@ impl Supervisor {
                 Ok(state)
             }
             Ok(running) => {
-                ds5_diagnostic::record("supervisor", "start_aborted_during_build");
+                ds5bridge_protocol::diagnostic::record("supervisor", "start_aborted_during_build");
                 *phase = Phase::Stopping;
                 drop(phase);
                 let cleanup = Self::release_after_cleanup(Self::teardown(running), || {
@@ -501,7 +507,10 @@ impl Supervisor {
                 Ok(crate::probe_state())
             }
             Err(error) => {
-                ds5_diagnostic::record("supervisor", format_args!("build_error error={error}"));
+                ds5bridge_protocol::diagnostic::record(
+                    "supervisor",
+                    format_args!("build_error error={error}"),
+                );
                 *phase = Phase::Idle;
                 drop(phase);
                 // If session rollback itself failed, the native USB parent or
@@ -539,7 +548,7 @@ impl Supervisor {
             hid_poll_mode: self.hid_poll_mode(),
             trim: self.audio_trim(),
         };
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "supervisor",
             format_args!(
                 "build address={address} output_route={} haptics={} mic={} mic_source={} speaker_hardware_gain={} rumble_intensity_adjustment={} haptics_intensity_adjustment={} trigger_intensity_adjustment={} buffer_len={} interval_us={} hid_poll_mode={} trim={:?}",
@@ -605,7 +614,7 @@ impl Supervisor {
     /// Explicit stop destroys the native USB parent and then releases the
     /// hooked Bluetooth claim. No fallback device is created.
     pub fn stop(&self) -> Result<bool> {
-        ds5_diagnostic::record("supervisor", "stop_requested");
+        ds5bridge_protocol::diagnostic::record("supervisor", "stop_requested");
         self.suspended.store(true, Ordering::Relaxed);
         let mut phase = self.lock();
         match std::mem::replace(&mut *phase, Phase::Stopping) {
@@ -621,17 +630,17 @@ impl Supervisor {
                 }
                 *self.lock() = Phase::Idle;
                 cleanup?;
-                ds5_diagnostic::record("supervisor", "stop_complete_active");
+                ds5bridge_protocol::diagnostic::record("supervisor", "stop_complete_active");
                 Ok(true)
             }
             Phase::Starting { .. } => {
                 *phase = Phase::Starting { abort: true };
-                ds5_diagnostic::record("supervisor", "stop_marked_start_abort");
+                ds5bridge_protocol::diagnostic::record("supervisor", "stop_marked_start_abort");
                 Ok(true)
             }
             Phase::Stopping => {
                 *phase = Phase::Stopping;
-                ds5_diagnostic::record("supervisor", "stop_rejected_busy");
+                ds5bridge_protocol::diagnostic::record("supervisor", "stop_rejected_busy");
                 Err(Error::Busy)
             }
             Phase::Idle => {
@@ -647,7 +656,7 @@ impl Supervisor {
                 }
                 *self.lock() = Phase::Idle;
                 if result.is_ok() {
-                    ds5_diagnostic::record("supervisor", "stop_complete_idle");
+                    ds5bridge_protocol::diagnostic::record("supervisor", "stop_complete_idle");
                 }
                 result
             }
@@ -742,11 +751,17 @@ mod tests {
     #[test]
     fn hid_poll_mode_defaults_to_realtime_and_changes_without_a_session() {
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
-        assert_eq!(supervisor.hid_poll_mode(), ds5_usb::HidPollMode::Realtime);
+        assert_eq!(
+            supervisor.hid_poll_mode(),
+            ds5bridge_protocol::usb::HidPollMode::Realtime
+        );
         supervisor
-            .set_hid_poll_mode(ds5_usb::HidPollMode::Fixed500)
+            .set_hid_poll_mode(ds5bridge_protocol::usb::HidPollMode::Fixed500)
             .unwrap();
-        assert_eq!(supervisor.hid_poll_mode(), ds5_usb::HidPollMode::Fixed500);
+        assert_eq!(
+            supervisor.hid_poll_mode(),
+            ds5bridge_protocol::usb::HidPollMode::Fixed500
+        );
     }
 
     #[test]

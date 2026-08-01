@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use ds5_bridge::{State, Supervisor};
 use ds5_control::{ControlServer, Telemetry};
-use ds5_telemetry::Metrics;
+use ds5bridge_protocol::telemetry::Metrics;
 
 /// How often the loop looks up from waiting. Bounds how long a stop request
 /// takes to be noticed; the pumps have their own, similar bound.
@@ -118,7 +118,7 @@ fn main() -> ExitCode {
     // closed if its destination is not writable; otherwise a risky test could
     // run while silently collecting nothing.
     let diagnostic_guard = match options.diagnostic_log.as_ref() {
-        Some(path) => match ds5_diagnostic::install(path) {
+        Some(path) => match ds5bridge_protocol::diagnostic::install(path) {
             Ok(guard) => Some(guard),
             Err(error) => {
                 eprintln!("{error}");
@@ -127,7 +127,7 @@ fn main() -> ExitCode {
         },
         None => None,
     };
-    ds5_diagnostic::record(
+    ds5bridge_protocol::diagnostic::record(
         "daemon",
         format_args!(
             "start auto={} mic_override={:?} socket={} kernel={} boot_id={}",
@@ -179,7 +179,7 @@ fn main() -> ExitCode {
     let mut saved_settings = match ds5_control::settings::load(&settings_path) {
         Ok(Some(settings)) => match settings.apply(&supervisor) {
             Ok(()) => {
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "settings",
                     format_args!("loaded path={}", settings_path.display()),
                 );
@@ -189,7 +189,7 @@ fn main() -> ExitCode {
             }
             Err(error) => {
                 eprintln!("cannot apply {}: {error}", settings_path.display());
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "settings",
                     format_args!("apply_error path={} error={error}", settings_path.display()),
                 );
@@ -201,7 +201,10 @@ fn main() -> ExitCode {
         Ok(None) => None,
         Err(error) => {
             eprintln!("cannot load settings: {error}");
-            ds5_diagnostic::record("settings", format_args!("load_error error={error}"));
+            ds5bridge_protocol::diagnostic::record(
+                "settings",
+                format_args!("load_error error={error}"),
+            );
             Some(ds5_control::settings::PersistedSettings::capture(
                 &supervisor,
             ))
@@ -250,7 +253,7 @@ fn main() -> ExitCode {
                 _ => println!("controller session ended; waiting for active reconnect"),
             }
             announced.clear();
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "supervisor",
                 format_args!("session_reaped state={}", describe(&supervisor.state())),
             );
@@ -267,21 +270,21 @@ fn main() -> ExitCode {
         if idle_disconnect_pending.is_none() && Instant::now() >= next_idle_disconnect {
             if let Some(address) = supervisor.idle_disconnect_due() {
                 next_idle_disconnect = Instant::now() + IDLE_DISCONNECT_RETRY;
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "power",
                     format_args!("idle_disconnect_requested address={address}"),
                 );
                 match disconnect_bluetooth(&address) {
                     Ok(()) => {
                         idle_disconnect_pending = Some((address.clone(), Instant::now()));
-                        ds5_diagnostic::record(
+                        ds5bridge_protocol::diagnostic::record(
                             "power",
                             format_args!("idle_disconnect_sent address={address}"),
                         );
                     }
                     Err(error) => {
                         eprintln!("cannot disconnect idle controller {address}: {error}");
-                        ds5_diagnostic::record(
+                        ds5bridge_protocol::diagnostic::record(
                             "power",
                             format_args!("idle_disconnect_error address={address} error={error}"),
                         );
@@ -294,7 +297,10 @@ fn main() -> ExitCode {
             if let Err(error) = persist_settings(&settings_path, &supervisor, &mut saved_settings) {
                 next_settings_retry = Instant::now() + IDLE_DISCONNECT_RETRY;
                 eprintln!("cannot save settings: {error}");
-                ds5_diagnostic::record("settings", format_args!("save_error error={error}"));
+                ds5bridge_protocol::diagnostic::record(
+                    "settings",
+                    format_args!("save_error error={error}"),
+                );
             }
         }
 
@@ -317,12 +323,12 @@ fn main() -> ExitCode {
                 // up the session; if a precondition is missing, start() fails
                 // with a stable error and the loop retries.
                 match supervisor.start() {
-                    Ok(state) => ds5_diagnostic::record(
+                    Ok(state) => ds5bridge_protocol::diagnostic::record(
                         "supervisor",
                         format_args!("auto_attach_ok state={}", describe(&state)),
                     ),
                     Err(error) => {
-                        ds5_diagnostic::record(
+                        ds5bridge_protocol::diagnostic::record(
                             "supervisor",
                             format_args!("auto_attach_error error={error}"),
                         );
@@ -343,7 +349,7 @@ fn main() -> ExitCode {
             if supervisor.is_bridged() {
                 let telemetry = Telemetry::between(&now, &previous);
                 print_line(&telemetry);
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "telemetry",
                     format_args!(
                         "reports={} rate_hz={:.1} stalls_per_second={:.1} mic_frames={} \
@@ -370,7 +376,10 @@ fn main() -> ExitCode {
 
     if let Err(error) = persist_settings(&settings_path, &supervisor, &mut saved_settings) {
         eprintln!("cannot save final settings: {error}");
-        ds5_diagnostic::record("settings", format_args!("final_save_error error={error}"));
+        ds5bridge_protocol::diagnostic::record(
+            "settings",
+            format_args!("final_save_error error={error}"),
+        );
     }
     stop.store(true, Ordering::Relaxed);
     let _ = accept.join();
@@ -392,12 +401,12 @@ fn main() -> ExitCode {
     drop(server);
     let exit = match release {
         Ok(_) => {
-            ds5_diagnostic::record("daemon", "controller_release_ok");
+            ds5bridge_protocol::diagnostic::record("daemon", "controller_release_ok");
             println!("controller handed back");
             ExitCode::SUCCESS
         }
         Err(error) => {
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "daemon",
                 format_args!("controller_release_error error={error}"),
             );
@@ -406,7 +415,7 @@ fn main() -> ExitCode {
         }
     };
     if let Some(guard) = diagnostic_guard.as_ref() {
-        ds5_diagnostic::record(
+        ds5bridge_protocol::diagnostic::record(
             "diagnostic",
             format_args!("shutdown dropped_records={}", guard.dropped()),
         );
@@ -453,7 +462,10 @@ fn persist_settings(
         return Ok(false);
     }
     ds5_control::settings::save(path, &current)?;
-    ds5_diagnostic::record("settings", format_args!("saved path={}", path.display()));
+    ds5bridge_protocol::diagnostic::record(
+        "settings",
+        format_args!("saved path={}", path.display()),
+    );
     *saved = Some(current);
     Ok(true)
 }

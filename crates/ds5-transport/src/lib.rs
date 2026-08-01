@@ -28,11 +28,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ds5_protocol::output::{
+use ds5bridge_protocol::protocol::output::{
     self, ControllerTuning, MicrophoneSource, AUDIO_MUTE, AUDIO_RT_LEN, AUDIO_STATUS_LEN,
     HAPTICS_BLOCK_LEN, MUTE_LIGHT, SET_STATE_BLOCK_LEN, SET_STATE_LEN, SPEAKER_OPUS_LEN,
 };
-use ds5_telemetry::Metrics;
+use ds5bridge_protocol::telemetry::Metrics;
 
 /// Backoff after a controller write fails.
 ///
@@ -635,7 +635,7 @@ impl<S: ReportSink> Transmitter<S> {
                     Some(Instant::now() + Duration::from_millis(millis.min(5_000) as u64));
             }
             Message::SetMic(active) => {
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "transport",
                     format_args!(
                         "mic_set requested={} previous={} source={} known={}",
@@ -839,7 +839,7 @@ impl<S: ReportSink> Transmitter<S> {
                 .audio_last_sent
                 .is_none_or(|last| now.duration_since(last) > self.audio_interval * 4)
             {
-                ds5_diagnostic::record(
+                ds5bridge_protocol::diagnostic::record(
                     "transport",
                     format_args!(
                         "audio_stream_started queued_after_send={} buffer_len={} packet_counter={} sequence={}",
@@ -929,7 +929,7 @@ impl<S: ReportSink> Transmitter<S> {
             self.mic_known = true;
             let now = Instant::now();
             self.handshake_due = (self.mic_active && self.keepalive).then(|| now + HANDSHAKE_RETRY);
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "transport",
                 format_args!(
                     "mic_handshake_ok active={} packet_counter={} sequence={}",
@@ -941,7 +941,7 @@ impl<S: ReportSink> Transmitter<S> {
             self.metrics.record_audio_error();
             // Retry on the next pass rather than losing the handshake.
             self.handshake_due = Some(Instant::now() + WRITE_RETRY_DELAY);
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "transport",
                 format_args!(
                     "mic_handshake_error active={} consecutive_failures={}",
@@ -959,7 +959,7 @@ impl<S: ReportSink> Transmitter<S> {
         self.consecutive_write_failures = self.consecutive_write_failures.saturating_add(1);
         if self.consecutive_write_failures >= MAX_CONSECUTIVE_WRITE_FAILURES {
             self.transport_failed = true;
-            ds5_diagnostic::record(
+            ds5bridge_protocol::diagnostic::record(
                 "transport",
                 format_args!(
                     "transport_failed consecutive_write_failures={}",
@@ -973,7 +973,7 @@ impl<S: ReportSink> Transmitter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ds5_protocol::crc;
+    use ds5bridge_protocol::protocol::crc;
     use std::sync::mpsc;
 
     struct Capture(mpsc::Sender<Vec<u8>>);

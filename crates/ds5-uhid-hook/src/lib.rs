@@ -36,15 +36,15 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use ds5_protocol::output::{
+use ds5bridge_protocol::protocol::output::{
     self, AUDIO_RT_ID, AUDIO_RT_LEN, AUDIO_STATUS_ID, AUDIO_STATUS_LEN, SET_STATE_BLOCK_LEN,
     SET_STATE_ID, SET_STATE_LEN,
 };
-use ds5_protocol::{
+use ds5bridge_protocol::protocol::{
     crc, mic_frame, microphone_socket_path, write_wired, BT_HIDP_INPUT_PREFIX, BT_INPUT_REPORT_ID,
     INPUT_PAYLOAD_LEN, MIC_OPUS_FRAME_LEN, WIRED_INPUT_REPORT_LEN,
 };
-use ds5_usb::WIRED_REPORT_DESCRIPTOR;
+use ds5bridge_protocol::usb::WIRED_REPORT_DESCRIPTOR;
 
 /// Events used from `enum uhid_event_type`.
 const UHID_DESTROY: u32 = 1;
@@ -310,7 +310,7 @@ fn translate_feature_reply(event: &mut [u8]) -> bool {
     let Some(expected_len) = report
         .first()
         .copied()
-        .and_then(ds5_usb::native_feature_length)
+        .and_then(ds5bridge_protocol::usb::native_feature_length)
     else {
         return false;
     };

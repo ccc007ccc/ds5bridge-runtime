@@ -1,9 +1,0 @@
-[package]
-name = "ds5-diagnostic"
-version = "0.1.11"
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
-
-[dependencies]
-signal-hook.workspace = true

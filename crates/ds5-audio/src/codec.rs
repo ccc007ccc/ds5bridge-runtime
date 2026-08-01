@@ -25,8 +25,8 @@
 //! to check "a real controller's bytes" and checked a packet shape the
 //! controller never sends. Both frames now ship, the live one first.
 
-use ds5_protocol::output::SPEAKER_OPUS_LEN;
-use ds5_protocol::MIC_OPUS_FRAME_LEN;
+use ds5bridge_protocol::protocol::output::SPEAKER_OPUS_LEN;
+use ds5bridge_protocol::protocol::MIC_OPUS_FRAME_LEN;
 
 /// Everything runs at the controller's clock.
 pub const SAMPLE_RATE: u32 = 48_000;
