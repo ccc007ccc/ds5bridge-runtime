@@ -170,9 +170,9 @@ daemon 的所有内核生命周期事务还共同持有
   -> 选择完整 uname -r + 架构
   -> 验证 manifest、hash、ELF、依赖与可选签名
   -> 没有产物时从源码计划解析当前内核本地构建
-       SteamOS：在临时容器中推导并下载精确 Valve headers
-       其他 Linux：只读挂载已安装的 uname -r build tree
-  -> 准备临时编译链，禁网双构建并验证同一合同
+       SteamOS：下载或复用预制 builder，并获取精确 Valve headers
+       其他 Linux：当前返回 local_build_steamos_only
+  -> podman load 预制 builder，禁网双构建并验证同一合同
   -> 记录 pending
   -> 固定顺序加载并做健康检查
        成功：记录 ownership 与 last-known-good
@@ -185,8 +185,11 @@ daemon 的所有内核生命周期事务还共同持有
 关闭，严格部署仍可要求保留的 Minisign 信任链；关闭 metadata 签名不会关闭
 hash、ABI、Stage、vermagic 或所有权验证。
 
-SteamOS 是主要 provider。Debian/Ubuntu、RPM、Arch 共用 probe 和包契约，但包
-级逻辑通过不代表运行或硬件支持。
+SteamOS 是当前唯一开放的本地构建 provider。Debian/Ubuntu、RPM、Arch 仍共用
+只读平台 probe 和用户态包契约，但能力层明确返回 `local_build_steamos_only`。
+未来接入点固定在 `platform::Provider`、`HeadersSource` / `ResolvedHeadersInput`、
+源码计划的 `provider + architecture` builder 选择和统一 `BuildExecutor`；新增
+provider 不得复制或绕过 ABI、ELF、vermagic、可复现性与 Stage 校验。
 
 ## 必需验收
 

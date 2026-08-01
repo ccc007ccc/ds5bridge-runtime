@@ -8,7 +8,7 @@
 Debian/Ubuntu、Fedora/RPM 和 Arch 包只通过了可复现构建、结构与 maintainer
 script 测试；没有在这些发行版上安装或运行，不能据此宣称支持。
 
-当前 `v0.1.10` 是 Stage 7 测试候选版，提供默认关闭的开发者模式，
+当前 `v0.1.11` 是 Stage 7 测试候选版，提供默认关闭的开发者模式，
 用于在普通安装、本地构建、校验和加载路径中测试产品 Stage 7 候选内核。正式
 模式仍只接受 Stage 8 或更高版本。
 
@@ -100,21 +100,18 @@ daemon 按完整 `uname -r` 与架构检查稳定索引。项目 metadata 签名
 保留为可选严格合同；SHA-256 绑定、manifest schema、产品 Stage、模块 ABI、
 依赖、ELF 元数据和完整 vermagic 始终强制验证，未通过的产物不能进入缓存或加载。
 
-本地构建计划只绑定 DS5Bridge 源码和每种 CPU 架构的一套受审查 builder，不再
-列举内核版本。每次点击都会从当前机器动态生成目标：
+本地构建当前只对 SteamOS 开放。schema-3 计划绑定 DS5Bridge 源码和独立发布的
+预制 SteamOS builder，不列举内核版本。每次点击从当前机器的完整 `uname -r`、
+`pkgbase`、已安装包版本和仓库后缀推导精确 Valve headers；用户机器只下载、校验
+并 `podman load` builder，再由 builder 获取 headers。它不运行 `podman build`，
+不修改只读系统，也不在宿主安装 GCC、LLVM、Make、headers 或 DKMS。编译阶段
+禁网执行两次，两份输出必须逐字节一致且通过同一 consumer contract。
 
-- SteamOS 从运行内核的 `pkgbase`、已安装包版本和仓库后缀推导精确 Valve
-  headers，在临时 rootless 容器中下载，不修改宿主；
-- 其他 Linux 使用 `/lib/modules/$(uname -r)/build` 指向的标准已安装构建树。
-  缺失时会在下载源码前停止，并提示用户通过发行版包管理器安装匹配 headers。
-  只读挂载前还会遍历实际参与构建的树：文件和目录必须由系统所有、不可被组或
-  其他用户写入，并且 rootless 构建用户可读；符号链接不得逃出只读挂载范围。
-
-Debian/Ubuntu 通常使用 `sudo apt install linux-headers-$(uname -r)`，Fedora
-通常使用 `sudo dnf install kernel-devel-$(uname -r)`；Arch 用户安装与自己精确
-内核包对应的 headers 包。GCC、Clang/LLVM、Make、binutils、pahole 和 kmod 都
-由临时容器准备。编译阶段禁网并执行两次，两份输出必须逐字节一致且通过同一
-consumer contract。
+Debian、Fedora、Arch 和 Generic 的平台分类、已安装 headers 输入类型以及
+`provider + architecture` builder 选择接口仍保留，但当前能力明确返回
+`local_build_steamos_only`，Decky 不显示可执行入口。普通 Linux 用户态包仍可用于
+后续端到端资格工作；在真实宿主完成安装、构建、加载、停止、删除和卸载验收前，
+不宣称本地模块构建可用。
 
 系统 daemon 可能早于图形桌面会话启动。如果那一刻还没有可用的 rootless 构建
 账户，它会等待第一个实际登录的非 root 桌面用户并自动开放本地构建；登录后不需要
@@ -127,8 +124,8 @@ Secure Boot 的内核模块签名与可选 Minisign metadata 认证是两层问�
 模块。DS5Bridge 不关闭 Secure Boot、lockdown 或 signature enforcement。
 在项目具备完整的私钥提供、enrollment 与签名验证流程前，界面不会提供一个虚假的
 “签名模块”开关；单独布尔值不能让模块变成宿主信任的产物。当前公开内核源码仍
-声明产品 Stage 7。正式模式会在**验证内核源码**阶段立即拒绝，不会再准备 Podman
-镜像或执行两次编译；用户明确开启开发者模式后，同一源码可继续进入正常的两次构建、
+声明产品 Stage 7。正式模式会在**验证内核源码**阶段立即拒绝，不会再加载 builder
+或执行两次编译；用户明确开启开发者模式后，同一源码可继续进入正常的两次构建、
 缓存验证和加载路径。开发者模式只改变产品最低阶段，不会把 Stage 7 写成 Stage 8。
 
 ## 普通 Linux 包 Remove

@@ -39,7 +39,7 @@
   },
   "local_build": {
     "implementation_stage": 7,
-    "release_tag": "kernel-local-build-source-0003",
+    "release_tag": "kernel-local-build-source-0004",
     "plan_asset": "ds5bridge-local-build-plan.json",
     "plan_signature_asset": "ds5bridge-local-build-plan.json.minisig",
     "source_asset": "ds5bridge-kernel-source.tar.zst"

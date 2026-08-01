@@ -1267,7 +1267,7 @@ describe("useBridge", () => {
           kind: "build_local",
           stage: "preparing_container",
           completed_steps: 5,
-          total_steps: 13,
+          total_steps: 17,
           history: ["preparing_container"],
         },
       },

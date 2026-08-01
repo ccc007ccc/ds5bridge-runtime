@@ -134,14 +134,16 @@ loaded + job(unload, running)      -> prepared + job(succeeded)
 ```text
 读取平台、开发者模式和授权桌面用户
 -> 清理可验证的 v0.1.7 旧构建与上次中断残留
--> 获取并校验 schema-2 源码计划
--> 为完整 uname -r 解析 SteamOS headers / 普通 Linux build tree
+-> 获取并校验 schema-3 源码计划
+-> 为完整 uname -r 解析精确 Valve headers 身份
 -> 在 `/var/tmp` 检查至少 8 GiB 可用空间
 -> root 创建带 receipt 的私有工作区
 -> root 下载、校验并只读化源码
+-> 下载或复用按 SHA-256 缓存的预制 SteamOS builder OCI
 -> root 创建固定结构的 deck 所有 OCI storage
 -> 临时只开放工作区父目录的穿越权限
--> deck 通过 setpriv 运行 rootless Podman，并显式使用 cgroupfs（不依赖用户 systemd 会话），联网准备临时工具链镜像
+-> deck 通过 setpriv 运行 rootless Podman load，并显式使用 cgroupfs（不依赖用户 systemd 会话）
+-> builder 联网下载、验签并解包当前内核的精确 Valve headers
 -> deck 在断网容器中编译两次
 -> deck 用固定 cgroupfs/root/runroot/tmpdir 执行 `podman system reset --force`
 -> deck 用 `find -xdev` 清理普通残留，root 验证空目录后只移除顶层
@@ -149,6 +151,12 @@ loaded + job(unload, running)      -> prepared + job(succeeded)
 -> root 校验 manifest、ABI、ELF、依赖和完整 vermagic
 -> root 发布内容寻址候选缓存并删除工作区
 ```
+
+当前产品门禁只允许 `Provider::SteamOs` 进入这条执行链。Arch、Debian、Fedora 和
+Generic 仍由平台探测器分类，但本地构建能力返回 `local_build_steamos_only`。
+未来发行版必须接入 `platform::Provider`、`HeadersSource` / `ResolvedHeadersInput`
+和本地构建计划的 `provider + architecture` builder 选择；统一 `BuildExecutor`
+及 ABI、ELF、vermagic、双构建和 Stage 校验不允许按发行版分叉。
 
 权限合同必须保持简单且可恢复：
 

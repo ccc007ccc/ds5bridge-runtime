@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current `v0.1.10` release is a Stage 7 test candidate. Its off-by-default
+The current `v0.1.11` release is a Stage 7 test candidate. Its off-by-default
 developer mode lets that candidate use the normal install, local-build,
 validation, and load path. Production mode still accepts only Stage 8 or later.
 
@@ -129,27 +129,21 @@ optional strict contract setting. SHA-256 binding, manifest schema, product
 Stage, module ABIs, dependencies, ELF metadata and full vermagic are always
 validated before a bundle can enter the cache or be loaded.
 
-Local build plans bind DS5Bridge source and one reviewed builder per CPU
-architecture; they do not enumerate kernel versions. Each click derives a
-runtime target from the current machine:
+Local build is currently enabled only on SteamOS. The schema-3 plan binds
+DS5Bridge source to an independently released prebuilt SteamOS builder without
+enumerating kernel versions. Each click derives exact Valve headers from the
+complete running `uname -r`, `pkgbase`, installed package version and repository
+suffix. The user machine downloads, verifies and runs `podman load` for the
+builder; it never runs `podman build`, unlocks the root filesystem, or installs
+host GCC, LLVM, Make, headers or DKMS. Compilation runs twice offline and both
+outputs must be byte-identical and pass the common consumer contract.
 
-- SteamOS reads the running kernel's `pkgbase`, installed package version and
-  repository suffix, then downloads the exact Valve headers inside the
-  temporary rootless container without modifying the host;
-- other Linux distributions use the canonical installed build tree for
-  `/lib/modules/$(uname -r)/build`. If it is missing, DS5Bridge stops before
-  downloading source and asks the user to install matching headers with the
-  distribution package manager. Before mounting it, DS5Bridge walks the
-  participating tree: files and directories must be system-owned,
-  non-writable by group/other and readable by the rootless builder; symlinks
-  must remain inside the read-only mount.
-
-Typical header commands are `sudo apt install linux-headers-$(uname -r)` on
-Debian/Ubuntu and `sudo dnf install kernel-devel-$(uname -r)` on Fedora. Arch
-users install the headers package corresponding to their exact kernel package.
-The compiler, Make, binutils, pahole, kmod, GCC and LLVM/Lld live in the
-temporary container. Compilation runs twice offline; the outputs must be byte
-identical and pass the same consumer contract.
+Debian, Fedora, Arch and Generic platform classification, installed-headers
+input types and builder selection by `provider + architecture` remain reserved
+extension points. The current capability returns `local_build_steamos_only`
+and Decky does not expose an action. Ordinary Linux userspace packages remain
+useful for future qualification, but local module building is not advertised
+until a real host passes install, build, load, stop, remove and uninstall tests.
 
 The system daemon may start before the graphical login exists. If no rootless
 build account is available at that instant, it waits for the first seated
@@ -167,8 +161,8 @@ enforcement. There is intentionally no user-facing “sign modules” switch unt
 the project has a complete private-key provisioning, enrollment and signature
 verification workflow; a boolean without that workflow would not make a module
 trusted. The current public kernel source still reports product Stage 7.
-Production mode rejects it during **Verify kernel source**, before Podman image
-preparation or either compilation. After the user explicitly enables developer
+Production mode rejects it during **Verify kernel source**, before builder load
+or either compilation. After the user explicitly enables developer
 mode, that same source continues through the normal double build, cache
 validation, and load path. Developer mode changes only the minimum accepted
 product stage; it never rewrites Stage 7 as Stage 8.

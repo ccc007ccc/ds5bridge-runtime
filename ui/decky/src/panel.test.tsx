@@ -380,14 +380,14 @@ describe("Decky module lifecycle", () => {
       kind: "build_local",
       stage: "compiling_first",
       completed_steps: 7,
-      total_steps: 13,
+      total_steps: 17,
       started_at_ms: Date.now() - 4_000,
       updated_at_ms: Date.now(),
-      history: ["preparing_container", "building_container_image", "compiling_first"],
+      history: ["preparing_container", "loading_builder", "compiling_first"],
       detail: "make -C /headers M=/workspace/modules",
     };
     openModules(bridge);
-    expect(screen.getByTestId("decky-progress").dataset.progress).toBe("54");
+    expect(screen.getByTestId("decky-progress").dataset.progress).toBe("41");
 
     click("page-back");
     expect(screen.getByTestId("system-job-progress")).toBeTruthy();
@@ -405,7 +405,7 @@ describe("Decky module lifecycle", () => {
       kind: "build_local",
       stage: "checking_build_space",
       completed_steps: 2,
-      total_steps: 15,
+      total_steps: 17,
       started_at_ms: Date.now() - 500,
       updated_at_ms: Date.now(),
       history: ["cleaning_build_residue", "checking_build_space"],

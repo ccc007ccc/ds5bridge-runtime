@@ -28,9 +28,13 @@ use crate::rootless_path::{normalize_build_root, BuildTraversalGuard, TraversalE
 use crate::rootless_podman;
 use crate::{ArtifactManifest, ArtifactOrigin, Contract, Target, ValidatedBundle};
 
-pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 2;
+pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 3;
 pub const MAX_LOCAL_BUILD_PLAN_SIZE: u64 = 4 * 1024 * 1024;
 pub const MAX_SOURCE_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024;
+pub const MAX_BUILDER_ARCHIVE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_BUILDER_UNCOMPRESSED_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_HEADERS_ARCHIVE_SIZE: u64 = 1024 * 1024 * 1024;
+const MAX_HEADERS_STREAM_SIZE: u64 = MAX_HEADERS_ARCHIVE_SIZE + 1024 * 1024;
 pub const MINIMUM_LOCAL_BUILD_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const LOCAL_BUILD_SOURCE_BUNDLE_SCHEMA: u32 = 1;
 const MAX_SOURCE_BUNDLE_SIZE: u64 = 64 * 1024;
@@ -47,6 +51,7 @@ const PROCESS_TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const DIAGNOSTIC_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_COMMAND_DIAGNOSTIC: usize = 32 * 1024;
 const MAX_BUILD_WORKSPACES: u64 = 64;
+const BUILDER_CACHE_SCHEMA: u32 = 1;
 static BUILD_WORKSPACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,11 +85,52 @@ pub struct LocalBuildArchive {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalBuildBuilderPlan {
+    pub provider: String,
     pub architecture: String,
+    pub release_tag: String,
+    pub image: String,
+    pub archive: LocalBuildBuilderArchive,
     pub base_image: String,
     pub holo_keyring_url: String,
     pub holo_keyring_sha256: String,
     pub context_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalBuildBuilderArchive {
+    pub file: String,
+    pub format: String,
+    pub size: u64,
+    pub sha256: String,
+    pub uncompressed_size: u64,
+    pub uncompressed_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SteamOsHeadersReceipt {
+    schema: u32,
+    package: String,
+    version: String,
+    kernel_release: String,
+    archive: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BuilderCacheReceipt {
+    schema: u32,
+    kind: String,
+    provider: String,
+    architecture: String,
+    file: String,
+    size: u64,
+    sha256: String,
+    uncompressed_size: u64,
+    uncompressed_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +210,8 @@ pub enum LocalBuildError {
     DuplicateBuilder(String),
     #[error("no local-build builder exists for architecture {0}")]
     NoBuilder(String),
+    #[error("local build is currently supported only on SteamOS")]
+    UnsupportedProvider,
     #[error("headers for the running kernel are unavailable")]
     HeadersUnavailable,
     #[error("the installed kernel headers path is unsafe: {0}")]
@@ -260,6 +308,7 @@ impl LocalBuildError {
             }
             Self::Fetch(_) => "local_build_fetch_failed",
             Self::NoBuilder(_) => "local_build_architecture_unsupported",
+            Self::UnsupportedProvider => "local_build_steamos_only",
             Self::HeadersUnavailable => "local_build_missing_headers",
             Self::UnsafeHeadersPath(_) | Self::HeadersTreeTooLarge { .. } => {
                 "local_build_headers_unsafe"
@@ -300,14 +349,21 @@ impl LocalBuildError {
 pub struct LocalBuildPaths {
     pub acquisition: AcquisitionPaths,
     pub work_root: PathBuf,
+    pub builder_cache_root: PathBuf,
     pub minimum_free_bytes: u64,
 }
 
 impl LocalBuildPaths {
     pub fn new(acquisition: AcquisitionPaths, work_root: impl Into<PathBuf>) -> Self {
+        let builder_cache_root = acquisition
+            .cache_root
+            .parent()
+            .map(|root| root.join("build-inputs"))
+            .unwrap_or_else(|| PathBuf::from("build-inputs"));
         Self {
             acquisition,
             work_root: work_root.into(),
+            builder_cache_root,
             minimum_free_bytes: MINIMUM_LOCAL_BUILD_FREE_BYTES,
         }
     }
@@ -457,9 +513,11 @@ pub enum LocalBuildProgress {
     CheckingWorkspaceSpace,
     CreatingWorkspace,
     DownloadingSource,
+    DownloadingBuilder,
     VerifyingSource,
     PreparingContainer,
-    BuildingImage,
+    LoadingBuilder,
+    DownloadingHeaders,
     CompilingFirst,
     CompilingSecond,
     CleaningContainer,
@@ -475,6 +533,13 @@ trait LocalBuildSource {
         plan: &VerifiedLocalBuildPlan,
         output_directory: &Path,
     ) -> Result<DownloadedArtifact, FetchError>;
+
+    fn fetch_builder(
+        &self,
+        plan: &VerifiedLocalBuildPlan,
+        builder: &LocalBuildBuilderPlan,
+        output_directory: &Path,
+    ) -> Result<DownloadedArtifact, FetchError>;
 }
 
 impl LocalBuildSource for ReleaseFetcher {
@@ -488,6 +553,15 @@ impl LocalBuildSource for ReleaseFetcher {
         output_directory: &Path,
     ) -> Result<DownloadedArtifact, FetchError> {
         self.fetch_local_build_source(plan, output_directory)
+    }
+
+    fn fetch_builder(
+        &self,
+        plan: &VerifiedLocalBuildPlan,
+        builder: &LocalBuildBuilderPlan,
+        output_directory: &Path,
+    ) -> Result<DownloadedArtifact, FetchError> {
+        self.fetch_local_build_builder(plan, builder, output_directory)
     }
 }
 
@@ -510,6 +584,8 @@ pub trait BuildExecutor {
 pub struct BuildRequest<'a> {
     pub workspace_root: &'a Path,
     pub source_root: &'a Path,
+    pub builder_archive: &'a Path,
+    pub headers_root: &'a Path,
     pub output_a: &'a Path,
     pub output_b: &'a Path,
     pub plan: &'a LocalBuildPlan,
@@ -594,6 +670,15 @@ fn install_local_build_from_verified_plan(
     let workspace = BuildWorkspace::create_prepared(&paths.work_root, executor.purge_identity())?;
     progress(LocalBuildProgress::DownloadingSource);
     source.fetch_source(plan, &workspace.download)?;
+    progress(LocalBuildProgress::DownloadingBuilder);
+    stage_builder_archive(
+        source,
+        plan,
+        &selected.builder,
+        &workspace.builder,
+        &paths.builder_cache_root,
+        diagnostic,
+    )?;
     progress(LocalBuildProgress::VerifyingSource);
     let archive = workspace.download.join(&plan.plan.source.archive.file);
     crate::verify_artifact(
@@ -609,10 +694,13 @@ fn install_local_build_from_verified_plan(
         ));
     }
     validate_source_bundle(contract, &source_root)?;
+    let builder_archive = prepare_builder_archive(&workspace.builder, &selected.builder)?;
     executor.build_twice(
         &BuildRequest {
             workspace_root: &workspace.root,
             source_root: &source_root,
+            builder_archive: &builder_archive,
+            headers_root: &workspace.headers,
             output_a: &workspace.output_a,
             output_b: &workspace.output_b,
             plan: &plan.plan,
@@ -646,7 +734,12 @@ fn install_local_build_from_verified_plan(
 fn builder_context_sha256(source_root: &Path) -> LocalBuildResult<String> {
     let context = source_root.join("tools/kernel-builder");
     let mut lines = Vec::new();
-    for name in ["Containerfile", "build-module.sh", "pacman.conf"] {
+    for name in [
+        "Containerfile",
+        "build-module.sh",
+        "fetch-steamos-headers.sh",
+        "pacman.conf",
+    ] {
         let path = context.join(name);
         let metadata = fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.nlink() != 1 {
@@ -661,6 +754,298 @@ fn builder_context_sha256(source_root: &Path) -> LocalBuildResult<String> {
     }
     crate::sha256_hex(Cursor::new(lines))
         .map_err(|source| io_error(Path::new("builder-context"), source))
+}
+
+fn stage_builder_archive(
+    source: &impl LocalBuildSource,
+    plan: &VerifiedLocalBuildPlan,
+    builder: &LocalBuildBuilderPlan,
+    output_directory: &Path,
+    cache_root: &Path,
+    diagnostic: &mut dyn FnMut(String),
+) -> LocalBuildResult<()> {
+    require_private_empty_directory(output_directory)?;
+    ensure_builder_cache_root(cache_root)?;
+    let cache_entry = cache_root.join(&builder.archive.sha256);
+    if fs::symlink_metadata(&cache_entry).is_ok() {
+        if validate_builder_cache_entry(&cache_entry, builder)? {
+            copy_builder_archive(
+                &cache_entry.join(&builder.archive.file),
+                &output_directory.join(&builder.archive.file),
+                builder,
+            )?;
+            diagnostic(format!(
+                "reusing cached SteamOS builder {}",
+                builder.archive.sha256
+            ));
+            return Ok(());
+        }
+        remove_partial_builder_cache_entry(&cache_entry, builder)?;
+    }
+
+    source.fetch_builder(plan, builder, output_directory)?;
+    let downloaded = output_directory.join(&builder.archive.file);
+    require_private_file(&downloaded, builder.archive.size)?;
+    crate::verify_artifact(
+        File::open(&downloaded).map_err(|source| io_error(&downloaded, source))?,
+        builder.archive.size,
+        &builder.archive.sha256,
+    )?;
+    publish_builder_cache_entry(cache_root, &cache_entry, &downloaded, builder)?;
+    diagnostic(format!(
+        "cached SteamOS builder {} for future local builds",
+        builder.archive.sha256
+    ));
+    Ok(())
+}
+
+fn ensure_builder_cache_root(path: &Path) -> LocalBuildResult<()> {
+    if path.file_name().and_then(|name| name.to_str()) != Some("build-inputs") {
+        return Err(LocalBuildError::UnsafeDirectory(path.to_owned()));
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|source| io_error(path, source))?;
+    let metadata = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(LocalBuildError::UnsafeDirectory(path.to_owned()));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|source| io_error(path, source))
+}
+
+fn builder_cache_receipt(builder: &LocalBuildBuilderPlan) -> BuilderCacheReceipt {
+    BuilderCacheReceipt {
+        schema: BUILDER_CACHE_SCHEMA,
+        kind: "ds5bridge_steamos_builder".into(),
+        provider: builder.provider.clone(),
+        architecture: builder.architecture.clone(),
+        file: builder.archive.file.clone(),
+        size: builder.archive.size,
+        sha256: builder.archive.sha256.clone(),
+        uncompressed_size: builder.archive.uncompressed_size,
+        uncompressed_sha256: builder.archive.uncompressed_sha256.clone(),
+    }
+}
+
+fn validate_builder_cache_entry(
+    path: &Path,
+    builder: &LocalBuildBuilderPlan,
+) -> LocalBuildResult<bool> {
+    if path.file_name().and_then(|name| name.to_str()) != Some(builder.archive.sha256.as_str()) {
+        return Err(LocalBuildError::UnsafeDirectory(path.to_owned()));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(LocalBuildError::UnsafeDirectory(path.to_owned()));
+    }
+    let entries = fs::read_dir(path)
+        .map_err(|source| io_error(path, source))?
+        .map(|entry| {
+            entry
+                .map_err(|source| io_error(path, source))
+                .and_then(|entry| {
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map(|name| (name, entry.path()))
+                        .map_err(|_| LocalBuildError::UnsafeDirectory(entry.path()))
+                })
+        })
+        .collect::<LocalBuildResult<Vec<_>>>()?;
+    if entries
+        .iter()
+        .any(|(name, _)| name != "receipt.json" && name.as_str() != builder.archive.file.as_str())
+    {
+        return Err(LocalBuildError::UnsafeDirectory(path.to_owned()));
+    }
+    let receipt_path = path.join("receipt.json");
+    if fs::symlink_metadata(&receipt_path).is_err() {
+        return if entries.is_empty() {
+            Ok(false)
+        } else {
+            Err(LocalBuildError::UnsafeDirectory(path.to_owned()))
+        };
+    }
+    let receipt_metadata = private_regular_metadata(&receipt_path)?;
+    if receipt_metadata.len() == 0 || receipt_metadata.len() > 1024 * 1024 {
+        return Err(LocalBuildError::UnsafeArchive(receipt_path));
+    }
+    let receipt: BuilderCacheReceipt = serde_json::from_slice(
+        &fs::read(&receipt_path).map_err(|source| io_error(&receipt_path, source))?,
+    )?;
+    if receipt != builder_cache_receipt(builder) {
+        return Err(LocalBuildError::UnsafeArchive(receipt_path));
+    }
+    let archive = path.join(&builder.archive.file);
+    if fs::symlink_metadata(&archive).is_err() {
+        return Ok(false);
+    }
+    require_private_file(&archive, builder.archive.size)?;
+    crate::verify_artifact(
+        File::open(&archive).map_err(|source| io_error(&archive, source))?,
+        builder.archive.size,
+        &builder.archive.sha256,
+    )?;
+    Ok(true)
+}
+
+fn remove_partial_builder_cache_entry(
+    path: &Path,
+    builder: &LocalBuildBuilderPlan,
+) -> LocalBuildResult<()> {
+    let names = fs::read_dir(path)
+        .map_err(|source| io_error(path, source))?
+        .map(|entry| {
+            entry
+                .map_err(|source| io_error(path, source))
+                .and_then(|entry| {
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map(|name| (name, entry.path()))
+                        .map_err(|_| LocalBuildError::UnsafeDirectory(entry.path()))
+                })
+        })
+        .collect::<LocalBuildResult<Vec<_>>>()?;
+    for (name, file) in &names {
+        if name != "receipt.json" && name.as_str() != builder.archive.file.as_str() {
+            return Err(LocalBuildError::UnsafeDirectory(file.clone()));
+        }
+        private_regular_metadata(file)?;
+    }
+    for (_, file) in names {
+        fs::remove_file(&file).map_err(|source| io_error(&file, source))?;
+    }
+    fs::remove_dir(path).map_err(|source| io_error(path, source))
+}
+
+fn publish_builder_cache_entry(
+    cache_root: &Path,
+    entry: &Path,
+    source: &Path,
+    builder: &LocalBuildBuilderPlan,
+) -> LocalBuildResult<()> {
+    match DirBuilder::new().mode(0o700).create(entry) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if validate_builder_cache_entry(entry, builder)? {
+                return Ok(());
+            }
+            remove_partial_builder_cache_entry(entry, builder)?;
+            DirBuilder::new()
+                .mode(0o700)
+                .create(entry)
+                .map_err(|source| io_error(entry, source))?;
+        }
+        Err(source) => return Err(io_error(entry, source)),
+    }
+    let receipt_path = entry.join("receipt.json");
+    let mut receipt = serde_json::to_vec_pretty(&builder_cache_receipt(builder))?;
+    receipt.push(b'\n');
+    let mut receipt_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&receipt_path)
+        .map_err(|source| io_error(&receipt_path, source))?;
+    receipt_file
+        .write_all(&receipt)
+        .map_err(|source| io_error(&receipt_path, source))?;
+    receipt_file
+        .sync_all()
+        .map_err(|source| io_error(&receipt_path, source))?;
+    copy_builder_archive(source, &entry.join(&builder.archive.file), builder)?;
+    File::open(entry)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| io_error(entry, source))?;
+    File::open(cache_root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| io_error(cache_root, source))?;
+    Ok(())
+}
+
+fn copy_builder_archive(
+    source: &Path,
+    destination: &Path,
+    builder: &LocalBuildBuilderPlan,
+) -> LocalBuildResult<()> {
+    require_private_file(source, builder.archive.size)?;
+    let mut input = File::open(source).map_err(|error| io_error(source, error))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|source| io_error(destination, source))?;
+    let copied =
+        io::copy(&mut input, &mut output).map_err(|source| io_error(destination, source))?;
+    if copied != builder.archive.size {
+        return Err(LocalBuildError::UnsafeArchive(destination.to_owned()));
+    }
+    output
+        .sync_all()
+        .map_err(|source| io_error(destination, source))?;
+    crate::verify_artifact(
+        File::open(destination).map_err(|source| io_error(destination, source))?,
+        builder.archive.size,
+        &builder.archive.sha256,
+    )?;
+    Ok(())
+}
+
+fn prepare_builder_archive(
+    directory: &Path,
+    builder: &LocalBuildBuilderPlan,
+) -> LocalBuildResult<PathBuf> {
+    let compressed = directory.join(&builder.archive.file);
+    require_private_file(&compressed, builder.archive.size)?;
+    crate::verify_artifact(
+        File::open(&compressed).map_err(|source| io_error(&compressed, source))?,
+        builder.archive.size,
+        &builder.archive.sha256,
+    )?;
+    if builder.archive.uncompressed_size == 0
+        || builder.archive.uncompressed_size > MAX_BUILDER_UNCOMPRESSED_SIZE
+    {
+        return Err(LocalBuildError::InvalidPlan(
+            "builders.archive.uncompressed_size",
+        ));
+    }
+    let output = directory.join("builder.oci.tar");
+    let source = File::open(&compressed).map_err(|source| io_error(&compressed, source))?;
+    let decoder =
+        zstd::stream::read::Decoder::new(source).map_err(|source| io_error(&compressed, source))?;
+    let mut limited = decoder.take(builder.archive.uncompressed_size.saturating_add(1));
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&output)
+        .map_err(|source| io_error(&output, source))?;
+    let copied = io::copy(&mut limited, &mut target).map_err(|source| io_error(&output, source))?;
+    if copied != builder.archive.uncompressed_size {
+        return Err(LocalBuildError::UnsafeArchive(output));
+    }
+    target
+        .sync_all()
+        .map_err(|source| io_error(&output, source))?;
+    crate::verify_artifact(
+        File::open(&output).map_err(|source| io_error(&output, source))?,
+        builder.archive.uncompressed_size,
+        &builder.archive.uncompressed_sha256,
+    )?;
+    Ok(output)
 }
 
 fn validate_source_bundle(contract: &Contract, source_root: &Path) -> LocalBuildResult<()> {
@@ -884,6 +1269,8 @@ fn validate_manifest_plan(
 struct BuildWorkspace {
     root: PathBuf,
     download: PathBuf,
+    builder: PathBuf,
+    headers: PathBuf,
     source: PathBuf,
     output_a: PathBuf,
     output_b: PathBuf,
@@ -936,10 +1323,12 @@ impl BuildWorkspace {
                     // safely recognizable.
                     write_workspace_receipt(&root, purge_identity)?;
                     let download = root.join("download");
+                    let builder = root.join("builder");
+                    let headers = root.join("headers");
                     let source = root.join("source");
                     let output_a = root.join("output-a");
                     let output_b = root.join("output-b");
-                    for path in [&download, &source, &output_a, &output_b] {
+                    for path in [&download, &builder, &headers, &source, &output_a, &output_b] {
                         DirBuilder::new()
                             .mode(0o700)
                             .create(path)
@@ -949,6 +1338,8 @@ impl BuildWorkspace {
                     return Ok(Self {
                         root,
                         download,
+                        builder,
+                        headers,
                         source,
                         output_a,
                         output_b,
@@ -1021,6 +1412,13 @@ pub struct OciBuildExecutor {
     podman: PathBuf,
     find: PathBuf,
     user: BuildUser,
+}
+
+struct OciCompilePass<'a> {
+    oci_root: &'a Path,
+    headers: &'a SteamOsHeadersReceipt,
+    stream_path: &'a Path,
+    output_directory: &'a Path,
 }
 
 struct UserStorageInitialization {
@@ -1175,92 +1573,105 @@ impl OciBuildExecutor {
         command
     }
 
-    fn build_image(
+    fn load_builder(
         &self,
         request: &BuildRequest<'_>,
         oci_root: &Path,
         diagnostic: &mut dyn FnMut(String),
-    ) -> LocalBuildResult<String> {
-        let target = request.target;
-        let image_tag = format!("localhost/ds5bridge-kernel-builder:{}", target.id);
-        let context = request.source_root.join("tools/kernel-builder");
-        let (headers_mode, repository_suffix) = match &target.input {
-            ResolvedHeadersInput::SteamOsArchive { repository_suffix } => {
-                ("steamos_archive", repository_suffix.as_str())
-            }
-            ResolvedHeadersInput::Installed { .. } => ("installed", "none"),
-        };
+    ) -> LocalBuildResult<()> {
         let mut command = self.command(oci_root);
         command
-            .arg("build")
-            .arg("--pull=always")
-            .arg("--file")
-            .arg(context.join("Containerfile"))
-            .arg("--build-arg")
-            .arg(format!("BASE_IMAGE={}", target.builder.base_image))
-            .arg("--build-arg")
-            .arg(format!(
-                "HOLO_KEYRING_URL={}",
-                target.builder.holo_keyring_url
-            ))
-            .arg("--build-arg")
-            .arg(format!(
-                "HOLO_KEYRING_SHA256={}",
-                target.builder.holo_keyring_sha256
-            ))
-            .arg("--build-arg")
-            .arg(format!("HEADERS_MODE={headers_mode}"))
-            .arg("--build-arg")
-            .arg(format!("REPOSITORY_SUFFIX={repository_suffix}"))
-            .arg("--build-arg")
-            .arg(format!("HEADERS_PACKAGE={}", target.headers.package))
-            .arg("--build-arg")
-            .arg(format!("HEADERS_VERSION={}", target.headers.version))
-            .arg("--build-arg")
-            .arg(format!("KERNEL_RELEASE={}", target.kernel.release))
-            .arg("--label")
-            .arg(format!("org.ds5bridge.kernel-target={}", target.id))
-            .arg("--label")
-            .arg(format!(
-                "org.ds5bridge.target-lock-sha256={}",
-                target.lock_sha256
-            ))
-            .arg("--label")
-            .arg(format!(
-                "org.ds5bridge.builder-context-sha256={}",
-                target.builder.context_sha256
-            ))
-            .arg("--tag")
-            .arg(&image_tag)
-            .arg(&context)
+            .arg("load")
+            .arg("--input")
+            .arg(request.builder_archive)
             .stdout(Stdio::piped());
         run_bounded_with_diagnostic(
             &mut command,
-            "builder-image",
+            "builder-load",
             BUILD_IMAGE_TIMEOUT,
             diagnostic,
-        )?;
-        Ok(image_tag)
+        )
     }
 
-    fn compile_once(
+    fn fetch_steamos_headers(
         &self,
         request: &BuildRequest<'_>,
         oci_root: &Path,
-        image: &str,
         stream_path: &Path,
-        output_directory: &Path,
         diagnostic: &mut dyn FnMut(String),
-    ) -> LocalBuildResult<()> {
+    ) -> LocalBuildResult<SteamOsHeadersReceipt> {
+        let ResolvedHeadersInput::SteamOsArchive { repository_suffix } = &request.target.input
+        else {
+            return Err(LocalBuildError::UnsupportedProvider);
+        };
         let stream = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(stream_path)
             .map_err(|source| io_error(stream_path, source))?;
+        let mut command = self.command(oci_root);
+        command
+            .arg("run")
+            .arg("--rm")
+            .arg("--read-only")
+            .arg("--cap-drop=all")
+            .arg("--security-opt=no-new-privileges")
+            .arg("--security-opt=label=disable")
+            .arg("--pids-limit=1024")
+            .arg("--memory=3g")
+            .arg("--tmpfs")
+            .arg("/tmp:rw,nosuid,nodev,noexec,mode=1777,size=2g")
+            .arg("--userns=keep-id")
+            .arg("--user")
+            .arg(format!("{}:{}", self.user.uid, self.user.gid))
+            .arg("--entrypoint")
+            .arg("/usr/local/bin/ds5bridge-steamos-headers")
+            .arg("--env")
+            .arg(format!("REPOSITORY_SUFFIX={repository_suffix}"))
+            .arg("--env")
+            .arg(format!(
+                "HEADERS_PACKAGE={}",
+                request.target.headers.package
+            ))
+            .arg("--env")
+            .arg(format!(
+                "HEADERS_VERSION={}",
+                request.target.headers.version
+            ))
+            .arg("--env")
+            .arg(format!("KERNEL_RELEASE={}", request.target.kernel.release))
+            .arg(&request.target.builder.image)
+            .stdout(Stdio::from(stream));
+        run_bounded_with_diagnostic(
+            &mut command,
+            "steamos-headers",
+            BUILD_IMAGE_TIMEOUT,
+            diagnostic,
+        )?;
+        File::open(stream_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| io_error(stream_path, source))?;
+        let receipt = extract_headers_stream(stream_path, request.headers_root, request.target)?;
+        make_source_read_only(request.headers_root)?;
+        Ok(receipt)
+    }
+
+    fn compile_once(
+        &self,
+        request: &BuildRequest<'_>,
+        pass: OciCompilePass<'_>,
+        diagnostic: &mut dyn FnMut(String),
+    ) -> LocalBuildResult<()> {
+        let stream = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(pass.stream_path)
+            .map_err(|source| io_error(pass.stream_path, source))?;
         let target = request.target;
         let source_volume = format!("{}:/src:ro", request.source_root.display());
-        let mut command = self.command(oci_root);
+        let mut command = self.command(pass.oci_root);
         command
             .arg("run")
             .arg("--rm")
@@ -1293,10 +1704,7 @@ impl OciBuildExecutor {
             .arg("--env")
             .arg(format!("HEADERS_VERSION={}", target.headers.version))
             .arg("--env")
-            .arg(format!(
-                "HEADERS_SHA256={}",
-                target.headers.sha256.as_deref().unwrap_or_default()
-            ))
+            .arg(format!("HEADERS_SHA256={}", pass.headers.sha256))
             .arg("--env")
             .arg(format!("TARGET_ARCHITECTURE={}", target.architecture))
             .arg("--env")
@@ -1323,24 +1731,19 @@ impl OciBuildExecutor {
             .arg("DS5BRIDGE_ARTIFACT_STREAM=true")
             .arg("--env")
             .arg("MODULE_SIGNING=disabled");
-        if let ResolvedHeadersInput::Installed { path } = &target.input {
-            let (host_root, container_root) = installed_headers_mount(path)?;
-            command
-                .arg("--volume")
-                .arg(format!(
-                    "{}:{}:ro",
-                    host_root.display(),
-                    container_root.display()
-                ))
-                .arg("--env")
-                .arg(format!("KERNEL_TREE={}", path.display()));
-        }
-        command.arg(image).stdout(Stdio::from(stream));
+        command
+            .arg("--volume")
+            .arg(format!("{}:/headers:ro", request.headers_root.display()))
+            .arg("--env")
+            .arg("HEADERS_ARCHIVE=/headers/ds5bridge-steamos-headers.pkg.tar.zst");
+        command
+            .arg(&request.target.builder.image)
+            .stdout(Stdio::from(stream));
         run_bounded_with_diagnostic(&mut command, "offline-compile", COMPILE_TIMEOUT, diagnostic)?;
-        File::open(stream_path)
+        File::open(pass.stream_path)
             .and_then(|file| file.sync_all())
-            .map_err(|source| io_error(stream_path, source))?;
-        extract_artifact_stream(stream_path, output_directory)
+            .map_err(|source| io_error(pass.stream_path, source))?;
+        extract_artifact_stream(pass.stream_path, pass.output_directory)
     }
 
     fn prepare_user_storage(
@@ -1348,6 +1751,12 @@ impl OciBuildExecutor {
         request: &BuildRequest<'_>,
     ) -> LocalBuildResult<PreparedUserStorage> {
         make_source_read_only(request.source_root)?;
+        let builder_parent = request
+            .builder_archive
+            .parent()
+            .filter(|parent| parent.parent() == Some(request.workspace_root))
+            .ok_or_else(|| LocalBuildError::UnsafeDirectory(request.builder_archive.to_owned()))?;
+        make_source_read_only(builder_parent)?;
         let source_parent = request
             .source_root
             .parent()
@@ -1444,24 +1853,35 @@ impl BuildExecutor for OciBuildExecutor {
         progress(LocalBuildProgress::PreparingContainer);
         let storage = self.prepare_user_storage(request)?;
         let result = (|| {
-            progress(LocalBuildProgress::BuildingImage);
-            let image = self.build_image(request, &storage.root, diagnostic)?;
+            progress(LocalBuildProgress::LoadingBuilder);
+            self.load_builder(request, &storage.root, diagnostic)?;
+            progress(LocalBuildProgress::DownloadingHeaders);
+            let headers = self.fetch_steamos_headers(
+                request,
+                &storage.root,
+                &request.workspace_root.join("headers.tar"),
+                diagnostic,
+            )?;
             progress(LocalBuildProgress::CompilingFirst);
             self.compile_once(
                 request,
-                &storage.root,
-                &image,
-                &request.workspace_root.join("artifact-a.tar"),
-                request.output_a,
+                OciCompilePass {
+                    oci_root: &storage.root,
+                    headers: &headers,
+                    stream_path: &request.workspace_root.join("artifact-a.tar"),
+                    output_directory: request.output_a,
+                },
                 diagnostic,
             )?;
             progress(LocalBuildProgress::CompilingSecond);
             self.compile_once(
                 request,
-                &storage.root,
-                &image,
-                &request.workspace_root.join("artifact-b.tar"),
-                request.output_b,
+                OciCompilePass {
+                    oci_root: &storage.root,
+                    headers: &headers,
+                    stream_path: &request.workspace_root.join("artifact-b.tar"),
+                    output_directory: request.output_b,
+                },
                 diagnostic,
             )
         })();
@@ -1907,13 +2327,14 @@ pub fn validate_plan(contract: &Contract, plan: &LocalBuildPlan) -> LocalBuildRe
     if plan.builders.is_empty() {
         return Err(LocalBuildError::InvalidPlan("builders"));
     }
-    let mut architectures = BTreeSet::new();
+    let mut builders = BTreeSet::new();
     for builder in &plan.builders {
         validate_builder(builder)?;
-        if !architectures.insert(builder.architecture.as_str()) {
-            return Err(LocalBuildError::DuplicateBuilder(
-                builder.architecture.clone(),
-            ));
+        if !builders.insert((builder.provider.as_str(), builder.architecture.as_str())) {
+            return Err(LocalBuildError::DuplicateBuilder(format!(
+                "{}-{}",
+                builder.provider, builder.architecture
+            )));
         }
     }
     Ok(())
@@ -1923,11 +2344,16 @@ pub fn resolve_target(
     verified: &VerifiedLocalBuildPlan,
     platform: &HostPlatform,
 ) -> LocalBuildResult<ResolvedLocalBuildTarget> {
+    if platform.provider != Provider::SteamOs {
+        return Err(LocalBuildError::UnsupportedProvider);
+    }
     let builder = verified
         .plan
         .builders
         .iter()
-        .find(|builder| builder.architecture == platform.target.architecture)
+        .find(|builder| {
+            builder.provider == "steamos" && builder.architecture == platform.target.architecture
+        })
         .cloned()
         .ok_or_else(|| LocalBuildError::NoBuilder(platform.target.architecture.clone()))?;
     let release = platform.target.kernel_release.clone();
@@ -2008,13 +2434,28 @@ pub fn resolve_target(
 }
 
 fn validate_builder(builder: &LocalBuildBuilderPlan) -> LocalBuildResult<()> {
-    if !matches!(builder.architecture.as_str(), "x86_64" | "aarch64")
+    if builder.provider != "steamos"
+        || builder.architecture != "x86_64"
+        || builder.release_tag.len() > 256
+        || !safe_name(&builder.release_tag)
+        || !builder
+            .release_tag
+            .starts_with("kernel-local-build-builder-")
+        || builder.archive.file != "ds5bridge-steamos-builder-x86_64.oci.tar.zst"
+        || builder.archive.format != "oci-archive.zst"
+        || builder.archive.size == 0
+        || builder.archive.size > MAX_BUILDER_ARCHIVE_SIZE
+        || !lower_hex(&builder.archive.sha256, 64)
+        || builder.archive.uncompressed_size == 0
+        || builder.archive.uncompressed_size > MAX_BUILDER_UNCOMPRESSED_SIZE
+        || !lower_hex(&builder.archive.uncompressed_sha256, 64)
         || !lower_hex(&builder.holo_keyring_sha256, 64)
         || !lower_hex(&builder.context_sha256, 64)
     {
         return Err(LocalBuildError::InvalidPlan("builders"));
     }
     validate_builder_image(&builder.base_image)?;
+    validate_runtime_builder_image(&builder.image, &builder.context_sha256)?;
     validate_keyring_url(&builder.holo_keyring_url)?;
     Ok(())
 }
@@ -2235,6 +2676,10 @@ fn resolved_target_sha256(
         ),
         ("input_kind", input_kind),
         ("input_value", input_value),
+        ("builder_provider", builder.provider.as_str()),
+        ("builder_release", builder.release_tag.as_str()),
+        ("builder_image", builder.image.as_str()),
+        ("builder_archive", builder.archive.sha256.as_str()),
         ("base_image", builder.base_image.as_str()),
         ("builder_context", builder.context_sha256.as_str()),
     ] {
@@ -2257,6 +2702,17 @@ fn validate_builder_image(value: &str) -> LocalBuildResult<()> {
         || !lower_hex(digest, 64)
     {
         return Err(LocalBuildError::InvalidPlan("targets.builder.base_image"));
+    }
+    Ok(())
+}
+
+fn validate_runtime_builder_image(value: &str, context_sha256: &str) -> LocalBuildResult<()> {
+    let expected = format!(
+        "localhost/ds5bridge-steamos-builder:{}",
+        &context_sha256[..16]
+    );
+    if value != expected {
+        return Err(LocalBuildError::InvalidPlan("builders.image"));
     }
     Ok(())
 }
@@ -2302,6 +2758,7 @@ pub fn extract_source_archive(
         "kernel/bundle.json",
         "tools/kernel-builder/Containerfile",
         "tools/kernel-builder/build-module.sh",
+        "tools/kernel-builder/fetch-steamos-headers.sh",
         "tools/kernel-builder/pacman.conf",
     ] {
         let path = source_root.join(relative);
@@ -2320,6 +2777,42 @@ pub(crate) fn extract_artifact_stream(
     require_private_empty_directory(output_directory)?;
     let file = File::open(archive_path).map_err(|source| io_error(archive_path, source))?;
     extract_tar(file, output_directory, &TarPolicy::artifacts())
+}
+
+fn extract_headers_stream(
+    archive_path: &Path,
+    output_directory: &Path,
+    target: &ResolvedLocalBuildTarget,
+) -> LocalBuildResult<SteamOsHeadersReceipt> {
+    require_private_file_at_most(archive_path, MAX_HEADERS_STREAM_SIZE)?;
+    require_private_empty_directory(output_directory)?;
+    let file = File::open(archive_path).map_err(|source| io_error(archive_path, source))?;
+    extract_tar(file, output_directory, &TarPolicy::headers())?;
+    let receipt_path = output_directory.join("headers.json");
+    let receipt_bytes =
+        fs::read(&receipt_path).map_err(|source| io_error(&receipt_path, source))?;
+    if receipt_bytes.is_empty() || receipt_bytes.len() as u64 > 1024 * 1024 {
+        return Err(LocalBuildError::UnsafeArchive(receipt_path));
+    }
+    let receipt: SteamOsHeadersReceipt = serde_json::from_slice(&receipt_bytes)?;
+    if receipt.schema != 1
+        || receipt.package != target.headers.package
+        || receipt.version != target.headers.version
+        || receipt.kernel_release != target.kernel.release
+        || receipt.archive != "ds5bridge-steamos-headers.pkg.tar.zst"
+        || receipt.size == 0
+        || receipt.size > MAX_HEADERS_ARCHIVE_SIZE
+        || !lower_hex(&receipt.sha256, 64)
+    {
+        return Err(LocalBuildError::InvalidPlan("steamos_headers_receipt"));
+    }
+    let headers_archive = output_directory.join(&receipt.archive);
+    crate::verify_artifact(
+        File::open(&headers_archive).map_err(|source| io_error(&headers_archive, source))?,
+        receipt.size,
+        &receipt.sha256,
+    )?;
+    Ok(receipt)
 }
 
 struct TarPolicy<'a> {
@@ -2358,6 +2851,20 @@ impl<'a> TarPolicy<'a> {
             max_entries: 6,
             max_entry_size: MAX_SOURCE_ENTRY_SIZE,
             max_total_size: MAX_SOURCE_UNPACKED_SIZE,
+        }
+    }
+
+    fn headers() -> Self {
+        Self {
+            root: None,
+            pax_revision: None,
+            allowed_files: Some(BTreeSet::from([
+                "ds5bridge-steamos-headers.pkg.tar.zst",
+                "headers.json",
+            ])),
+            max_entries: 2,
+            max_entry_size: MAX_HEADERS_ARCHIVE_SIZE,
+            max_total_size: MAX_HEADERS_STREAM_SIZE,
         }
     }
 }
@@ -2739,7 +3246,18 @@ mod tests {
     use std::process::Command;
     use std::rc::Rc;
 
+    fn fake_builder_archive() -> (Vec<u8>, Vec<u8>) {
+        let uncompressed = b"fake-oci-builder".to_vec();
+        let mut compressed = Vec::new();
+        let mut encoder = zstd::stream::write::Encoder::new(&mut compressed, 1).unwrap();
+        encoder.write_all(&uncompressed).unwrap();
+        encoder.finish().unwrap();
+        (compressed, uncompressed)
+    }
+
     fn plan(contract: &Contract, archive: &Path, revision: &str) -> LocalBuildPlan {
+        let (builder_archive, builder_uncompressed) = fake_builder_archive();
+        let context_sha256 = "e".repeat(64);
         LocalBuildPlan {
             schema: LOCAL_BUILD_PLAN_SCHEMA,
             repository: contract.release.repository.clone(),
@@ -2756,12 +3274,27 @@ mod tests {
                 },
             },
             builders: vec![LocalBuildBuilderPlan {
+                provider: "steamos".into(),
                 architecture: "x86_64".into(),
+                release_tag: "kernel-local-build-builder-test".into(),
+                image: format!(
+                    "localhost/ds5bridge-steamos-builder:{}",
+                    &context_sha256[..16]
+                ),
+                archive: LocalBuildBuilderArchive {
+                    file: "ds5bridge-steamos-builder-x86_64.oci.tar.zst".into(),
+                    format: "oci-archive.zst".into(),
+                    size: builder_archive.len() as u64,
+                    sha256: crate::sha256_hex(Cursor::new(&builder_archive)).unwrap(),
+                    uncompressed_size: builder_uncompressed.len() as u64,
+                    uncompressed_sha256: crate::sha256_hex(Cursor::new(&builder_uncompressed))
+                        .unwrap(),
+                },
                 base_image: format!("docker.io/library/archlinux@sha256:{}", "c".repeat(64)),
                 holo_keyring_url:
                     "https://steamdeck-packages.steamos.cloud/test/keyring.pkg.tar.zst".into(),
                 holo_keyring_sha256: "d".repeat(64),
-                context_sha256: "e".repeat(64),
+                context_sha256,
             }],
         }
     }
@@ -2840,6 +3373,10 @@ mod tests {
             ("kernel/bundle.json", bundle_json),
             ("tools/kernel-builder/Containerfile", "FROM scratch\n"),
             ("tools/kernel-builder/build-module.sh", "#!/bin/sh\n"),
+            (
+                "tools/kernel-builder/fetch-steamos-headers.sh",
+                "#!/bin/sh\n",
+            ),
             ("tools/kernel-builder/pacman.conf", "[options]\n"),
         ];
         for (relative, contents) in files {
@@ -2889,7 +3426,12 @@ mod tests {
         encoder.finish().unwrap();
         fs::set_permissions(&archive_path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut value = plan(contract, &archive_path, revision.trim());
-        value.builders[0].context_sha256 = builder_context_sha256(&repository).unwrap();
+        let context_sha256 = builder_context_sha256(&repository).unwrap();
+        value.builders[0].context_sha256 = context_sha256.clone();
+        value.builders[0].image = format!(
+            "localhost/ds5bridge-steamos-builder:{}",
+            &context_sha256[..16]
+        );
         (value, fs::read(archive_path).unwrap())
     }
 
@@ -2897,6 +3439,7 @@ mod tests {
     struct FakeSource {
         plan: VerifiedLocalBuildPlan,
         archive: Vec<u8>,
+        builder_fetches: Option<Rc<Cell<u32>>>,
     }
 
     impl LocalBuildSource for FakeSource {
@@ -2923,6 +3466,33 @@ mod tests {
                 path,
                 size: self.archive.len() as u64,
                 sha256: plan.plan.source.archive.sha256.clone(),
+            })
+        }
+
+        fn fetch_builder(
+            &self,
+            _plan: &VerifiedLocalBuildPlan,
+            builder: &LocalBuildBuilderPlan,
+            output_directory: &Path,
+        ) -> Result<DownloadedArtifact, FetchError> {
+            if let Some(fetches) = &self.builder_fetches {
+                fetches.set(fetches.get() + 1);
+            }
+            let (payload, _) = fake_builder_archive();
+            let path = output_directory.join(&builder.archive.file);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(&payload).unwrap();
+            file.sync_all().unwrap();
+            Ok(DownloadedArtifact {
+                name: builder.archive.file.clone(),
+                path,
+                size: payload.len() as u64,
+                sha256: builder.archive.sha256.clone(),
             })
         }
     }
@@ -3396,6 +3966,7 @@ mod tests {
             "kernel/targets/targets.json",
             "tools/kernel-builder/Containerfile",
             "tools/kernel-builder/build-module.sh",
+            "tools/kernel-builder/fetch-steamos-headers.sh",
             "tools/kernel-builder/pacman.conf",
         ] {
             let path = repository.join(relative);
@@ -3547,6 +4118,7 @@ mod tests {
                 signing_key_id: Some("release-2026-07".into()),
             },
             archive,
+            builder_fetches: None,
         };
         let calls = Rc::new(Cell::new(0));
         let mut executor = FakeExecutor {
@@ -3639,6 +4211,7 @@ mod tests {
                 signing_key_id: Some("release-2026-07".into()),
             },
             archive,
+            builder_fetches: None,
         };
         let calls = Rc::new(Cell::new(0));
         let mut executor = FakeExecutor {
@@ -3671,6 +4244,50 @@ mod tests {
         assert_eq!(selected.manifest_sha256, cached.bundle.manifest_sha256);
         assert!(!paths.work_root.exists());
         assert!(!paths.work_root.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn verified_steamos_builder_is_downloaded_once_and_reused_by_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let contract = Contract::embedded().unwrap();
+        let (plan, archive) = source_package(root.path(), &contract);
+        let builder_sha256 = plan.builders[0].archive.sha256.clone();
+        let platform = steamos_platform("6.16.12-test");
+        let fetches = Rc::new(Cell::new(0));
+        let source = FakeSource {
+            plan: VerifiedLocalBuildPlan {
+                plan,
+                sha256: "f".repeat(64),
+                signing_key_id: Some("release-2026-07".into()),
+            },
+            archive,
+            builder_fetches: Some(Rc::clone(&fetches)),
+        };
+        let paths = LocalBuildPaths::new(
+            AcquisitionPaths::new(
+                root.path().join("state/state.json"),
+                root.path().join("cache"),
+                root.path().join("downloads"),
+            ),
+            root.path().join("ds5bridge/kernel-builds"),
+        )
+        .with_minimum_free_bytes(0);
+
+        for _ in 0..2 {
+            let mut executor = FakeExecutor {
+                stage: 8,
+                change_second: false,
+                calls: Rc::new(Cell::new(0)),
+            };
+            install_local_build_with(&source, &mut executor, &contract, &platform, &paths).unwrap();
+        }
+
+        assert_eq!(fetches.get(), 1);
+        let entry = paths.builder_cache_root.join(builder_sha256);
+        assert!(entry.join("receipt.json").is_file());
+        assert!(entry
+            .join("ds5bridge-steamos-builder-x86_64.oci.tar.zst")
+            .is_file());
     }
 
     #[test]
@@ -3749,6 +4366,7 @@ mod tests {
                     signing_key_id: Some("release-2026-07".into()),
                 },
                 archive,
+                builder_fetches: None,
             };
             let mut executor = FakeExecutor {
                 stage,

@@ -188,6 +188,36 @@ impl ReleaseFetcher {
         Ok(downloaded)
     }
 
+    pub fn fetch_local_build_builder(
+        &self,
+        verified: &local_build::VerifiedLocalBuildPlan,
+        builder: &local_build::LocalBuildBuilderPlan,
+        output_directory: &Path,
+    ) -> FetchResult<DownloadedArtifact> {
+        local_build::validate_plan(&self.contract, &verified.plan)?;
+        if !verified
+            .plan
+            .builders
+            .iter()
+            .any(|candidate| candidate == builder)
+        {
+            return Err(local_build::LocalBuildError::InvalidPlan("builders.selection").into());
+        }
+        require_private_empty_directory(output_directory)?;
+        let url = self.asset_url(Some(&builder.release_tag), &builder.archive.file)?;
+        let downloaded = self.client.download_exact_asset(
+            &url,
+            &builder.archive.file,
+            builder.archive.size,
+            &builder.archive.sha256,
+            output_directory,
+            local_build::MAX_BUILDER_ARCHIVE_SIZE,
+            ARTIFACT_TIMEOUT,
+        )?;
+        sync_directory(output_directory)?;
+        Ok(downloaded)
+    }
+
     pub fn fetch_validated_manifest(
         &self,
         selected: &IndexArtifact,

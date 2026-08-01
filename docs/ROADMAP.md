@@ -22,10 +22,11 @@ backend. It does not list abandoned fallback implementations.
   Default publication is checksum-bound and does not require Minisign; strict
   publication retains the protected `release-2026-07` key. The stable index is
   deliberately empty.
-- Schema-2 local-build source binds clean source plus one reviewed rootless
-  Podman builder per architecture and derives the complete target from the
-  running kernel instead of pre-registering kernel versions. The public source
-  still reports product Stage 7, below the userspace Stage 8 gate.
+- The schema-3 local-build plan separates clean source from an independently
+  released, SHA-256-bound prebuilt SteamOS builder. The user machine only runs
+  `podman load`, then acquires exact Valve headers for the running kernel; it
+  does not assemble a toolchain image. The public source still reports product
+  Stage 7, below the userspace Stage 8 gate.
 - Decky, deb, RPM and Arch Preview assets are released with checksums and GitHub
   provenance. Packages and ZIPs contain no kernel module.
 - Ordinary packages build reproducibly and share one exact payload. They have
@@ -43,7 +44,7 @@ backend. It does not list abandoned fallback implementations.
 2. Confirm no request UAF/leak, lockup, Oops or stale USB/audio object.
 3. Complete the Stage 8 product gates instead of changing the stage number by
    assertion.
-4. Publish an immutable schema-2 source plan and/or candidate for the same
+4. Publish an immutable schema-3 source plan and/or candidate for the same
    qualified revision, always with `SHA256SUMS` and optionally with strict
    Minisign metadata.
 5. Promote the exact architecture + full kernel release into a newer

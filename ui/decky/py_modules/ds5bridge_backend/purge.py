@@ -45,6 +45,10 @@ MAX_BUILD_ARCHIVE_SIZE = 64 * 1024 * 1024
 MAX_BUILD_ENTRY_SIZE = 32 * 1024 * 1024
 MAX_BUILD_TREE_SIZE = 256 * 1024 * 1024
 MAX_BUILD_ENTRIES = 16 * 1024
+MAX_BUILDER_ARCHIVE_SIZE = 2 * 1024 * 1024 * 1024
+MAX_BUILDER_UNCOMPRESSED_SIZE = 4 * 1024 * 1024 * 1024
+MAX_HEADERS_ARCHIVE_SIZE = 1024 * 1024 * 1024
+MAX_HEADERS_STREAM_SIZE = MAX_HEADERS_ARCHIVE_SIZE + 1024 * 1024
 
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
@@ -454,6 +458,39 @@ class _Planner:
             if record:
                 self.files.append(_node(path, metadata, "file"))
             return bytes(contents), metadata
+        finally:
+            os.close(descriptor)
+
+    def regular_metadata(
+        self,
+        path: Path,
+        *,
+        owner: int | None = None,
+        modes: set[int] | None = None,
+        maximum: int | None = None,
+        exact_size: int | None = None,
+    ) -> os.stat_result:
+        expected_owner = self.owner if owner is None else owner
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as error:
+            raise PurgeError(f"cannot open {path}: {error}") from error
+        try:
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != expected_owner
+                or metadata.st_nlink != 1
+                or metadata.st_mode & 0o6000
+                or metadata.st_mode & 0o022
+                or (modes is not None and _mode(metadata) not in modes)
+                or (maximum is not None and metadata.st_size > maximum)
+                or (exact_size is not None and metadata.st_size != exact_size)
+            ):
+                raise PurgeError(f"unsafe file metadata at {path}")
+            self.files.append(_node(path, metadata, "file"))
+            return metadata
         finally:
             os.close(descriptor)
 
@@ -1028,11 +1065,14 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
     allowed = {
         "workspace.json",
         "download",
+        "builder",
+        "headers",
         "source",
         "output-a",
         "output-b",
         "artifact-a.tar",
         "artifact-b.tar",
+        "headers.tar",
         "oci-user",
     }
     required = {"workspace.json"}
@@ -1066,6 +1106,32 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
             planner.regular(path, modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
         planner.add_directory(entries["download"], download_metadata)
 
+    if "builder" in entries:
+        builder_metadata = planner.directory(entries["builder"], modes={0o700, 0o555})
+        builder_entries = planner.entries(entries["builder"])
+        allowed_builder = {
+            "ds5bridge-steamos-builder-x86_64.oci.tar.zst": MAX_BUILDER_ARCHIVE_SIZE,
+            "builder.oci.tar": MAX_BUILDER_UNCOMPRESSED_SIZE,
+        }
+        if not set(builder_entries).issubset(allowed_builder):
+            raise PurgeError(f"local-build builder has an unexpected file at {directory}")
+        for name, path in builder_entries.items():
+            planner.regular(path, modes={0o600, 0o444}, maximum=allowed_builder[name])
+        planner.add_directory(entries["builder"], builder_metadata)
+
+    if "headers" in entries:
+        headers_metadata = planner.directory(entries["headers"], modes={0o700, 0o555})
+        headers_entries = planner.entries(entries["headers"])
+        allowed_headers = {
+            "ds5bridge-steamos-headers.pkg.tar.zst": MAX_HEADERS_ARCHIVE_SIZE,
+            "headers.json": MAX_JSON_SIZE,
+        }
+        if not set(headers_entries).issubset(allowed_headers):
+            raise PurgeError(f"local-build headers have an unexpected file at {directory}")
+        for name, path in headers_entries.items():
+            planner.regular(path, modes={0o600, 0o444}, maximum=allowed_headers[name])
+        planner.add_directory(entries["headers"], headers_metadata)
+
     if "source" in entries:
         source_metadata = planner.directory(entries["source"], modes={0o700, 0o555})
         _walk_root_owned_build_tree(planner, entries["source"])
@@ -1076,6 +1142,8 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
     for name in ("artifact-a.tar", "artifact-b.tar"):
         if name in entries:
             planner.regular(entries[name], modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
+    if "headers.tar" in entries:
+        planner.regular(entries["headers.tar"], modes={0o600}, maximum=MAX_HEADERS_STREAM_SIZE)
 
     if "oci-user" in entries:
         uid = int(receipt["build_uid"])
@@ -1113,7 +1181,9 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
 def _validate_kernel(planner: _Planner, directory: Path) -> None:
     metadata = planner.directory(directory, modes={0o700, 0o711, 0o755})
     entries = planner.entries(directory)
-    if not set(entries).issubset({"state", "cache", "downloads", "builds"}):
+    if not set(entries).issubset(
+        {"state", "cache", "downloads", "builds", "build-inputs"}
+    ):
         raise PurgeError(f"kernel state has an unexpected entry at {directory}")
 
     if "state" in entries:
@@ -1147,10 +1217,78 @@ def _validate_kernel(planner: _Planner, directory: Path) -> None:
         _validate_downloads(planner, entries["downloads"])
         planner.categories.add("kernel_downloads")
 
+    if "build-inputs" in entries:
+        _validate_builder_cache(planner, entries["build-inputs"])
+        planner.categories.add("kernel_builder_cache")
+
     if "builds" in entries:
         _validate_build_root(planner, entries["builds"])
         planner.categories.add("kernel_builds")
 
+    planner.add_directory(directory, metadata)
+
+
+def _validate_builder_cache(planner: _Planner, directory: Path) -> None:
+    metadata = planner.directory(directory, modes={0o700})
+    for digest, entry in sorted(planner.entries(directory).items()):
+        if HEX64_RE.fullmatch(digest) is None:
+            raise PurgeError(f"unexpected local-build builder cache entry {entry}")
+        entry_metadata = planner.directory(entry, modes={0o700})
+        files = planner.entries(entry)
+        allowed = {
+            "receipt.json",
+            "ds5bridge-steamos-builder-x86_64.oci.tar.zst",
+        }
+        if not set(files).issubset(allowed) or (
+            "ds5bridge-steamos-builder-x86_64.oci.tar.zst" in files
+            and "receipt.json" not in files
+        ):
+            raise PurgeError(f"invalid local-build builder cache layout at {entry}")
+        if "receipt.json" in files:
+            receipt_bytes, _ = planner.regular(
+                files["receipt.json"], modes={0o600, 0o400}, maximum=MAX_JSON_SIZE
+            )
+            receipt = _require_keys(
+                _json_without_duplicates(receipt_bytes, "builder cache receipt"),
+                {
+                    "schema",
+                    "kind",
+                    "provider",
+                    "architecture",
+                    "file",
+                    "size",
+                    "sha256",
+                    "uncompressed_size",
+                    "uncompressed_sha256",
+                },
+                "builder cache receipt",
+            )
+            if (
+                not _is_int(receipt["schema"])
+                or receipt["schema"] != 1
+                or receipt["kind"] != "ds5bridge_steamos_builder"
+                or receipt["provider"] != "steamos"
+                or receipt["architecture"] != "x86_64"
+                or receipt["file"] != "ds5bridge-steamos-builder-x86_64.oci.tar.zst"
+                or not _is_int(receipt["size"])
+                or not 1 <= receipt["size"] <= MAX_BUILDER_ARCHIVE_SIZE
+                or receipt["sha256"] != digest
+                or not _is_int(receipt["uncompressed_size"])
+                or not 1
+                <= receipt["uncompressed_size"]
+                <= MAX_BUILDER_UNCOMPRESSED_SIZE
+                or not isinstance(receipt["uncompressed_sha256"], str)
+                or HEX64_RE.fullmatch(receipt["uncompressed_sha256"]) is None
+            ):
+                raise PurgeError(f"invalid local-build builder receipt at {entry}")
+            archive_name = "ds5bridge-steamos-builder-x86_64.oci.tar.zst"
+            if archive_name in files:
+                planner.regular_metadata(
+                    files[archive_name],
+                    modes={0o600, 0o400},
+                    exact_size=int(receipt["size"]),
+                )
+        planner.add_directory(entry, entry_metadata)
     planner.add_directory(directory, metadata)
 
 

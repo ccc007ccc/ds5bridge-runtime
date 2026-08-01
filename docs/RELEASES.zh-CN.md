@@ -35,11 +35,12 @@ Debian/Ubuntu、Fedora/RPM 或 Arch 宿主上做安装、运行或硬件测试�
    所有蓝牙设备都会断开；随后重新连接 DualSense。
 7. 用户态、模块和两个服务集成都真实就绪后才显示桥接控制；这些始终是独立动作。
 
-`v0.1.10` 是 Stage 7 本地构建修复版，不是稳定桥接发布。它保留 v0.1.9 的可见
-用户态更新状态，并修复 root systemd daemon 降权运行 rootless Podman 时，Buildah/
-crun 仍错误请求用户 systemd cgroup、导致工具链镜像第一个 `RUN` 以 `sd-bus`
-权限错误失败的问题。构建、两次编译和清理现在统一固定使用 `cgroupfs`；开发者模式与
-全部内核、ABI、hash、ELF、依赖、vermagic 和双构建检查均未放宽。
+`v0.1.11` 是 SteamOS Stage 7 一键本地构建候选版，不是稳定桥接发布。用户机器不再
+现场运行 `podman build` 或从 Docker Hub 组装工具链；插件下载并按 SHA-256 复用
+预制 SteamOS builder，`podman load` 后获取当前完整内核的精确 Valve headers，
+再断网双构建、比较并原子安装候选。任务新增 builder 下载/复用、加载和 headers
+下载阶段；离开页面后仍从 daemon 恢复。其他发行版接口保留但能力关闭。开发者模式与
+全部内核、ABI、hash、ELF、依赖、vermagic、双构建和 Stage 检查均未放宽。
 
 ## 普通 Linux 安装
 

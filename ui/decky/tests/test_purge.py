@@ -128,6 +128,31 @@ class PurgeTests(unittest.TestCase):
         private_directory(downloads)
         write_file(downloads / "ds5bridge_vhci.ko.zst", b"download")
 
+        builder_digest = "b" * 64
+        builder_cache_root = self.root / "kernel/build-inputs"
+        private_directory(builder_cache_root)
+        builder_cache = builder_cache_root / builder_digest
+        private_directory(builder_cache)
+        builder_archive = b"cached-builder"
+        write_file(
+            builder_cache / "ds5bridge-steamos-builder-x86_64.oci.tar.zst",
+            builder_archive,
+        )
+        write_json(
+            builder_cache / "receipt.json",
+            {
+                "schema": 1,
+                "kind": "ds5bridge_steamos_builder",
+                "provider": "steamos",
+                "architecture": "x86_64",
+                "file": "ds5bridge-steamos-builder-x86_64.oci.tar.zst",
+                "size": len(builder_archive),
+                "sha256": builder_digest,
+                "uncompressed_size": 32,
+                "uncompressed_sha256": "c" * 64,
+            },
+        )
+
         builds = self.root / "kernel/builds"
         private_directory(builds, 0o711)
         (self.root / "kernel").chmod(0o711)
@@ -142,7 +167,7 @@ class PurgeTests(unittest.TestCase):
                 "build_gid": os.getegid(),
             },
         )
-        for name in ("download", "source", "output-a", "output-b"):
+        for name in ("download", "builder", "headers", "source", "output-a", "output-b"):
             private_directory(workspace / name)
         write_file(
             workspace / "download/ds5bridge-kernel-source.tar.zst", b"source"
@@ -154,6 +179,17 @@ class PurgeTests(unittest.TestCase):
         )
         write_file(workspace / "output-a/SHA256SUMS", b"fixture\n")
         write_file(workspace / "artifact-a.tar", b"tar")
+        write_file(
+            workspace / "builder/ds5bridge-steamos-builder-x86_64.oci.tar.zst",
+            b"builder",
+        )
+        write_file(workspace / "builder/builder.oci.tar", b"oci")
+        write_file(
+            workspace / "headers/ds5bridge-steamos-headers.pkg.tar.zst",
+            b"headers",
+        )
+        write_json(workspace / "headers/headers.json", {"schema": 1})
+        write_file(workspace / "headers.tar", b"headers-stream")
         oci = workspace / "oci-user"
         private_directory(oci)
         private_directory(oci / "storage")
@@ -172,6 +208,7 @@ class PurgeTests(unittest.TestCase):
                 "kernel_state",
                 "kernel_cache",
                 "kernel_downloads",
+                "kernel_builder_cache",
                 "kernel_builds",
             },
         )

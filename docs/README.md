@@ -15,6 +15,7 @@ here, not in a second competing document.
 | [Installation](INSTALLATION.md) | Decky and ordinary Linux install, startup, remove and purge |
 | [SteamOS Decky UI](UI_DESIGN.md) | Page ownership, operation semantics, module lifecycle and progress |
 | [Development](DEVELOPMENT.md) | SteamOS-safe build, test and diagnostic workflow |
+| [SteamOS fast local build](STEAMOS_LOCAL_BUILD.md) | One-click builder, headers, cache and future-provider contract |
 | [Stage 7 SteamOS qualification](STAGE7_TESTING.zh-CN.md) | Step-by-step hardware test checklist and expected evidence (Chinese) |
 | [Releases](RELEASES.md) | Download names, checksums, provenance and release scope |
 | [Roadmap](ROADMAP.md) | Verified state and remaining acceptance gates |

@@ -19,9 +19,10 @@
 - 内核发布 metadata 具有显式 `disabled|required` 签名策略。默认发布只绑定
   checksum，不要求 Minisign；严格发布仍保留受保护的 `release-2026-07` key。
   稳定索引目前故意为空。
-- schema-2 本地构建源码绑定 clean source 和每个架构一套受审查 rootless
-  Podman builder，从当前运行内核派生完整目标，不再预登记内核版本。公开源码仍
-  声明产品 Stage 7，低于用户态 Stage 8 门槛。
+- schema-3 本地构建源码计划把 clean source 与独立发布、按 SHA-256 绑定的预制
+  SteamOS builder 分开；用户机器只 `podman load`，再为当前运行内核获取精确
+  Valve headers，不现场组装工具链。公开源码仍声明产品 Stage 7，低于用户态
+  Stage 8 门槛。
 - Decky、deb、RPM、Arch Preview 附件带 checksum 和 GitHub provenance，且不
   含内核模块。
 - 普通包可复现并共享同一 payload，但没有在 SteamOS 外安装或做硬件测试。
@@ -36,7 +37,7 @@
 1. 对 VHCI `0.10.2` 做精确目标 active-UAC teardown 压力测试。
 2. 确认没有 request UAF/leak、lockup、Oops 或残留 USB/音频对象。
 3. 真正完成 Stage 8 产品门槛，不能只改数字。
-4. 为同一个合格 revision 发布不可变 schema-2 源码 plan 和/或 candidate，始终
+4. 为同一个合格 revision 发布不可变 schema-3 源码 plan 和/或 candidate，始终
    附带 `SHA256SUMS`，严格 Minisign metadata 作为可选策略。
 5. 把精确架构 + 完整内核版本晋升到新的 checksum-bound 稳定索引；严格签名仍
    是可选策略。

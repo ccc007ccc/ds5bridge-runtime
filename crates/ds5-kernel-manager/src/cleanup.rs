@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rustix::fs::{open, Mode, OFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::artifact::{self, MAX_COMPRESSED_MODULE_SIZE, MAX_UNCOMPRESSED_MODULE_SIZE};
 use crate::rootless_path::{BuildTraversalGuard, TraversalError};
@@ -25,8 +25,13 @@ const MAX_JSON_SIZE: u64 = 1024 * 1024;
 const MAX_BUILD_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024;
 const MAX_BUILD_ENTRY_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_BUILD_TREE_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_BUILDER_ARCHIVE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_BUILDER_UNCOMPRESSED_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_HEADERS_ARCHIVE_SIZE: u64 = 1024 * 1024 * 1024;
+const MAX_HEADERS_STREAM_SIZE: u64 = MAX_HEADERS_ARCHIVE_SIZE + 1024 * 1024;
 const MAX_BUILD_ENTRIES: usize = 16 * 1024;
 const BUILD_WORKSPACE_SCHEMA: u32 = 1;
+const BUILDER_CACHE_SCHEMA: u32 = 1;
 const OCI_PRIVATE_DIRECTORIES: [&str; 5] = ["home", "runtime", "tmp", "storage", "runroot"];
 
 const BUILD_OUTPUT_FILES: [&str; 6] = [
@@ -114,6 +119,7 @@ pub enum CleanupProgress {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanupReport {
     pub cache_entries: usize,
+    pub builder_cache_entries: usize,
     pub download_workspaces: usize,
     pub build_workspaces: usize,
 }
@@ -259,6 +265,37 @@ impl<'a> Planner<'a> {
         }
         self.plan.files.push(node(path, &metadata, NodeKind::File));
         Ok(contents)
+    }
+
+    fn file_without_contents(
+        &mut self,
+        path: &Path,
+        modes: &[u32],
+        maximum: u64,
+    ) -> CleanupResult<fs::Metadata> {
+        let descriptor = open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|source| io_error(path, source.into()))?;
+        let file = File::from(descriptor);
+        let metadata = file.metadata().map_err(|source| io_error(path, source))?;
+        let mode = metadata.permissions().mode() & 0o7777;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != self.owner
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o6000 != 0
+            || metadata.mode() & 0o022 != 0
+            || !modes.contains(&mode)
+            || metadata.len() == 0
+            || metadata.len() > maximum
+        {
+            return Err(CleanupError::UnsafePath(path.to_owned()));
+        }
+        self.plan.files.push(node(path, &metadata, NodeKind::File));
+        Ok(metadata)
     }
 
     fn entries(&self, path: &Path) -> CleanupResult<Vec<(String, PathBuf)>> {
@@ -426,6 +463,69 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    fn validate_builder_cache(&mut self, root: &Path) -> CleanupResult<()> {
+        let metadata = self.directory(root, self.owner, &[0o700])?;
+        for (name, path) in self.entries(root)? {
+            if name.len() != 64
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(CleanupError::UnsafePath(path));
+            }
+            let entry_metadata = self.directory(&path, self.owner, &[0o700])?;
+            let entries = self.entries(&path)?;
+            let names: BTreeSet<_> = entries.iter().map(|(name, _)| name.as_str()).collect();
+            let allowed = BTreeSet::from([
+                "receipt.json",
+                "ds5bridge-steamos-builder-x86_64.oci.tar.zst",
+            ]);
+            if !names.is_subset(&allowed)
+                || (names.contains("ds5bridge-steamos-builder-x86_64.oci.tar.zst")
+                    && !names.contains("receipt.json"))
+            {
+                return Err(CleanupError::UnsafePath(path));
+            }
+            if names.contains("receipt.json") {
+                let receipt_path = path.join("receipt.json");
+                let receipt: BuilderCacheReceipt = serde_json::from_slice(&self.file(
+                    &receipt_path,
+                    &[0o600, 0o400],
+                    MAX_JSON_SIZE,
+                )?)?;
+                if receipt.schema != BUILDER_CACHE_SCHEMA
+                    || receipt.kind != "ds5bridge_steamos_builder"
+                    || receipt.provider != "steamos"
+                    || receipt.architecture != "x86_64"
+                    || receipt.file != "ds5bridge-steamos-builder-x86_64.oci.tar.zst"
+                    || receipt.sha256 != name
+                    || receipt.size == 0
+                    || receipt.size > MAX_BUILDER_ARCHIVE_SIZE
+                    || receipt.uncompressed_size == 0
+                    || receipt.uncompressed_size > MAX_BUILDER_UNCOMPRESSED_SIZE
+                    || !lower_hex_64(&receipt.uncompressed_sha256)
+                {
+                    return Err(CleanupError::UnsafePath(receipt_path));
+                }
+                if names.contains("ds5bridge-steamos-builder-x86_64.oci.tar.zst") {
+                    let archive = path.join(&receipt.file);
+                    let archive_metadata = self.file_without_contents(
+                        &archive,
+                        &[0o600, 0o400],
+                        MAX_BUILDER_ARCHIVE_SIZE,
+                    )?;
+                    if archive_metadata.len() != receipt.size {
+                        return Err(CleanupError::UnsafePath(archive));
+                    }
+                }
+            }
+            self.record_directory(&path, &entry_metadata);
+            self.plan.report.builder_cache_entries += 1;
+        }
+        self.record_directory(root, &metadata);
+        Ok(())
+    }
+
     fn validate_build_workspace(&mut self, root: &Path) -> CleanupResult<()> {
         let metadata = self.directory(root, self.owner, &[0o700, 0o711])?;
         let entries = self.entries(root)?;
@@ -433,11 +533,14 @@ impl<'a> Planner<'a> {
         let allowed = BTreeSet::from([
             "workspace.json",
             "download",
+            "builder",
+            "headers",
             "source",
             "output-a",
             "output-b",
             "artifact-a.tar",
             "artifact-b.tar",
+            "headers.tar",
             "oci-user",
         ]);
         if !names.is_subset(&allowed) || !names.contains("workspace.json") {
@@ -452,6 +555,12 @@ impl<'a> Planner<'a> {
 
         if names.contains("download") {
             self.validate_build_download(&root.join("download"))?;
+        }
+        if names.contains("builder") {
+            self.validate_build_builder(&root.join("builder"))?;
+        }
+        if names.contains("headers") {
+            self.validate_build_headers(&root.join("headers"))?;
         }
         let mut entry_count = 0usize;
         let mut total_size = 0u64;
@@ -468,6 +577,9 @@ impl<'a> Planner<'a> {
             if names.contains(name) {
                 self.file(&path, &[0o600], MAX_BUILD_ARCHIVE_SIZE)?;
             }
+        }
+        if names.contains("headers.tar") {
+            self.file(&root.join("headers.tar"), &[0o600], MAX_HEADERS_STREAM_SIZE)?;
         }
         if names.contains("oci-user") {
             let path = root.join("oci-user");
@@ -504,6 +616,34 @@ impl<'a> Planner<'a> {
                 return Err(CleanupError::UnsafePath(file));
             }
             self.file(&file, &[0o600], MAX_BUILD_ARCHIVE_SIZE)?;
+        }
+        self.record_directory(path, &metadata);
+        Ok(())
+    }
+
+    fn validate_build_builder(&mut self, path: &Path) -> CleanupResult<()> {
+        let metadata = self.directory(path, self.owner, &[0o700, 0o555])?;
+        for (name, file) in self.entries(path)? {
+            let maximum = match name.as_str() {
+                "ds5bridge-steamos-builder-x86_64.oci.tar.zst" => MAX_BUILDER_ARCHIVE_SIZE,
+                "builder.oci.tar" => MAX_BUILDER_UNCOMPRESSED_SIZE,
+                _ => return Err(CleanupError::UnsafePath(file)),
+            };
+            self.file(&file, &[0o600, 0o444], maximum)?;
+        }
+        self.record_directory(path, &metadata);
+        Ok(())
+    }
+
+    fn validate_build_headers(&mut self, path: &Path) -> CleanupResult<()> {
+        let metadata = self.directory(path, self.owner, &[0o700, 0o555])?;
+        for (name, file) in self.entries(path)? {
+            let maximum = match name.as_str() {
+                "ds5bridge-steamos-headers.pkg.tar.zst" => MAX_HEADERS_ARCHIVE_SIZE,
+                "headers.json" => MAX_JSON_SIZE,
+                _ => return Err(CleanupError::UnsafePath(file)),
+            };
+            self.file(&file, &[0o600, 0o444], maximum)?;
         }
         self.record_directory(path, &metadata);
         Ok(())
@@ -558,13 +698,27 @@ impl<'a> Planner<'a> {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BuildWorkspaceReceipt {
     schema: u32,
     kind: String,
     build_uid: u32,
     build_gid: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BuilderCacheReceipt {
+    schema: u32,
+    kind: String,
+    provider: String,
+    architecture: String,
+    file: String,
+    size: u64,
+    sha256: String,
+    uncompressed_size: u64,
+    uncompressed_sha256: String,
 }
 
 /// Remove only interrupted local-build workspaces from both the legacy
@@ -658,14 +812,19 @@ pub fn remove_managed_kernel_state(
     if root_present {
         let root_metadata = require_directory(root, owner, &[0o700, 0o711, 0o755])?;
         let entries = planner.entries(root)?;
-        if entries
-            .iter()
-            .any(|(name, _)| !matches!(name.as_str(), "state" | "cache" | "downloads" | "builds"))
-        {
+        if entries.iter().any(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "state" | "cache" | "downloads" | "builds" | "build-inputs"
+            )
+        }) {
             let path = entries
                 .into_iter()
                 .find(|(name, _)| {
-                    !matches!(name.as_str(), "state" | "cache" | "downloads" | "builds")
+                    !matches!(
+                        name.as_str(),
+                        "state" | "cache" | "downloads" | "builds" | "build-inputs"
+                    )
                 })
                 .map(|(_, path)| path)
                 .unwrap_or_else(|| root.to_owned());
@@ -687,6 +846,9 @@ pub fn remove_managed_kernel_state(
         progress(CleanupProgress::ValidatingResidue);
         if entry_names.contains("downloads") {
             planner.validate_downloads(&paths.download_root)?;
+        }
+        if entry_names.contains("build-inputs") {
+            planner.validate_builder_cache(&root.join("build-inputs"))?;
         }
         if entry_names.contains("builds") {
             planner.validate_builds(&paths.legacy_build_root)?;
@@ -1112,6 +1274,44 @@ mod tests {
         assert!(root.path().exists());
         assert_eq!(stages.first(), Some(&CleanupProgress::ValidatingState));
         assert_eq!(stages.last(), Some(&CleanupProgress::Finalizing));
+    }
+
+    #[test]
+    fn module_removal_includes_the_verified_steamos_builder_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        save_state_atomic(&paths.state_path, &ManagerState::default()).unwrap();
+        let digest = "a".repeat(64);
+        let entry = root.path().join("kernel/build-inputs").join(&digest);
+        create_directory(&entry, 0o700);
+        let archive = entry.join("ds5bridge-steamos-builder-x86_64.oci.tar.zst");
+        fs::write(&archive, b"builder").unwrap();
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o600)).unwrap();
+        let receipt = BuilderCacheReceipt {
+            schema: BUILDER_CACHE_SCHEMA,
+            kind: "ds5bridge_steamos_builder".into(),
+            provider: "steamos".into(),
+            architecture: "x86_64".into(),
+            file: "ds5bridge-steamos-builder-x86_64.oci.tar.zst".into(),
+            size: 7,
+            sha256: digest,
+            uncompressed_size: 12,
+            uncompressed_sha256: "b".repeat(64),
+        };
+        let receipt_path = entry.join("receipt.json");
+        fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = remove_managed_kernel_state(
+            &paths,
+            &Contract::embedded().unwrap(),
+            Some(("boot", "kernel")),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(report.builder_cache_entries, 1);
+        assert!(!root.path().join("kernel").exists());
     }
 
     #[test]

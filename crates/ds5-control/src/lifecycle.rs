@@ -26,7 +26,9 @@ use ds5_kernel_manager::cleanup::{
 };
 use ds5_kernel_manager::fetch::ReleaseFetcher;
 use ds5_kernel_manager::local_build::{self, BuildUser, LocalBuildPaths, LocalBuildProgress};
-use ds5_kernel_manager::platform::{self, ContainerEngine, HostPlatform, UnsignedModulePolicy};
+use ds5_kernel_manager::platform::{
+    self, ContainerEngine, HostPlatform, Provider, UnsignedModulePolicy,
+};
 use ds5_kernel_manager::transaction::linux::LinuxKernelModules;
 use ds5_kernel_manager::transaction::{
     load_last_known_good_cached_bundle, load_owned_cached_bundle,
@@ -465,9 +467,11 @@ pub enum LifecycleJobStage {
     CheckingBuildSpace,
     CreatingBuildWorkspace,
     DownloadingSource,
+    DownloadingBuilder,
     VerifyingSource,
     PreparingContainer,
-    BuildingContainerImage,
+    LoadingBuilder,
+    DownloadingHeaders,
     CompilingFirst,
     CompilingSecond,
     CleaningContainer,
@@ -1349,7 +1353,7 @@ impl Lifecycle {
             reservation,
             LifecycleJobKind::BuildLocal,
             None,
-            15,
+            17,
             |progress| self.build_local_operation(progress, 0),
             |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
@@ -1426,6 +1430,11 @@ impl Lifecycle {
         LifecycleOperationError,
     > {
         let platform = self.platform_for_operation(false)?;
+        if platform.provider != Provider::SteamOs {
+            return Err(LifecycleOperationError::LocalBuild(
+                local_build::LocalBuildError::UnsupportedProvider,
+            ));
+        }
         let user = self
             .build_user
             .lock()
@@ -1879,7 +1888,7 @@ impl Lifecycle {
         if !self.contract.metadata_access_configured() {
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
-        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 15)?;
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 17)?;
         let lifecycle = Arc::clone(self);
         let job_id = receipt.job_id;
         self.spawn_reserved_job(receipt, "ds5-local-build", move || {
@@ -1965,7 +1974,7 @@ impl Lifecycle {
         if !self.contract.metadata_access_configured() {
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
-        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::UpdateLocal, None, 18)?;
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::UpdateLocal, None, 20)?;
         let lifecycle = Arc::clone(self);
         let job_id = receipt.job_id;
         self.spawn_reserved_job(receipt, "ds5-module-update-local", move || {
@@ -2252,11 +2261,11 @@ impl Lifecycle {
             reservation,
             LifecycleJobKind::UpdateLocal,
             None,
-            18,
+            20,
             |progress| {
                 run_staged_module_update(
                     || self.build_local_operation(progress, 0),
-                    || self.stop_kernel_for_update(supervisor, progress, 15),
+                    || self.stop_kernel_for_update(supervisor, progress, 17),
                 )
             },
             |cached| Some(cached.bundle.manifest_sha256.clone()),
@@ -2703,6 +2712,12 @@ impl Lifecycle {
                 < contract.bundle.minimum_implementation_stage
             {
                 ActionCapability::unavailable("local_build_stage_too_low")
+            } else if snapshot
+                .platform
+                .as_ref()
+                .is_some_and(|platform| platform.provider != Provider::SteamOs)
+            {
+                ActionCapability::unavailable("local_build_steamos_only")
             } else if snapshot.candidates.selected.state == CandidateState::Ready {
                 ActionCapability::unavailable("candidate_already_installed")
             } else if !bundle.empty_for_load()
@@ -2823,6 +2838,12 @@ impl Lifecycle {
                 < contract.bundle.minimum_implementation_stage
             {
                 ActionCapability::unavailable("local_build_stage_too_low")
+            } else if snapshot
+                .platform
+                .as_ref()
+                .is_some_and(|platform| platform.provider != Provider::SteamOs)
+            {
+                ActionCapability::unavailable("local_build_steamos_only")
             } else if !self.build_user_available() {
                 ActionCapability::unavailable("local_build_user_unavailable")
             } else {
@@ -2922,15 +2943,17 @@ fn local_build_job_stage(stage: LocalBuildProgress) -> (LifecycleJobStage, u32) 
         LocalBuildProgress::CheckingWorkspaceSpace => (LifecycleJobStage::CheckingBuildSpace, 2),
         LocalBuildProgress::CreatingWorkspace => (LifecycleJobStage::CreatingBuildWorkspace, 3),
         LocalBuildProgress::DownloadingSource => (LifecycleJobStage::DownloadingSource, 4),
-        LocalBuildProgress::VerifyingSource => (LifecycleJobStage::VerifyingSource, 5),
-        LocalBuildProgress::PreparingContainer => (LifecycleJobStage::PreparingContainer, 6),
-        LocalBuildProgress::BuildingImage => (LifecycleJobStage::BuildingContainerImage, 7),
-        LocalBuildProgress::CompilingFirst => (LifecycleJobStage::CompilingFirst, 8),
-        LocalBuildProgress::CompilingSecond => (LifecycleJobStage::CompilingSecond, 9),
-        LocalBuildProgress::CleaningContainer => (LifecycleJobStage::CleaningContainer, 10),
-        LocalBuildProgress::ComparingOutputs => (LifecycleJobStage::ComparingBuilds, 11),
-        LocalBuildProgress::PublishingCache => (LifecycleJobStage::PublishingCache, 12),
-        LocalBuildProgress::CleaningWorkspace => (LifecycleJobStage::CleaningWorkspace, 13),
+        LocalBuildProgress::DownloadingBuilder => (LifecycleJobStage::DownloadingBuilder, 5),
+        LocalBuildProgress::VerifyingSource => (LifecycleJobStage::VerifyingSource, 6),
+        LocalBuildProgress::PreparingContainer => (LifecycleJobStage::PreparingContainer, 7),
+        LocalBuildProgress::LoadingBuilder => (LifecycleJobStage::LoadingBuilder, 8),
+        LocalBuildProgress::DownloadingHeaders => (LifecycleJobStage::DownloadingHeaders, 9),
+        LocalBuildProgress::CompilingFirst => (LifecycleJobStage::CompilingFirst, 10),
+        LocalBuildProgress::CompilingSecond => (LifecycleJobStage::CompilingSecond, 11),
+        LocalBuildProgress::CleaningContainer => (LifecycleJobStage::CleaningContainer, 12),
+        LocalBuildProgress::ComparingOutputs => (LifecycleJobStage::ComparingBuilds, 13),
+        LocalBuildProgress::PublishingCache => (LifecycleJobStage::PublishingCache, 14),
+        LocalBuildProgress::CleaningWorkspace => (LifecycleJobStage::CleaningWorkspace, 15),
     }
 }
 
@@ -4121,7 +4144,12 @@ mod tests {
             Some(ContainerEngine::Podman),
             UnsignedModulePolicy::Allowed,
         );
-        assert!(unsupported.status(false).actions.build_local.available);
+        let unsupported_capability = unsupported.status(false).actions.build_local;
+        assert!(!unsupported_capability.available);
+        assert_eq!(
+            unsupported_capability.reason,
+            Some("local_build_steamos_only")
+        );
 
         let docker_only = open_trusted_lifecycle(directory.path(), true);
         set_local_build_platform(
@@ -4167,7 +4195,7 @@ mod tests {
     }
 
     #[test]
-    fn non_steamos_provider_with_installed_headers_can_start_a_local_build() {
+    fn non_steamos_provider_is_kept_as_an_explicit_future_extension_point() {
         let directory = tempfile::tempdir().unwrap();
         let lifecycle = open_trusted_lifecycle(directory.path(), true);
         set_local_build_platform(
@@ -4177,7 +4205,9 @@ mod tests {
             UnsignedModulePolicy::Allowed,
         );
 
-        assert!(lifecycle.status(false).actions.build_local.available);
+        let capability = lifecycle.status(false).actions.build_local;
+        assert!(!capability.available);
+        assert_eq!(capability.reason, Some("local_build_steamos_only"));
     }
 
     #[test]
@@ -4593,7 +4623,7 @@ mod tests {
                 None,
                 2,
                 |progress| {
-                    progress.update(LifecycleJobStage::BuildingContainerImage, 1);
+                    progress.update(LifecycleJobStage::LoadingBuilder, 1);
                     progress.detail(diagnostic.clone());
                     let running = lifecycle.job_status();
                     assert_eq!(running.state, LifecycleJobState::Running);

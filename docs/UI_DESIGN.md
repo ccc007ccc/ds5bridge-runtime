@@ -86,16 +86,15 @@ The module page shows both preparation sources directly. It does not detach a
 source chooser from the live page connection, and modules are never bundled
 into the plugin:
 
-- **Build locally** fetches an immutable source plan and source archive under
-  the configured metadata policy, derives a target from the complete current
-  kernel and performs two isolated rootless-Podman builds. SteamOS headers are
-  resolved automatically; other Linux distributions use their installed
-  `uname -r` build tree. Only identical, fully verified results are installed.
-  Before any source download, the fixed `podman`, `setpriv`, and cleanup
-  executors must resolve to trusted system paths; missing or unsafe tools disable
-  local build up front. Temporary data uses the large `/var/tmp` filesystem;
-  the task requires at least 8 GiB free and first removes validated legacy or
-  interrupted build residue.
+- **Build locally** is currently enabled only on SteamOS. It fetches an
+  immutable schema-3 source plan and archive, downloads or reuses a
+  SHA-256-addressed prebuilt SteamOS builder, runs `podman load`, acquires exact
+  Valve headers for the complete running kernel through that builder, and
+  compiles twice offline. The user machine never runs `podman build` or installs
+  a host toolchain. Only identical, fully verified results are installed.
+  Before any large download, trusted `podman`, `setpriv`, cleanup executors and
+  at least 8 GiB of `/var/tmp` space are required; validated legacy or
+  interrupted residue is removed first.
 - **Download from network** first checks the stable index under the configured
   metadata policy. It is selectable only for an exact architecture plus
   complete kernel-release match. No fuzzy match, downgrade or other-kernel
@@ -109,6 +108,11 @@ contract, the error identifies unpublished project assets rather than sending
 the user to repair Podman, headers, or a host compiler.
 
 Both sources feed the same verification, load, stop and delete path.
+
+Other distributions are not shown as build sources and report
+`local_build_steamos_only`. Platform detection, headers input and builder
+provider seams remain in the kernel manager; UI support is enabled only after
+a provider passes real-host end-to-end qualification.
 
 ### Bridge session
 

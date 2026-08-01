@@ -1937,7 +1937,7 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
         assert_eq!(contract.local_build.implementation_stage, 7);
         assert_eq!(
             contract.local_build.release_tag,
-            "kernel-local-build-source-0003"
+            "kernel-local-build-source-0004"
         );
         assert_eq!(contract.bundle.load_order.len(), 2);
         assert_eq!(contract.bundle.modules[0].accepted_abis, [4]);

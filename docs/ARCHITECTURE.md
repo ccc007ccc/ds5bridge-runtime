@@ -254,9 +254,9 @@ request bridge
   -> select exact architecture + complete uname -r
   -> verify manifest, hashes, ELF metadata, dependencies and optional signatures
   -> otherwise resolve a current-kernel local build from the source plan
-       SteamOS: derive and fetch exact Valve headers in the temporary container
-       other Linux: mount the installed uname -r build tree read-only
-  -> prepare the temporary toolchain, build twice offline and validate the same contract
+       SteamOS: reuse or download the prebuilt builder and fetch exact Valve headers
+       other Linux: currently return local_build_steamos_only
+  -> podman load the builder, build twice offline and validate the same contract
   -> persist pending attempt
   -> load in fixed order and run health checks
        success: record current ownership and last-known-good
@@ -272,9 +272,13 @@ signatures default to disabled, while strict deployments can require the
 retained Minisign trust chain. Hash, ABI, Stage, vermagic and ownership checks
 do not become optional with metadata signing disabled.
 
-SteamOS is the primary provider. Debian/Ubuntu, RPM and Arch providers share
-probe and package contracts, but package-level logic does not imply runtime or
-hardware support.
+SteamOS is the only currently enabled local-build provider. Debian/Ubuntu, RPM
+and Arch still share read-only host probing and userspace package contracts,
+but the capability layer returns `local_build_steamos_only`. Future providers
+plug into `platform::Provider`, `HeadersSource` / `ResolvedHeadersInput`, source
+plan builder selection by `provider + architecture`, and the common
+`BuildExecutor`; they may not duplicate or bypass ABI, ELF, vermagic,
+reproducibility or Stage validation.
 
 ## Required validation
 
