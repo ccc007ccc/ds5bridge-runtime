@@ -28,13 +28,11 @@ use ds5_telemetry::Snapshot;
 use rustix::fs::{flock, open, renameat_with, FlockOperation, Mode, OFlags, RenameFlags, CWD};
 use rustix::net::sockopt::socket_peercred;
 
-use crate::lifecycle::{Lifecycle, LoadPolicy};
 use crate::message::{
     AudioStatus, ControllerStatus, Event, InputStatus, Request, Response, Status, Telemetry,
     DEFAULT_SUBSCRIBE_HZ, MAX_SUBSCRIBE_HZ,
 };
 use crate::settings;
-use ds5_kernel_manager::transaction::CandidateSource;
 
 /// Where the socket lives.
 ///
@@ -251,12 +249,7 @@ impl ControlServer {
     }
 
     /// Accept clients until `stop` is set.
-    pub fn serve(
-        &self,
-        supervisor: Arc<Supervisor>,
-        lifecycle: Arc<Lifecycle>,
-        stop: Arc<AtomicBool>,
-    ) {
+    pub fn serve(&self, supervisor: Arc<Supervisor>, stop: Arc<AtomicBool>) {
         let mut clients = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             match self.listener.accept() {
@@ -269,10 +262,9 @@ impl ControlServer {
                         continue;
                     }
                     let supervisor = Arc::clone(&supervisor);
-                    let lifecycle = Arc::clone(&lifecycle);
                     let stop = Arc::clone(&stop);
                     clients.push(std::thread::spawn(move || {
-                        serve_client(stream, supervisor, lifecycle, stop)
+                        serve_client(stream, supervisor, stop)
                     }));
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -420,12 +412,7 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
 }
 
 /// One connection: a reader on this thread, a writer on another.
-fn serve_client(
-    stream: UnixStream,
-    supervisor: Arc<Supervisor>,
-    lifecycle: Arc<Lifecycle>,
-    stop: Arc<AtomicBool>,
-) {
+fn serve_client(stream: UnixStream, supervisor: Arc<Supervisor>, stop: Arc<AtomicBool>) {
     let Ok(write_half) = stream.try_clone() else {
         return;
     };
@@ -446,19 +433,9 @@ fn serve_client(
 
     let writer = {
         let supervisor = Arc::clone(&supervisor);
-        let lifecycle = Arc::clone(&lifecycle);
         let subscription = Arc::clone(&subscription);
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            push_loop(
-                write_half,
-                incoming,
-                supervisor,
-                lifecycle,
-                subscription,
-                stop,
-            )
-        })
+        std::thread::spawn(move || push_loop(write_half, incoming, supervisor, subscription, stop))
     };
 
     // Kept so the reader can slam the socket shut when it exits: shutdown on
@@ -473,7 +450,7 @@ fn serve_client(
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(reply) = handle(&line, &supervisor, &lifecycle, &subscription) {
+                if let Some(reply) = handle(&line, &supervisor, &subscription) {
                     if outgoing.send(reply).is_err() {
                         break;
                     }
@@ -540,7 +517,7 @@ fn write_fully(stream: &mut UnixStream, bytes: &[u8], stop: &AtomicBool) -> bool
 }
 
 /// The status message, assembled the same way for every path that sends one.
-fn status_of(supervisor: &Supervisor, lifecycle: &Lifecycle) -> Status {
+fn status_of(supervisor: &Supervisor) -> Status {
     let state = supervisor.state();
     let uptime = supervisor.uptime().map(|value| value.as_millis() as u64);
     let input = InputStatus::from_mode(supervisor.hid_poll_mode());
@@ -548,8 +525,7 @@ fn status_of(supervisor: &Supervisor, lifecycle: &Lifecycle) -> Status {
     let controller =
         ControllerStatus::from_state(&audio_state, supervisor.idle_disconnect_minutes());
     let audio = AudioStatus::from_state(&audio_state);
-    let system = lifecycle.status(supervisor.is_bridged());
-    Status::from_state(&state, uptime, input, controller, audio, system)
+    Status::from_state(&state, uptime, input, controller, audio)
 }
 
 fn optional_bool(
@@ -581,12 +557,7 @@ fn optional_choice<T: std::str::FromStr>(
 }
 
 /// Answer one request. `None` means the client asked not to be answered.
-fn handle(
-    line: &str,
-    supervisor: &Arc<Supervisor>,
-    lifecycle: &Arc<Lifecycle>,
-    subscription: &AtomicU32,
-) -> Option<Vec<u8>> {
+fn handle(line: &str, supervisor: &Arc<Supervisor>, subscription: &AtomicU32) -> Option<Vec<u8>> {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => {
@@ -602,7 +573,7 @@ fn handle(
     let id = request.id;
 
     let response = match request.method.as_str() {
-        "status" => serde_json::to_value(status_of(supervisor, lifecycle))
+        "status" => serde_json::to_value(status_of(supervisor))
             .map(|value| Response::ok(id.unwrap_or(0), value))
             .unwrap_or_else(|error| {
                 Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -613,13 +584,13 @@ fn handle(
                     encode(&Response::failed(
                         id,
                         "bad_request",
-                        "settings.reset requires scope input, audio or system",
+                        "settings.reset requires scope input or audio",
                     ))
                 });
             };
             match scope {
                 "input" => match settings::reset_input(supervisor) {
-                    Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                    Ok(()) => serde_json::to_value(status_of(supervisor))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
                             Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -630,26 +601,16 @@ fn handle(
                 },
                 "audio" => {
                     settings::reset_audio(supervisor);
-                    serde_json::to_value(status_of(supervisor, lifecycle))
+                    serde_json::to_value(status_of(supervisor))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
                             Response::failed(id.unwrap_or(0), "internal", error.to_string())
                         })
                 }
-                "system" => match lifecycle.set_load_policy(LoadPolicy::Startup) {
-                    Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
-                        .map(|value| Response::ok(id.unwrap_or(0), value))
-                        .unwrap_or_else(|error| {
-                            Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                        }),
-                    Err(error) => {
-                        Response::failed(id.unwrap_or(0), error.code(), error.to_string())
-                    }
-                },
                 _ => Response::failed(
                     id.unwrap_or(0),
                     "bad_request",
-                    "settings.reset scope must be input, audio or system",
+                    "settings.reset scope must be input or audio",
                 ),
             }
         }
@@ -669,7 +630,7 @@ fn handle(
                 });
             };
             match supervisor.set_hid_poll_mode(mode) {
-                Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+                Ok(()) => serde_json::to_value(status_of(supervisor))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -699,7 +660,7 @@ fn handle(
             match parsed {
                 Ok((output_route, haptics, mic, microphone_source)) => {
                     supervisor.set_audio(output_route, haptics, mic, microphone_source);
-                    serde_json::to_value(status_of(supervisor, lifecycle))
+                    serde_json::to_value(status_of(supervisor))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
                             Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -759,7 +720,7 @@ fn handle(
                         haptics_adjustment,
                         trigger_adjustment,
                     );
-                    serde_json::to_value(status_of(supervisor, lifecycle))
+                    serde_json::to_value(status_of(supervisor))
                         .map(|value| Response::ok(id.unwrap_or(0), value))
                         .unwrap_or_else(|error| {
                             Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -804,7 +765,7 @@ fn handle(
                 )
             } else {
                 supervisor.set_idle_disconnect_minutes(minutes);
-                serde_json::to_value(status_of(supervisor, lifecycle))
+                serde_json::to_value(status_of(supervisor))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -879,7 +840,7 @@ fn handle(
                 )
             } else {
                 supervisor.set_audio_trim(trim);
-                serde_json::to_value(status_of(supervisor, lifecycle))
+                serde_json::to_value(status_of(supervisor))
                     .map(|value| Response::ok(id.unwrap_or(0), value))
                     .unwrap_or_else(|error| {
                         Response::failed(id.unwrap_or(0), "internal", error.to_string())
@@ -952,164 +913,16 @@ fn handle(
             subscription.store(0, Ordering::Relaxed);
             Response::ok(id.unwrap_or(0), serde_json::json!({"hz": 0}))
         }
-        "system.refresh_platform" => match lifecycle.refresh_platform_only() {
-            Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
+        "bridge.start" => match supervisor.start() {
+            Ok(_) => serde_json::to_value(status_of(supervisor))
                 .map(|value| Response::ok(id.unwrap_or(0), value))
                 .unwrap_or_else(|error| {
                     Response::failed(id.unwrap_or(0), "internal", error.to_string())
                 }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "system.refresh" => match lifecycle.start_refresh_system() {
-            Ok(receipt) => serde_json::to_value(receipt)
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "system.load_policy" => {
-            let Some(policy) = request
-                .params
-                .get("policy")
-                .and_then(|value| value.as_str())
-                .and_then(|value| value.parse::<LoadPolicy>().ok())
-            else {
-                return id.map(|id| {
-                    encode(&Response::failed(
-                        id,
-                        "bad_request",
-                        "system.load_policy requires startup, controller or manual",
-                    ))
-                });
-            };
-            match lifecycle.set_load_policy(policy) {
-                Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
-                    .map(|value| Response::ok(id.unwrap_or(0), value))
-                    .unwrap_or_else(|error| {
-                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                    }),
-                Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-            }
-        }
-        "system.developer_mode" => {
-            let Some(enabled) = request
-                .params
-                .get("enabled")
-                .and_then(|value| value.as_bool())
-            else {
-                return id.map(|id| {
-                    encode(&Response::failed(
-                        id,
-                        "bad_request",
-                        "system.developer_mode requires a boolean enabled value",
-                    ))
-                });
-            };
-            match lifecycle.set_developer_mode(enabled) {
-                Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
-                    .map(|value| Response::ok(id.unwrap_or(0), value))
-                    .unwrap_or_else(|error| {
-                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                    }),
-                Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-            }
-        }
-        "system.load" => match lifecycle.start_load_kernel(CandidateSource::Selected) {
-            Ok(receipt) => serde_json::to_value(receipt)
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "system.install" => match lifecycle.start_install_prebuilt() {
-            Ok(receipt) => serde_json::to_value(receipt)
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "system.build_local" => match lifecycle.start_build_local() {
-            Ok(receipt) => serde_json::to_value(receipt)
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "system.update" => {
-            let Some(source) = request
-                .params
-                .get("source")
-                .and_then(|value| value.as_str())
-            else {
-                return id.map(|id| {
-                    encode(&Response::failed(
-                        id,
-                        "bad_request",
-                        "system.update requires source local or network",
-                    ))
-                });
-            };
-            let result = match source {
-                "local" => lifecycle.start_update_local(Arc::clone(supervisor)),
-                "network" => lifecycle.start_update_prebuilt(Arc::clone(supervisor)),
-                _ => {
-                    return id.map(|id| {
-                        encode(&Response::failed(
-                            id,
-                            "bad_request",
-                            "system.update requires source local or network",
-                        ))
-                    });
-                }
-            };
-            match result {
-                Ok(receipt) => serde_json::to_value(receipt)
-                    .map(|value| Response::ok(id.unwrap_or(0), value))
-                    .unwrap_or_else(|error| {
-                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                    }),
-                Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-            }
-        }
-        "system.unload" => match lifecycle.start_unload_kernel(Arc::clone(supervisor)) {
-            Ok(receipt) => serde_json::to_value(receipt)
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "system.remove" => match lifecycle.start_remove_kernel(Arc::clone(supervisor)) {
-            Ok(receipt) => serde_json::to_value(receipt)
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        #[cfg(test)]
-        "test.lifecycle_progress" => match lifecycle.run_progress_probe_for_test() {
-            Ok(()) => serde_json::to_value(status_of(supervisor, lifecycle))
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
-        },
-        "bridge.start" => match lifecycle.start_bridge(supervisor) {
-            Ok(_) => serde_json::to_value(status_of(supervisor, lifecycle))
-                .map(|value| Response::ok(id.unwrap_or(0), value))
-                .unwrap_or_else(|error| {
-                    Response::failed(id.unwrap_or(0), "internal", error.to_string())
-                }),
-            Err(error) => Response::failed(id.unwrap_or(0), error.code(), error.to_string()),
+            Err(error) => Response::failed(id.unwrap_or(0), code_for(&error), error.to_string()),
         },
         "bridge.stop" => match supervisor.stop() {
-            Ok(was_running) => serde_json::to_value(status_of(supervisor, lifecycle))
+            Ok(was_running) => serde_json::to_value(status_of(supervisor))
                 .map(|mut value| {
                     if let Some(object) = value.as_object_mut() {
                         object.insert("was_running".into(), was_running.into());
@@ -1158,7 +971,6 @@ fn push_loop(
     mut stream: UnixStream,
     incoming: Receiver<Vec<u8>>,
     supervisor: Arc<Supervisor>,
-    lifecycle: Arc<Lifecycle>,
     subscription: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
 ) {
@@ -1217,7 +1029,7 @@ fn push_loop(
 
         if now >= next_status {
             next_status = now + STATUS_POLL;
-            if let Ok(data) = serde_json::to_value(status_of(&supervisor, &lifecycle)) {
+            if let Ok(data) = serde_json::to_value(status_of(&supervisor)) {
                 // Uptime changes every tick and would make every status look
                 // new, so the comparison ignores it: what matters is whether the
                 // user's situation changed.
@@ -1312,12 +1124,7 @@ mod tests {
     }
 
     fn direct_request(supervisor: &Arc<Supervisor>, request: &str) -> serde_json::Value {
-        let lifecycle = Arc::new(
-            Lifecycle::open(temp_socket("direct").with_file_name("lifecycle.json"))
-                .expect("lifecycle opens"),
-        );
-        let response =
-            handle(request, supervisor, &lifecycle, &AtomicU32::new(0)).expect("request has an id");
+        let response = handle(request, supervisor, &AtomicU32::new(0)).expect("request has an id");
         serde_json::from_slice(&response).expect("response is JSON")
     }
 
@@ -1418,109 +1225,6 @@ mod tests {
         assert_eq!(rejected["error"]["code"], "bad_request");
     }
 
-    #[test]
-    fn system_reset_persists_the_default_load_policy() {
-        let directory = tempfile::tempdir().unwrap();
-        let settings_path = directory.path().join("state/lifecycle.json");
-        let lifecycle = Arc::new(Lifecycle::open_unconfigured_for_test(&settings_path).unwrap());
-        lifecycle.set_load_policy(LoadPolicy::Manual).unwrap();
-        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
-
-        let response = handle(
-            r#"{"id":12,"method":"settings.reset","params":{"scope":"system"}}"#,
-            &supervisor,
-            &lifecycle,
-            &AtomicU32::new(0),
-        )
-        .expect("request has an id");
-        let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
-        assert_eq!(response["result"]["system"]["load_policy"], "startup");
-
-        let restored = Lifecycle::open_unconfigured_for_test(&settings_path).unwrap();
-        assert_eq!(restored.load_policy(), LoadPolicy::Startup);
-    }
-
-    #[test]
-    fn lifecycle_status_and_policy_share_the_versioned_control_protocol() {
-        let directory = tempfile::tempdir().unwrap();
-        let settings_path = directory.path().join("state/lifecycle.json");
-        let lifecycle = Arc::new(Lifecycle::open_unconfigured_for_test(&settings_path).unwrap());
-        let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
-        let subscription = AtomicU32::new(0);
-
-        let request = |line: &str| {
-            let response =
-                handle(line, &supervisor, &lifecycle, &subscription).expect("request has an id");
-            serde_json::from_slice::<serde_json::Value>(&response).unwrap()
-        };
-        let status = request(r#"{"id":1,"method":"status"}"#);
-        assert_eq!(status["version"], crate::PROTOCOL_VERSION);
-        assert_eq!(status["result"]["system"]["load_policy"], "startup");
-        assert_eq!(status["result"]["system"]["developer_mode"], false);
-        assert_eq!(
-            status["result"]["system"]["minimum_implementation_stage"],
-            8
-        );
-        assert!(status["result"]["system"]["candidates"]["selected"]["state"].is_string());
-        assert_eq!(
-            status["result"]["system"]["release"]["state"],
-            "unconfigured"
-        );
-        assert_eq!(status["result"]["system"]["job"]["state"], "idle");
-        assert!(status["result"]["system"]["revision"].as_u64().is_some());
-        assert!(status["result"]["system"]["module_phase"].is_string());
-        assert_eq!(
-            status["result"]["system"]["actions"]["install_prebuilt"]["available"],
-            false
-        );
-
-        let reprobed = request(r#"{"id":4,"method":"system.refresh_platform"}"#);
-        assert_eq!(
-            reprobed["result"]["system"]["release"]["state"],
-            "unconfigured"
-        );
-        let refreshed = request(r#"{"id":5,"method":"system.refresh"}"#);
-        assert_eq!(refreshed["error"]["code"], "release_key_not_configured");
-        let install = request(r#"{"id":6,"method":"system.install"}"#);
-        assert_eq!(install["error"]["code"], "release_key_not_configured");
-        let build = request(r#"{"id":7,"method":"system.build_local"}"#);
-        assert_eq!(build["error"]["code"], "release_key_not_configured");
-        let update = request(r#"{"id":8,"method":"system.update","params":{"source":"local"}}"#);
-        assert_eq!(update["error"]["code"], "release_key_not_configured");
-        let invalid_update =
-            request(r#"{"id":9,"method":"system.update","params":{"source":"mirror"}}"#);
-        assert_eq!(invalid_update["error"]["code"], "bad_request");
-
-        let invalid =
-            request(r#"{"id":2,"method":"system.load_policy","params":{"policy":"sometimes"}}"#);
-        assert_eq!(invalid["error"]["code"], "bad_request");
-        assert_eq!(lifecycle.load_policy(), LoadPolicy::Startup);
-
-        let changed =
-            request(r#"{"id":3,"method":"system.load_policy","params":{"policy":"controller"}}"#);
-        assert_eq!(changed["result"]["system"]["load_policy"], "controller");
-
-        let invalid_developer =
-            request(r#"{"id":8,"method":"system.developer_mode","params":{"enabled":"yes"}}"#);
-        assert_eq!(invalid_developer["error"]["code"], "bad_request");
-        let developer =
-            request(r#"{"id":9,"method":"system.developer_mode","params":{"enabled":true}}"#);
-        assert_eq!(developer["result"]["system"]["developer_mode"], true);
-        assert_eq!(
-            developer["result"]["system"]["minimum_implementation_stage"],
-            7
-        );
-        assert_eq!(
-            Lifecycle::open_unconfigured_for_test(&settings_path)
-                .unwrap()
-                .load_policy(),
-            LoadPolicy::Controller
-        );
-        assert!(Lifecycle::open_unconfigured_for_test(settings_path)
-            .unwrap()
-            .developer_mode());
-    }
-
     struct Harness {
         stop: Arc<AtomicBool>,
         server: Arc<ControlServer>,
@@ -1534,17 +1238,13 @@ mod tests {
             let path = temp_socket(name);
             let server = Arc::new(ControlServer::bind(&path, None).expect("bind failed"));
             let supervisor = Arc::new(Supervisor::new(Arc::new(ds5_telemetry::Metrics::new())));
-            let lifecycle = Arc::new(
-                Lifecycle::open(path.with_file_name("lifecycle.json")).expect("lifecycle opens"),
-            );
             let stop = Arc::new(AtomicBool::new(false));
 
             let thread = {
                 let server = Arc::clone(&server);
                 let supervisor = Arc::clone(&supervisor);
-                let lifecycle = Arc::clone(&lifecycle);
                 let stop = Arc::clone(&stop);
-                std::thread::spawn(move || server.serve(supervisor, lifecycle, stop))
+                std::thread::spawn(move || server.serve(supervisor, stop))
             };
             Harness {
                 stop,
@@ -1859,37 +1559,6 @@ mod tests {
         // No request at all: the first status is pushed.
         let event = read_until(&mut reader, |value| value["event"] == "status");
         assert!(event["data"]["state"].is_string());
-    }
-
-    #[test]
-    fn a_blocked_lifecycle_request_still_streams_each_job_stage() {
-        let harness = Harness::start("lifecycle-progress");
-        let stream = harness.connect();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        (&stream)
-            .write_all(b"{\"id\":41,\"method\":\"test.lifecycle_progress\"}\n")
-            .unwrap();
-
-        let preparing = read_until(&mut reader, |value| {
-            value["event"] == "status"
-                && value["data"]["system"]["job"]["state"] == "running"
-                && value["data"]["system"]["job"]["stage"] == "creating_build_workspace"
-        });
-        assert_eq!(preparing["data"]["system"]["job"]["completed_steps"], 0);
-
-        let compiling = read_until(&mut reader, |value| {
-            value["event"] == "status"
-                && value["data"]["system"]["job"]["state"] == "running"
-                && value["data"]["system"]["job"]["stage"] == "compiling_first"
-        });
-        assert_eq!(compiling["data"]["system"]["job"]["completed_steps"], 1);
-
-        let response = read_until(&mut reader, |value| value["id"] == 41);
-        assert_eq!(response["result"]["system"]["job"]["state"], "succeeded");
-        assert_eq!(response["result"]["system"]["job"]["completed_steps"], 2);
     }
 
     #[test]

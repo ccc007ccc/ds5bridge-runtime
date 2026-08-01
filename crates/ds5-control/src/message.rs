@@ -11,14 +11,16 @@ use ds5_bridge::supervisor::AudioState;
 use ds5_bridge::{AudioTrim, State};
 use ds5_telemetry::{LinkQuality, Snapshot};
 
-use crate::lifecycle::LifecycleStatus;
-
 /// Bumped when a change would confuse an older front end.
 ///
 /// The daemon and the plugin are packaged separately and updated independently,
 /// so a front end must be able to recognise a daemon it cannot talk to and say
 /// so, rather than rendering a panel full of blanks.
-pub const PROTOCOL_VERSION: u32 = 17;
+///
+/// 18: dropped `Status.system`. The runtime no longer owns kernel-module
+/// delivery or system integration, so the lifecycle block a downstream product
+/// used to read here is gone; downstream now supervises that itself.
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Fastest telemetry a client can subscribe to.
 ///
@@ -123,8 +125,6 @@ pub struct Status {
     pub controller: ControllerStatus,
     /// Native USB always exposes UAC alongside HID.
     pub audio: AudioStatus,
-    /// Available even when the kernel bundle or controller runtime is absent.
-    pub system: LifecycleStatus,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -260,7 +260,6 @@ impl Status {
         input: InputStatus,
         controller: ControllerStatus,
         audio: AudioStatus,
-        system: LifecycleStatus,
     ) -> Self {
         let mut status = Status {
             state: "no_controller",
@@ -272,7 +271,6 @@ impl Status {
             input,
             controller,
             audio,
-            system,
         };
         match state {
             State::NoController => {}
@@ -411,7 +409,6 @@ mod tests {
             InputStatus::from_mode(ds5_bridge::DEFAULT_HID_POLL_MODE),
             ControllerStatus::from_state(&audio_state(), 0),
             AudioStatus::from_state(&audio_state()),
-            LifecycleStatus::default(),
         ))
         .unwrap();
         assert_eq!(value["state"], "no_controller");
@@ -430,7 +427,6 @@ mod tests {
             InputStatus::from_mode(ds5_bridge::DEFAULT_HID_POLL_MODE),
             ControllerStatus::from_state(&audio_state(), 0),
             AudioStatus::from_state(&audio_state()),
-            LifecycleStatus::default(),
         ))
         .unwrap();
         assert_eq!(value["state"], "blocked");

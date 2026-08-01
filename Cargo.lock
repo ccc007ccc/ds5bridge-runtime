@@ -192,7 +192,6 @@ version = "0.1.11"
 dependencies = [
  "ds5-bridge",
  "ds5-diagnostic",
- "ds5-kernel-manager",
  "ds5-telemetry",
  "libc",
  "rustix",
