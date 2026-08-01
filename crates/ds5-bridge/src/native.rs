@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ds5_hidraw::HidRaw;
+use ds5bridge_linux_io::hidraw::HidRaw;
 use ds5bridge_protocol::usb::{
     feature, HidControlState, BRIDGE_DESCRIPTOR_SHA256, NATIVE_FEATURE_REPORTS,
     NATIVE_HID_REPORT_SHA256, WIRED_REPORT_DESCRIPTOR,

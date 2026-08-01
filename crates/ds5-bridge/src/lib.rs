@@ -32,7 +32,7 @@ pub enum Error {
     #[error("a bridge lifecycle transition is already in progress")]
     Busy,
     #[error(transparent)]
-    Access(#[from] ds5_access::Error),
+    Access(#[from] ds5bridge_linux_io::access::Error),
     #[error(transparent)]
     Native(#[from] native::session::Error),
     #[error("native bridge cleanup failed: {0}")]

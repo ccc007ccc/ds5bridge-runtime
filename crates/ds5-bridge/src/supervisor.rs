@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU16, AtomicU32, AtomicU8, Or
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use ds5_access::Claim;
+use ds5bridge_linux_io::access::Claim;
 use ds5bridge_protocol::telemetry::Metrics;
 
 use crate::native::gadget::{GadgetPaths, NativeGadget};

@@ -20,8 +20,6 @@
 //! wait on them at once) or what it counted (baseband slots, which the kernel
 //! now owns).
 
-#![forbid(unsafe_code)]
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
@@ -167,7 +165,7 @@ pub trait ReportSink: Send {
     fn send_report(&mut self, report: &[u8]) -> std::io::Result<()>;
 }
 
-impl ReportSink for ds5_hidraw::HidRaw {
+impl ReportSink for crate::hidraw::HidRaw {
     fn send_report(&mut self, report: &[u8]) -> std::io::Result<()> {
         self.write_report(report)
             .map_err(|error| std::io::Error::other(error.to_string()))

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ds5_gadget_hid::functionfs::{FunctionFsHid, FunctionFsInput, FunctionFsOutput};
+use ds5bridge_linux_io::gadget::functionfs::{FunctionFsHid, FunctionFsInput, FunctionFsOutput};
 use ds5bridge_protocol::usb::{HidPollMode, UsbIdentity, NATIVE_IDENTITY, STAGE8_TEST_IDENTITY};
 use rustix::fs::{flock, linkat, openat, AtFlags, FlockOperation, Mode, OFlags, CWD};
 
@@ -88,7 +88,7 @@ pub enum Error {
         stderr: String,
     },
     #[error(transparent)]
-    FunctionFs(#[from] ds5_gadget_hid::functionfs::Error),
+    FunctionFs(#[from] ds5bridge_linux_io::gadget::functionfs::Error),
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
     #[error("internal audio udev rule has unexpected contents at {0}")]

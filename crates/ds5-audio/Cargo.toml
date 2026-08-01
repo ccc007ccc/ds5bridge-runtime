@@ -10,5 +10,5 @@ alsa.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 opus.workspace = true
-ds5-transport = { path = "../ds5-transport" }
+ds5bridge-linux-io = { path = "../ds5bridge-linux-io" }
 ds5bridge-protocol = { path = "../ds5bridge-protocol" }

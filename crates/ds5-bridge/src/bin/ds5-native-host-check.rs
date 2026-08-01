@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use ds5_hidraw::HidRaw;
+use ds5bridge_linux_io::hidraw::HidRaw;
 
 const PROJECT_HOST_ROOT: &str = "/sys/devices/platform/ds5bridge-vhci-hcd.0";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -127,7 +127,7 @@ fn run(reports: usize, root: &Path) -> Result<(), String> {
         features.push(format!("0x{id:02x}/{length}"));
     }
 
-    let mut input = [0u8; ds5_hidraw::MAX_REPORT];
+    let mut input = [0u8; ds5bridge_linux_io::hidraw::MAX_REPORT];
     let mut received = 0usize;
     while received < reports {
         let Some(length) = device

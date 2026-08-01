@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use ds5_transport::{Message, ReportSink, Transmitter};
+use ds5bridge_linux_io::transport::{Message, ReportSink, Transmitter};
 use ds5bridge_protocol::telemetry::Metrics;
 
 pub use ds5bridge_protocol::protocol::output::{
@@ -44,7 +44,7 @@ pub use ds5bridge_protocol::protocol::output::{
     MAX_SPEAKER_HARDWARE_GAIN, MIN_FEEDBACK_INTENSITY_ADJUSTMENT,
 };
 
-pub use ds5_transport::{
+pub use ds5bridge_linux_io::transport::{
     DEFAULT_AUDIO_BUFFER_LEN, DEFAULT_AUDIO_INTERVAL_US, MAX_AUDIO_BUFFER_LEN,
     MAX_AUDIO_INTERVAL_US, MIN_AUDIO_BUFFER_LEN, MIN_AUDIO_INTERVAL_US,
 };
@@ -588,7 +588,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use ds5_transport::Message;
+    use ds5bridge_linux_io::transport::Message;
 
     use super::{tone_frames, AudioHandle, AudioOutputRoute, Command, TRANSMITTER_INBOX_CAPACITY};
 

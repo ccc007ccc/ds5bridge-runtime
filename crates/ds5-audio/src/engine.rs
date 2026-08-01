@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ds5_transport::{AudioPair, Message};
+use ds5bridge_linux_io::transport::{AudioPair, Message};
 use ds5bridge_protocol::protocol::output::{HAPTICS_BLOCK_LEN, SPEAKER_OPUS_LEN};
 use ds5bridge_protocol::telemetry::Metrics;
 

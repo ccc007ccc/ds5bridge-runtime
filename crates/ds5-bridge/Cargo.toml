@@ -10,8 +10,6 @@ libc.workspace = true
 rustix.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true
-ds5-access = { path = "../ds5-access" }
 ds5-audio = { path = "../ds5-audio" }
-ds5-gadget-hid = { path = "../ds5-gadget-hid" }
-ds5-hidraw = { path = "../ds5-hidraw" }
+ds5bridge-linux-io = { path = "../ds5bridge-linux-io" }
 ds5bridge-protocol = { path = "../ds5bridge-protocol" }

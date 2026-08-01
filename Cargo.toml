@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ds5-access", "crates/ds5-audio", "crates/ds5-bridge", "crates/ds5-control", "crates/ds5-gadget-hid", "crates/ds5bridge-protocol", "crates/ds5-hidraw", "crates/ds5-transport", "crates/ds5-uhid-hook"]
+members = ["crates/ds5-audio", "crates/ds5-bridge", "crates/ds5-control", "crates/ds5bridge-linux-io", "crates/ds5bridge-protocol", "crates/ds5-uhid-hook"]
 
 [workspace.package]
 edition = "2021"

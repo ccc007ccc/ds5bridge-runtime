@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use std::{ffi::OsStr, path::Path, process::Command};
 
 use ds5_audio::{Audio, AudioHandle, AudioOutputRoute, MicrophoneSource};
-use ds5_gadget_hid::functionfs::{Error as FunctionFsError, Event};
-use ds5_hidraw::HidRaw;
+use ds5bridge_linux_io::gadget::functionfs::{Error as FunctionFsError, Event};
+use ds5bridge_linux_io::hidraw::HidRaw;
 use ds5bridge_protocol::telemetry::Metrics;
 use ds5bridge_protocol::usb::{HidControlState, HidReportType};
 
@@ -122,9 +122,9 @@ pub enum Error {
     #[error("standing claim is for {claimed}, but the connected controller is {connected}")]
     ClaimAddressMismatch { claimed: String, connected: String },
     #[error(transparent)]
-    Access(#[from] ds5_access::Error),
+    Access(#[from] ds5bridge_linux_io::access::Error),
     #[error(transparent)]
-    HidRaw(#[from] ds5_hidraw::Error),
+    HidRaw(#[from] ds5bridge_linux_io::hidraw::Error),
     #[error(transparent)]
     Features(#[from] super::FeatureError),
     #[error(transparent)]
@@ -259,7 +259,7 @@ pub struct NativeSession {
     audio: Option<Audio>,
     microphone: Option<MicrophoneReceiver>,
     gadget: Option<NativeGadget>,
-    claim: Option<ds5_access::Claim>,
+    claim: Option<ds5bridge_linux_io::access::Claim>,
     real_mac: String,
     virtual_mac: String,
     unavailable_features: Vec<u8>,
@@ -286,7 +286,7 @@ impl NativeSession {
     /// so this cannot disturb a live session.
     pub fn recover_stale() -> Result<()> {
         let _ownership = NativeGadget::acquire(GadgetPaths::default())?;
-        ds5_access::clear_stale_hooked()?;
+        ds5bridge_linux_io::access::clear_stale_hooked()?;
         Ok(())
     }
 
@@ -309,7 +309,7 @@ impl NativeSession {
         options: Options,
         authorization: SonyIdentityAuthorization,
         claimed_address: &str,
-        claim: &ds5_access::Claim,
+        claim: &ds5bridge_linux_io::access::Claim,
     ) -> Result<Self> {
         Self::start(
             metrics,
@@ -323,7 +323,7 @@ impl NativeSession {
         metrics: Arc<Metrics>,
         options: Options,
         authorization: Option<SonyIdentityAuthorization>,
-        external_claim: Option<(&str, &ds5_access::Claim)>,
+        external_claim: Option<(&str, &ds5bridge_linux_io::access::Claim)>,
     ) -> Result<Self> {
         ds5bridge_protocol::diagnostic::record(
             "native",
@@ -366,7 +366,9 @@ impl NativeSession {
                     claim
                 }
                 None => {
-                    owned_claim = Some(ds5_access::Claim::engage_hooked_for(&initial.address)?);
+                    owned_claim = Some(ds5bridge_linux_io::access::Claim::engage_hooked_for(
+                        &initial.address,
+                    )?);
                     owned_claim
                         .as_ref()
                         .expect("the standalone session just created its claim")
@@ -374,7 +376,7 @@ impl NativeSession {
             };
 
             (|| -> Result<PreparedSession> {
-                if !ds5_access::recycle_hooked_nodes(&initial.address) {
+                if !ds5bridge_linux_io::access::recycle_hooked_nodes(&initial.address) {
                     return Err(Error::RecycleFailed);
                 }
                 active_claim.reassert()?;
@@ -874,7 +876,10 @@ impl NativeSession {
     }
 }
 
-fn rollback_standalone_claim(error: Error, mut claim: Option<ds5_access::Claim>) -> Error {
+fn rollback_standalone_claim(
+    error: Error,
+    mut claim: Option<ds5bridge_linux_io::access::Claim>,
+) -> Error {
     let Some(claim) = claim.as_mut() else {
         return error;
     };
@@ -956,7 +961,7 @@ fn wait_for_controller(address: &str, timeout: Duration) -> Option<HookedControl
 }
 
 fn run_control(
-    mut control: ds5_gadget_hid::functionfs::FunctionFsHid,
+    mut control: ds5bridge_linux_io::gadget::functionfs::FunctionFsHid,
     mut state: HidControlState,
     audio: AudioHandle,
     usb_enabled: Arc<AtomicBool>,
@@ -1045,7 +1050,7 @@ fn run_input_reader(
     activity: Arc<ActivityClock>,
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
-    let mut report = [0u8; ds5_hidraw::MAX_REPORT];
+    let mut report = [0u8; ds5bridge_linux_io::hidraw::MAX_REPORT];
     let mut window_reports = 0u64;
     let mut window_malformed = 0u64;
     let mut window_dropped = 0u64;
@@ -1088,7 +1093,7 @@ fn run_input_reader(
 }
 
 fn run_input_writer(
-    mut endpoint: ds5_gadget_hid::functionfs::FunctionFsInput,
+    mut endpoint: ds5bridge_linux_io::gadget::functionfs::FunctionFsInput,
     mailbox: Arc<InputMailbox>,
     metrics: Arc<Metrics>,
     usb_enabled: Arc<AtomicBool>,
@@ -1158,7 +1163,7 @@ fn update_latest_input(latest: &mut [u8; WIRED_INPUT_LENGTH], candidate: &[u8]) 
 }
 
 fn run_output(
-    mut endpoint: ds5_gadget_hid::functionfs::FunctionFsOutput,
+    mut endpoint: ds5bridge_linux_io::gadget::functionfs::FunctionFsOutput,
     audio: AudioHandle,
     metrics: Arc<Metrics>,
     usb_enabled: Arc<AtomicBool>,

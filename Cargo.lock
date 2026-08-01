@@ -111,21 +111,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ds5-access"
-version = "0.1.11"
-dependencies = [
- "libc",
- "rustix",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "ds5-audio"
 version = "0.1.11"
 dependencies = [
  "alsa",
- "ds5-transport",
+ "ds5bridge-linux-io",
  "ds5bridge-protocol",
  "libc",
  "opus",
@@ -136,10 +126,8 @@ dependencies = [
 name = "ds5-bridge"
 version = "0.1.11"
 dependencies = [
- "ds5-access",
  "ds5-audio",
- "ds5-gadget-hid",
- "ds5-hidraw",
+ "ds5bridge-linux-io",
  "ds5bridge-protocol",
  "libc",
  "rustix",
@@ -163,38 +151,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "ds5-gadget-hid"
-version = "0.1.11"
-dependencies = [
- "anyhow",
- "ds5-hidraw",
- "ds5bridge-protocol",
- "libc",
- "thiserror",
-]
-
-[[package]]
-name = "ds5-hidraw"
-version = "0.1.11"
-dependencies = [
- "libc",
- "thiserror",
-]
-
-[[package]]
-name = "ds5-transport"
-version = "0.1.11"
-dependencies = [
- "ds5-hidraw",
- "ds5bridge-protocol",
-]
-
-[[package]]
 name = "ds5-uhid-hook"
 version = "0.1.11"
 dependencies = [
  "ds5bridge-protocol",
  "libc",
+]
+
+[[package]]
+name = "ds5bridge-linux-io"
+version = "0.1.11"
+dependencies = [
+ "anyhow",
+ "ds5bridge-protocol",
+ "libc",
+ "rustix",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
