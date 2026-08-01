@@ -1331,11 +1331,14 @@ mod tests {
 
     #[test]
     fn shipped_rule_matches_only_the_internal_card_id() {
-        assert_eq!(
-            INTERNAL_AUDIO_RULE,
-            include_str!("../../../../packaging/udev/61-ds5bridge-internal-audio.rules")
-        );
+        // The runtime owns this rule outright: it is written to a tmpfs udev
+        // directory only for the life of a session and removed on teardown, so
+        // the constant here is the single source of truth. What matters is that
+        // it hides the gadget-side transport card by its fixed ALSA id and
+        // never matches the host-facing Sony device by VID or product name.
         assert!(INTERNAL_AUDIO_RULE.contains("ATTR{id}==\"DS5BridgeInt\""));
+        assert!(INTERNAL_AUDIO_RULE.contains("ACP_IGNORE"));
+        assert!(INTERNAL_AUDIO_RULE.contains("PULSE_IGNORE"));
         assert!(!INTERNAL_AUDIO_RULE.contains("054c"));
         assert!(!INTERNAL_AUDIO_RULE.contains("DualSense"));
     }

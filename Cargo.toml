@@ -1,9 +1,6 @@
 [workspace]
 resolver = "2"
-# The Tauri shell is a crate of its own: it needs a webkit toolchain and a
-# large dependency tree, and nothing else here should need either to build.
-exclude = ["ui/desktop/src-tauri"]
-members = ["crates/ds5-access", "crates/ds5-audio", "crates/ds5-bridge", "crates/ds5-control", "crates/ds5-diagnostic", "crates/ds5-gadget-hid", "crates/ds5-kernel-manager", "crates/ds5-protocol", "crates/ds5-hidraw", "crates/ds5-telemetry", "crates/ds5-transport", "crates/ds5-uhid-hook", "crates/ds5-usb"]
+members = ["crates/ds5-access", "crates/ds5-audio", "crates/ds5-bridge", "crates/ds5-control", "crates/ds5-diagnostic", "crates/ds5-gadget-hid", "crates/ds5-protocol", "crates/ds5-hidraw", "crates/ds5-telemetry", "crates/ds5-transport", "crates/ds5-uhid-hook", "crates/ds5-usb"]
 
 [workspace.package]
 edition = "2021"
@@ -14,8 +11,6 @@ rust-version = "1.85"
 alsa = "0.9.1"
 anyhow = "1"
 libc = "0.2"
-minisign-verify = "0.2.5"
-object = { version = "0.36.7", default-features = false, features = ["elf", "read_core", "std"] }
 opus = "0.3"
 rustix = { version = "1.1.4", features = ["fs", "net", "process", "system"] }
 signal-hook = { version = "0.4", default-features = false }
@@ -23,6 +18,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
-url = "2.5.8"
-zstd = "0.13.3"

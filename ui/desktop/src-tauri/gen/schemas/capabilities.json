@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"What the window is allowed to ask the native half for. Tauri v2 grants a webview nothing without this file, so without it the shell's first call -- listening for forwarded lines -- fails and the panel never connects to a daemon that is running perfectly well.","local":true,"windows":["main"],"permissions":["core:default"]}}

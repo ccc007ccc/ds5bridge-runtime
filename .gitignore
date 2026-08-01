@@ -1,11 +1,6 @@
 /target/
 **/target/
-/dist/
 
-ui/**/node_modules/
-ui/**/dist/
-ui/**/build/
-ui/decky/*.zip
 **/__pycache__/
 *.py[cod]
 
