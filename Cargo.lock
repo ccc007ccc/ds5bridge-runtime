@@ -111,71 +111,58 @@ dependencies = [
 ]
 
 [[package]]
-name = "ds5-audio"
-version = "0.1.11"
+name = "ds5bridge-audio"
+version = "0.2.0-alpha.1"
 dependencies = [
  "alsa",
+ "ds5bridge-core",
  "ds5bridge-linux-io",
- "ds5bridge-protocol",
  "libc",
  "opus",
  "thiserror",
 ]
 
 [[package]]
-name = "ds5-bridge"
-version = "0.1.11"
+name = "ds5bridge-bluez-hook"
+version = "0.2.0-alpha.1"
 dependencies = [
- "ds5-audio",
- "ds5bridge-linux-io",
- "ds5bridge-protocol",
+ "ds5bridge-core",
  "libc",
- "rustix",
- "signal-hook",
+]
+
+[[package]]
+name = "ds5bridge-core"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
-name = "ds5-control"
-version = "0.1.11"
+name = "ds5bridge-linux-io"
+version = "0.2.0-alpha.1"
 dependencies = [
- "ds5-bridge",
- "ds5bridge-protocol",
+ "anyhow",
+ "ds5bridge-core",
+ "libc",
+ "rustix",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "ds5bridge-runtime"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "ds5bridge-audio",
+ "ds5bridge-core",
+ "ds5bridge-linux-io",
  "libc",
  "rustix",
  "serde",
  "serde_json",
  "signal-hook",
  "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "ds5-uhid-hook"
-version = "0.1.11"
-dependencies = [
- "ds5bridge-protocol",
- "libc",
-]
-
-[[package]]
-name = "ds5bridge-linux-io"
-version = "0.1.11"
-dependencies = [
- "anyhow",
- "ds5bridge-protocol",
- "libc",
- "rustix",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "ds5bridge-protocol"
-version = "0.1.11"
-dependencies = [
- "sha2",
- "signal-hook",
  "thiserror",
 ]
 

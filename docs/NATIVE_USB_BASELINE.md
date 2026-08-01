@@ -95,7 +95,7 @@ Linux exposes to applications:
 Linux v6.16.12 exposes a UAC1 volume maximum as
 `DIV_ROUND_UP(max - min, res)`. The playback surface is consistent with a
 resolution of `256`; the only integer resolution that maps the captured
-capture range to `0..101` is `122`. The Stage 8 candidate uses those values to
+capture range to `0..101` is `122`. The native composite uses those values to
 match the native ALSA surface.
 
 This is a derivation from recorded ALSA state, not a direct observation of the
@@ -167,7 +167,7 @@ the native Sony name, `BUS_USB`, VID/PID, HID 1.11 identity, country 0, the exac
 than the former hooked value `0x8100`.
 
 UHID by itself cannot create a USB parent, USB Audio interfaces, isochronous
-endpoints or an `snd-usb-audio` card. The Stage 8 candidate closes that gap by
+endpoints or an `snd-usb-audio` card. The native composite closes that gap by
 placing the measured UAC1 function and FunctionFS HID interface under the
 project HCD/UDC. On 2026-07-28 its token-gated Sony session reproduced the exact
 USB and HID hashes, `iSerial=0`, normal `hid-playstation` feature probing, the

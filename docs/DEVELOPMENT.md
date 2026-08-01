@@ -1,135 +1,85 @@
-# Development and verification
+# Development and Verification
 
 [简体中文](DEVELOPMENT.zh-CN.md)
 
-## Environment rule
+## Environment Rule
 
-SteamOS is the runtime host. Do not install a general compiler toolchain,
-kernel headers or DKMS into the host for DS5Bridge.
-
-- Rust, UI, Tauri and package builds run in `distrobox enter dev`.
-- Kernel modules build only in the pinned `ds5bridge-kernel` container.
-- Host commands are for read-only inspection or an explicitly authorized
-  runtime test.
-
-No normal test suspends, hibernates, reboots, powers off Bluetooth, pairs a
-controller or forces a reconnect.
-
-## Rust workspace
+SteamOS is the runtime host and is immutable. Do not install compilers, kernel
+headers, package tooling or analysis utilities into the host for this project.
+Build and test in the `dev` distrobox:
 
 ```sh
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge && \
-   cargo fmt --all -- --check && \
-   cargo test --workspace --all-targets --locked && \
-   cargo clippy --workspace --all-targets --locked -- -D warnings && \
-   cargo build --workspace --locked --release'
+distrobox enter dev -- bash -lc '
+  cd /home/deck/Code/Steam/ds5bridge-runtime &&
+  cargo fmt --all -- --check &&
+  cargo test --workspace --all-targets --locked &&
+  cargo clippy --workspace --all-targets --locked -- -D warnings &&
+  cargo build --workspace --locked --release
+'
 ```
 
-The workspace uses Rust 1.85 and denies Clippy warnings. Keep protocol parsing
-and serialization pure where possible; I/O ownership belongs in access,
-transport, native-session or lifecycle layers.
+Host commands are limited to read-only inspection or an explicitly authorized
+hardware qualification. Ordinary tests never pair/disconnect a controller,
+load modules, restart BlueZ, mount FunctionFS, suspend, reboot or power off the
+machine.
 
-## UI and Decky
+## Workspace Rules
 
-```sh
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge/ui && \
-   pnpm install --frozen-lockfile && \
-   pnpm verify && \
-   pnpm package'
+The dependency direction is intentionally small. Arrows below mean "depends
+on":
+
+```text
+ds5bridge-linux-io   -> ds5bridge-core
+ds5bridge-audio      -> ds5bridge-core + ds5bridge-linux-io
+ds5bridge-runtime    -> ds5bridge-core + ds5bridge-linux-io + ds5bridge-audio
+ds5bridge-bluez-hook -> ds5bridge-core
 ```
 
-`pnpm verify` builds, type-checks and tests every applicable package.
-TypeScript enables unused-local and unused-parameter checks. The Decky
-packager verifies API version, root flag, fixed payload manifest, modes and
-hashes, and recursively rejects links and `.ko` files.
+Keep protocol/descriptor logic pure in `core`; keep unsafe Linux syscall
+boundaries in `linux-io`; keep codec and fixed-buffer work in `audio`; keep
+session/process orchestration in `runtime`. The hook remains a standalone
+`cdylib` and must not link the runtime or audio crates.
 
-The desktop and Decky shells share `@ds5bridge/core` and
-`@ds5bridge/components`; do not implement a second protocol or settings model
-inside a shell.
+Do not add an async runtime, provider framework, installer abstraction or a new
+crate unless a measured boundary requires it. Preserve the single controller
+writer, fixed-capacity queues and allocation-free steady-state audio path.
 
-Decky Loader imports the plugin-root `main.py` by file location and adds only
-`DECKY_PLUGIN_DIR/py_modules` to Python's module path. Backend helpers therefore
-live in the `ds5bridge_backend` package under that directory; a root-level
-helper import is invalid even if it works from a developer shell. The Python
-tests and staged-payload verifier reproduce this Loader import boundary with
-bytecode writes disabled, and the ZIP audit rejects Python caches.
+## Contracts
 
-Browser focus is not Steam gamepad focus. The desktop keeps the shared HTML
-panel, while Decky owns a presentation-only vertical page stack built from
-CommonUI `Field`, `ToggleField`, `DropdownItem` and `SliderField`. Both use the
-same `Bridge` hook and core types. Lifecycle confirmations stay inside the
-current page and must not hand a live controller to a detached modal. Overview
-must
-not capture B; every subpage uses `Focusable.onCancelButton` to return to its
-parent. Never add a horizontal row of independent focus targets to Decky: use a
-dropdown, slider or full-width vertical action instead. Tests must cover
-startup, B navigation and left/right signed-slider bounds.
+Changes to public behavior must update the matching JSON contract and human
+documentation in the same commit:
 
-## Tauri and ordinary packages
+- `contracts/features.v1.json`
+- `contracts/control-api.v1.json`
+- `contracts/kernel-requirements.v1.json`
 
-```sh
-distrobox enter dev -- cargo build \
-  --manifest-path /home/deck/Code/Steam/ds5bridge/ui/desktop/src-tauri/Cargo.toml \
-  --locked --release
+Contract tests run as part of `cargo test`. The production runtime never reads
+these JSON files.
 
-distrobox enter dev -- python3 packaging/linux/build-packages.py \
-  --source-date-epoch "$(git show -s --format=%ct HEAD)"
-distrobox enter dev -- python3 packaging/linux/verify-packages.py dist/packages
-distrobox enter dev -- python3 -m unittest \
-  packaging/linux/tests/test_package_contract.py
-```
+## Diagnostics
 
-Build the three formats twice into separate directories for a release and
-compare every package plus `packages.json`. Verification parses the real
-package formats, maintainer scripts, dependencies, owners, modes, glibc symbol
-ceiling and payload hashes.
-
-## Kernel integration
-
-The main repository contains only the consumer contract. From the sibling
-kernel repository:
-
-```sh
-./scripts/kernel/build-local.sh \
-  --target steamos-3.8-neptune-616-drm-exec-x86_64
-```
-
-Compilation occurs with networking disabled after the pinned builder exists.
-Normal builds do not load modules. Loading or native-composite qualification
-requires the complete target `uname -r`, explicit authorization and a host
-that may safely lose the temporary virtual controller.
-
-## Safe diagnostics
-
-Useful repository tools:
+The repository keeps read-only capture and explicit qualification tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `scripts/capture-dualsense-baseline.sh` | Read-only USB/Bluetooth descriptor and Feature baseline |
-| `scripts/run-host-diagnostic.sh` | Bounded host state and log collection |
-| `scripts/qualify-native-bluetooth.sh` | Explicit live native-session qualification |
-| `scripts/reproduce-kernel-freeze.sh` | Controlled diagnostic reproduction; never a routine test |
-| `scripts/verify-release-tag.py` | Version/tag/release-input contract |
-| `packaging/linux/verify-packages.py` | Real package structure and payload verification |
+| `scripts/capture-dualsense-baseline.sh` | Capture USB/HID/audio baseline data |
+| `scripts/dump-hid-features.pl` | Read Feature reports described by a HID descriptor |
+| `scripts/qualify-native-bluetooth.sh` | Explicit end-to-end hardware qualification using a sibling kernel repository |
+| `ds5-diag-collector` | Bounded kernel diagnostic-ring capture |
+| `ds5-native-host-check` | Host-side native HID enumeration and report check |
+| `ds5-native-qualify` | One bounded native session or stale-session recovery |
 
-Windows inspection helpers under `tools/` are retained for native descriptor,
-HID, audio and plugin comparison. They are evidence tools, not Linux runtime
-dependencies.
+Windows helpers under `tools/` are protocol evidence tools, not runtime
+dependencies. Captures may contain controller identifiers and calibration;
+store them outside Git with private permissions.
 
-Raw captures and diagnostics may contain controller identifiers, calibration,
-paths and logs. Store them outside Git with private permissions. Never commit
-release private keys, passwords, `.ko` output, package build trees or captured
-device identities.
+## Change Checklist
 
-## Change checklist
-
-1. Read the product and ownership contracts before changing lifecycle code.
-2. Preserve user changes in a dirty worktree.
-3. Add focused tests for parsing, state transitions and failure rollback.
-4. Run Rust and UI gates in distrobox.
-5. Run package or kernel reproducibility checks when their inputs changed.
-6. Verify documentation links and both languages.
-7. Keep hardware claims narrower than the evidence: SteamOS results do not
-   prove another distribution.
+1. Preserve unrelated changes in a dirty worktree.
+2. Keep module delivery, service management and UI out of this repository.
+3. Add focused tests for parsing, ownership and rollback changes.
+4. Run the full workspace gates in `dev`.
+5. Validate all contract JSON and documentation links.
+6. Run hardware qualification only when the user explicitly authorizes it.
+7. Stop once behavior, contracts, CI and tests agree; do not chase speculative
+   micro-optimizations.

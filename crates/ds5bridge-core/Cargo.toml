@@ -1,0 +1,15 @@
+[package]
+name = "ds5bridge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "ds5bridge_core"
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true

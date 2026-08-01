@@ -1,6 +1,6 @@
 [package]
 name = "ds5bridge-linux-io"
-version = "0.1.11"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ anyhow.workspace = true
 libc.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
-ds5bridge-protocol = { path = "../ds5bridge-protocol" }
+ds5bridge-core = { path = "../ds5bridge-core" }
 
 [dev-dependencies]
 tempfile = "3"

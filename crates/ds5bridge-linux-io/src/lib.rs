@@ -6,7 +6,7 @@
 //! claiming through `/run` udev rules (`access`), and the FunctionFS HID
 //! transport for the gadget side (`gadget`).
 //!
-//! Depends only on `ds5bridge-protocol` below it. This crate is not
+//! Depends only on `ds5bridge-core` below it. This crate is not
 //! `forbid(unsafe_code)`: the ioctl and FunctionFS paths are the legitimate
 //! home for the `unsafe` the rest of the tree is kept free of.
 

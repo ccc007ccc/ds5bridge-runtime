@@ -1,0 +1,48 @@
+{
+  "contract": "ds5bridge.kernel-requirements",
+  "version": 1,
+  "scope": "minimum interface consumed by ds5bridge-runtime",
+  "module_delivery": {
+    "owner": "downstream system integration",
+    "runtime_policy": "The runtime never downloads, builds, loads or removes kernel modules.",
+    "required_modules": ["ds5bridge_vhci", "ds5bridge_gadget"],
+    "required_dependencies": ["libcomposite", "u_audio", "usb_f_fs"],
+    "abi_authority": "The kernel repository owns module ABI and release qualification; this runtime contract does not invent an ABI number."
+  },
+  "kernel_objects": {
+    "configfs_root": "/sys/kernel/config/usb_gadget",
+    "udc": "ds5bridge-vhci-udc.0",
+    "udc_connect_gate": "/sys/bus/platform/devices/ds5bridge-vhci-udc.0/connect_ready",
+    "hid_poll_mode": "/sys/module/ds5bridge_vhci/parameters/hid_poll_mode",
+    "host_root": "/sys/devices/platform/ds5bridge-vhci-hcd.0",
+    "debug_events": "/sys/kernel/debug/ds5bridge_vhci/events"
+  },
+  "required_kernel_features": [
+    "configfs",
+    "functionfs",
+    "usb_gadget_udc",
+    "hidraw",
+    "uhid",
+    "usb_audio_class"
+  ],
+  "usb_contract": {
+    "vendor_id": "054c",
+    "product_id": "0ce6",
+    "interfaces": ["UAC1 control", "four-channel speaker/haptics playback", "two-channel microphone capture", "HID interrupt input/output"],
+    "hid_report_descriptor_sha256": "see ds5bridge-core usb constants and NATIVE_USB_BASELINE"
+  },
+  "runtime_paths": {
+    "functionfs": "<runtime-dir>/functionfs/ds5hid",
+    "microphone_sockets": "<runtime-dir>/mic-<address>.sock",
+    "control_socket": "<runtime-dir>/control.sock",
+    "settings": "<state-dir>/settings.json"
+  },
+  "downstream_preconditions": [
+    "Provide modules matching the running kernel and load them before starting the runtime.",
+    "Inject DS5BRIDGE_RUNTIME_DIR=<runtime-dir> into the BlueZ hook process.",
+    "Install udev access policy for hooked HID nodes; the runtime only creates a volatile per-controller claim while active.",
+    "Provide WirePlumber/PipeWire policy to hide the internal DS5BridgeInt card from ordinary host routing.",
+    "Start the runtime as root with exclusive ownership of <runtime-dir> and <state-dir>.",
+    "Provide mount, umount, udevadm, setfacl and bluetoothctl where the selected runtime paths require them."
+  ]
+}

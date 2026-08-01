@@ -1,107 +1,98 @@
-# DS5Bridge
+# DS5Bridge Runtime
 
 [English](README.md)
 
-DS5Bridge 让一只通过蓝牙连接的 DualSense 在 Linux 中表现为一只有线原生
-DualSense。游戏使用标准 Sony USB 接口，而不是项目私有的手柄 API：
+DS5Bridge Runtime 是 Linux 用户态数据通路：把一个经过 hook 的蓝牙
+DualSense 暴露成一个原生 USB DualSense。本仓库不包含前端、安装器、包管理器、
+内核构建器或服务管理器。
 
 ```text
-蓝牙 DualSense
-  -> BlueZ + ds5-uhid-hook
-  -> ds5bridged
-  -> ds5bridge 虚拟 HCD/UDC + ConfigFS
-  -> Sony 054c:0ce6 USB 复合设备
-       -> hid-playstation
-       -> snd-usb-audio + Sony UCM
+BlueZ + ds5bridge-bluez-hook
+        |
+        v
+ds5bridge-runtime --runtime-dir R --state-dir S
+        |
+        +-- hidraw / 蓝牙报告转换
+        +-- ConfigFS + FunctionFS 原生 USB 复合设备
+        +-- ALSA + Opus 扬声器、触觉和麦克风通路
+        +-- R/control.sock 换行 JSON 控制 socket
 ```
 
-目标功能包括按键、摇杆、触摸板、陀螺仪、电池、灯光、普通震动、自适应扳机、
-扬声器/耳机输出、两路音频触觉和麦克风输入，并且不要求逐个修改游戏。
+Runtime 是下游产品使用的组件。例如 SteamOS 可以由独立仓库中的 Decky
+插件提供界面；Decky 插件不属于本仓库。
 
-## 当前状态
+## 包含内容
 
-最新公开版本是**安装器预览版**，不是可工作的桥接正式版。Decky ZIP 和
-deb/RPM/Arch 包可以下载并验证安装路径，但激活会继续 fail-closed：
+- `ds5bridge-core`：协议、USB 描述符、CRC、telemetry 和诊断。
+- `ds5bridge-linux-io`：hidraw、传输、FunctionFS 和临时手柄访问 claim。
+- `ds5bridge-audio`：ALSA、Opus 以及固定缓冲音频/触觉处理。
+- `ds5bridge-runtime`：supervisor、原生会话和控制服务。
+- `ds5bridge-bluez-hook`：注入 BlueZ 的独立 `cdylib`。
 
-- 已签名的稳定内核索引还没有预编译 bundle；
-- 已发布的本地构建源码声明产品 Stage 7；
-- 当前用户态要求通过资格验收的 Stage 8 bundle。
+Runtime 消费下游已经准备好的内核接口，不负责构建、下载、加载、停止或删除
+内核模块，也不安装 udev、WirePlumber、BlueZ 或 systemd 配置。
 
-SteamOS 是唯一做过手柄硬件验证的平台。Debian、RPM 和 Arch 包通过了可复现
-构建与包契约测试，但没有在这些发行版上做安装、运行或硬件测试。
+## 启动
 
-原生描述符、HID、音频和清理路径已经在 SteamOS 上完成了大量验证。剩余产品
-门槛包括干净安装与重复重连、代表性的 Steam Input/原生 Linux/Proton 软件、
-耳机路由，以及人工音频和麦克风验收。详见[路线图](docs/ROADMAP.zh-CN.md)。
+下游监督器必须提供绝对路径、私有目录，并以 root 启动：
 
-## 下载
+```sh
+ds5bridge-runtime \
+  --runtime-dir /run/my-product/ds5bridge \
+  --state-dir /var/lib/my-product/ds5bridge \
+  --control-uid 1000
+```
 
-请使用 [GitHub Releases 页面](https://github.com/ccc007ccc/ds5bridge/releases)。
-SteamOS 用户应下载带版本号的 `ds5bridge-decky-*.zip`，不要下载 GitHub
-自动生成的源码压缩包。同一 Release 还包含 deb、RPM、Arch x86_64 包、
-`packages.json` 和 `SHA256SUMS`。
+`--control-uid` 可选。不提供时控制 socket 仅服务自身可用；Runtime 不会从
+logind、`sudo` 或环境变量猜桌面用户。`--no-auto`、`--mic`、`--no-mic`、
+`--seconds`、`--quiet` 和 `--diagnostic-log` 是运行/测试选项。详见
+[下游接入](docs/DOWNSTREAM_INTEGRATION.zh-CN.md)。
 
-安装、卸载和清理行为见[安装说明](docs/INSTALLATION.zh-CN.md)，附件名称和完整性
-验证见[发布说明](docs/RELEASES.zh-CN.md)。
+加载 hook 的 BlueZ 进程必须使用同一个绝对目录设置
+`DS5BRIDGE_RUNTIME_DIR`。Hook 只读取一次该变量，快速路径 fail-open，麦克风帧
+只会发送到该目录。
 
-## 仓库边界
+## 合同
 
-本仓库负责用户态：
+机器可读合同位于 [`contracts/`](contracts/)：
 
-- 蓝牙占用、UHID hook 和报告转换；
-- 原生 USB 会话、Opus/音频桥接与生命周期监督；
-- `ds5bridged`、控制协议、Decky 和桌面前端；
-- 普通 Linux 打包和经过验证的内核 bundle 消费端。
-
-独立的
-[`ds5bridge-kernel`](https://github.com/ccc007ccc/ds5bridge-kernel)
-仓库负责两个内核模块、固定目标构建器、资格测试和已签名内核发布。Decky ZIP
-和普通 Linux 包都不得包含 `.ko`。
-
-## 安全模型
-
-- 模块必须精确匹配完整 `uname -r`、架构、ABI、描述符契约和已验证 manifest。
-- 模块只在开机后加载，不进入 initramfs，也不成为启动关键路径。
-- Decky 安装只启动管理 daemon，不重启 Bluetooth 或 WirePlumber，也不加载模块；
-  普通 Linux 包仍只把服务设为以后开机启用。
-- 只有模块加载后才显示“完成首次设置”，并单独确认刷新 WirePlumber 和重启
-  Bluetooth；所有蓝牙设备都会断开。
-- 运行与清理只处理能精确证明归属的项目对象；有歧义或属于其他程序的
-  ConfigFS、UDC、udev 和状态对象一律 fail-closed。
-- 清理失败会阻止自动重试，直到精确恢复成功。
+- [`features.v1.json`](contracts/features.v1.json)：真实已实现功能，并明确本仓库
+  不负责的部分。
+- [`control-api.v1.json`](contracts/control-api.v1.json)：协议 18、方法、事件和
+  稳定错误类别。
+- [`kernel-requirements.v1.json`](contracts/kernel-requirements.v1.json)：最小内核
+  对象和下游前置条件。
 
 ## 开发
 
-SteamOS 是运行宿主，不是编译环境。Rust 和 UI 都在 `dev` distrobox 中构建：
+SteamOS 宿主不可变。请在 `dev` distrobox 中构建和测试：
 
 ```sh
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge && \
-   cargo fmt --all -- --check && \
-   cargo test --workspace --locked && \
-   cargo clippy --workspace --locked --all-targets -- -D warnings && \
-   cargo build --workspace --locked --release'
-
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge/ui && \
-   pnpm install --frozen-lockfile && pnpm verify && pnpm package'
+distrobox enter dev -- bash -lc '
+  cd /home/deck/Code/Steam/ds5bridge-runtime &&
+  cargo fmt --all -- --check &&
+  cargo test --workspace --all-targets --locked &&
+  cargo clippy --workspace --all-targets --locked -- -D warnings &&
+  cargo build --workspace --locked --release
+'
 ```
 
-内核只能使用 `ds5bridge-kernel` 中的固定构建器编译；不要为本项目向 SteamOS
-宿主安装内核头文件、GCC 或 DKMS。详见[开发说明](docs/DEVELOPMENT.zh-CN.md)。
+硬件资格测试是显式操作，并使用单独维护的内核仓库。普通构建和测试不会修改
+宿主或加载模块。
 
 ## 文档
 
-- [文档索引](docs/README.zh-CN.md)
-- [产品契约](docs/SPEC.zh-CN.md)
-- [架构](docs/ARCHITECTURE.zh-CN.md)
+- [架构](docs/ARCHITECTURE.zh-CN.md) / [Architecture](docs/ARCHITECTURE.md)
+- [功能](docs/FEATURES.zh-CN.md) / [Features](docs/FEATURES.md)
+- [控制 API](docs/CONTROL_API.md)
+- [内核接口](docs/KERNEL_INTERFACE.md)
+- [下游接入](docs/DOWNSTREAM_INTEGRATION.zh-CN.md) /
+  [Downstream integration](docs/DOWNSTREAM_INTEGRATION.md)
+- [开发](docs/DEVELOPMENT.zh-CN.md) / [Development](docs/DEVELOPMENT.md)
 - [蓝牙协议](docs/PROTOCOL.zh-CN.md)
-- [实测原生 USB 基线](docs/NATIVE_USB_BASELINE.zh-CN.md)
-- [安装与生命周期](docs/INSTALLATION.zh-CN.md)
-- [开发与验证](docs/DEVELOPMENT.zh-CN.md)
-- [发布](docs/RELEASES.zh-CN.md)
-- [路线图](docs/ROADMAP.zh-CN.md)
+- [原生 USB 基线](docs/NATIVE_USB_BASELINE.zh-CN.md)
+- [迁移审计](docs/MIGRATION_MATRIX.md)
 
 ## 许可证
 
-主仓库代码采用 [MIT License](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。

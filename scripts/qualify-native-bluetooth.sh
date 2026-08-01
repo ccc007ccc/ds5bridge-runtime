@@ -11,6 +11,7 @@ helper="$repo_dir/target/release/ds5-native-qualify"
 host_checker="$repo_dir/target/release/ds5-native-host-check"
 host_reports=64
 artifact_root=
+runtime_dir=${DS5BRIDGE_RUNTIME_DIR:-/run/ds5bridge}
 sony_identity_token=
 sony_identity_requested=false
 readonly ready_timeout=20
@@ -21,6 +22,7 @@ usage() {
         'usage: qualify-native-bluetooth.sh [--seconds N] [--target ID]' \
         '       [--kernel-repo DIR] [--artifact-root DIR] [--helper FILE]' \
         '       [--host-checker FILE] [--host-reports N]' \
+        '       [--runtime-dir DIR]' \
         '       [--sony-identity-token TOKEN]' \
         '' \
         'Runs one bounded Bluetooth-to-native-USB qualification cycle.' \
@@ -72,6 +74,11 @@ while (($#)); do
             host_reports=$2
             shift 2
             ;;
+        --runtime-dir)
+            require_value "$@"
+            runtime_dir=$2
+            shift 2
+            ;;
         --sony-identity-token)
             require_value "$@"
             sony_identity_token=$2
@@ -109,6 +116,10 @@ for command in jq realpath uname; do
     }
 done
 kernel_repo=$(cd -- "$kernel_repo" && pwd -P)
+[[ $runtime_dir == /* ]] || {
+    printf -- '--runtime-dir must be absolute\n' >&2
+    exit 2
+}
 targets_file="$kernel_repo/kernel/targets/targets.json"
 [[ -f $targets_file ]] || {
     printf 'kernel target lock is missing: %s\n' "$targets_file" >&2
@@ -220,11 +231,7 @@ if find /run/udev/rules.d /etc/udev/rules.d -maxdepth 1 -type f \
     printf 'an existing ds5bridge controller claim is active; refusing to replace it\n' >&2
     exit 1
 fi
-[[ ! -e /run/udev/rules.d/61-ds5bridge-internal-audio.rules ]] || {
-    printf 'an internal-audio rule already exists; refusing to adopt it\n' >&2
-    exit 1
-}
-if pgrep -x ds5bridged >/dev/null || \
+if pgrep -f '(^|/)ds5bridge-runtime( |$)' >/dev/null || \
     pgrep -f '(^|/)ds5-native-qualify( |$)' >/dev/null || \
     pgrep -f '(^|/)ds5-native-host-check( |$)' >/dev/null; then
     printf 'another ds5bridge session is running\n' >&2
@@ -369,7 +376,7 @@ cleanup() {
     set +e
     terminate_qualifier || cleanup_failed=true
     if [[ -x $helper ]]; then
-        sudo -n "$helper" --recover-only || cleanup_failed=true
+        sudo -n "$helper" --runtime-dir "$runtime_dir" --recover-only || cleanup_failed=true
     fi
     if [[ $loaded_gadget == true && -d /sys/module/ds5bridge_gadget ]]; then
         sudo -n rmmod ds5bridge_gadget || cleanup_failed=true
@@ -389,12 +396,8 @@ cleanup() {
         printf 'native gadget remained after qualification\n' >&2
         cleanup_failed=true
     fi
-    if mountpoint -q /run/ds5bridge/functionfs/ds5hid 2>/dev/null; then
+    if mountpoint -q "$runtime_dir/functionfs/ds5hid" 2>/dev/null; then
         printf 'FunctionFS remained mounted after qualification\n' >&2
-        cleanup_failed=true
-    fi
-    if [[ -e /run/udev/rules.d/61-ds5bridge-internal-audio.rules ]]; then
-        printf 'internal-audio udev rule remained after qualification\n' >&2
         cleanup_failed=true
     fi
     if find /sys/class/sound/card[0-9]* -maxdepth 1 -name id -type f \
@@ -446,17 +449,18 @@ loaded_gadget=true
     exit 1
 }
 identity=non-Sony
-helper_arguments=(--seconds "$seconds")
+helper_arguments=(--runtime-dir "$runtime_dir" --seconds "$seconds")
 if [[ -n $sony_identity_token ]]; then
     identity=Sony
     helper_arguments+=(--sony-identity-token "$sony_identity_token")
 fi
 printf 'running %s-second %s native session for %s\n' \
     "$seconds" "$identity" "${hooked[0]}"
-sudo -n sh -c \
-    'printf "pid %s\n" "$$"; exec "$@"' \
-    sh "$helper" "${helper_arguments[@]}" \
-    >"$qualifier_log" 2>&1 &
+{
+    sudo -n sh -c \
+        'printf "pid %s\n" "$$"; exec "$@"' \
+        sh "$helper" "${helper_arguments[@]}"
+} >"$qualifier_log" 2>&1 &
 qualifier_launcher_pid=$!
 
 ready_deadline=$((SECONDS + ready_timeout))

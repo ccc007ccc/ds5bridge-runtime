@@ -1,0 +1,58 @@
+{
+  "contract": "ds5bridge.control-api",
+  "version": 1,
+  "protocol_version": 18,
+  "transport": {
+    "type": "unix_stream",
+    "encoding": "newline_delimited_json",
+    "socket": "<runtime-dir>/control.sock",
+    "authorization": "the runtime service uid and the explicitly supplied control uid only"
+  },
+  "request": {
+    "fields": {
+      "id": "optional unsigned integer",
+      "method": "string",
+      "params": "object, default {}"
+    },
+    "notification": "Omit id when no response is required."
+  },
+  "response": {
+    "fields": {
+      "version": 18,
+      "id": "unsigned integer",
+      "result": "present on success",
+      "error": "present on failure"
+    }
+  },
+  "events": {
+    "status": "sent when the controller/session state changes",
+    "telemetry": "sent after subscribe at the requested capped rate"
+  },
+  "methods": [
+    {"name": "status", "params": {}, "result": "Status"},
+    {"name": "settings.reset", "params": {"scope": "input | audio"}, "result": "Status"},
+    {"name": "input.poll", "params": {"mode": "250 | 500 | realtime"}, "result": "Status"},
+    {"name": "audio.set", "params": {"output_route": "optional: auto | builtin | headset | off", "haptics": "boolean?", "mic": "boolean?", "microphone_source": "optional: auto | builtin | headset | off"}, "result": "Status"},
+    {"name": "controller.tuning", "params": {"speaker_hardware_gain": "0..7?", "rumble_intensity_adjustment": "-100..100?", "haptics_intensity_adjustment": "-100..100?", "trigger_intensity_adjustment": "-100..100?"}, "result": "Status"},
+    {"name": "controller.idle_disconnect", "params": {"minutes": "0..60"}, "result": "Status"},
+    {"name": "audio.buffer", "params": {"len": "16..255?"}, "result": {"len": "integer"}},
+    {"name": "audio.pace", "params": {"interval_us": "15000..30000?"}, "result": {"interval_us": "integer"}},
+    {"name": "audio.trim", "params": {"reset": "boolean?", "speaker_left_mb": "integer?", "speaker_right_mb": "integer?", "haptics_left_mb": "integer?", "haptics_right_mb": "integer?", "microphone_mb": "integer?"}, "result": "Status"},
+    {"name": "audio.test", "params": {"tone": "boolean?", "tone_ms": "0..30000?", "rumble": "boolean?", "rumble_ms": "0..30000?", "strength": "0..255?"}, "result": "test durations"},
+    {"name": "subscribe", "params": {"hz": "1..60?"}, "result": {"hz": "integer", "capped": "boolean", "max_hz": 60}},
+    {"name": "unsubscribe", "params": {}, "result": {"hz": 0}},
+    {"name": "bridge.start", "params": {}, "result": "Status"},
+    {"name": "bridge.stop", "params": {}, "result": "Status plus was_running"}
+  ],
+  "errors": [
+    "bad_request",
+    "unknown_method",
+    "no_controller",
+    "not_bridged",
+    "busy",
+    "blocked",
+    "internal"
+  ],
+  "status_states": ["no_controller", "available", "bridged", "blocked"],
+  "compatibility": "A client must check response/event version before decoding fields."
+}

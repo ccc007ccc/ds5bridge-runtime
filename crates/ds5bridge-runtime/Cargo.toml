@@ -1,0 +1,20 @@
+[package]
+name = "ds5bridge-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ds5bridge-audio = { path = "../ds5bridge-audio" }
+ds5bridge-core = { path = "../ds5bridge-core" }
+ds5bridge-linux-io = { path = "../ds5bridge-linux-io" }
+
+[dev-dependencies]
+tempfile = "3"

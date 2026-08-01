@@ -4,114 +4,72 @@
 
 ## 环境规则
 
-SteamOS 是运行宿主。不要为了 DS5Bridge 向宿主安装通用编译工具链、内核头文件
-或 DKMS。
-
-- Rust、UI、Tauri 和安装包在 `distrobox enter dev` 中构建。
-- 内核模块只使用 `ds5bridge-kernel` 的固定容器。
-- 宿主命令只用于只读检查，或经过明确授权的运行测试。
-
-普通测试不会 suspend、hibernate、reboot、关闭蓝牙、配对手柄或强制重连。
-
-## Rust workspace
+SteamOS 是不可变运行宿主。不要为了本项目向宿主安装编译器、内核头文件、打包
+工具或分析工具。所有构建与测试都在 `dev` distrobox 中进行：
 
 ```sh
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge && \
-   cargo fmt --all -- --check && \
-   cargo test --workspace --all-targets --locked && \
-   cargo clippy --workspace --all-targets --locked -- -D warnings && \
-   cargo build --workspace --locked --release'
+distrobox enter dev -- bash -lc '
+  cd /home/deck/Code/Steam/ds5bridge-runtime &&
+  cargo fmt --all -- --check &&
+  cargo test --workspace --all-targets --locked &&
+  cargo clippy --workspace --all-targets --locked -- -D warnings &&
+  cargo build --workspace --locked --release
+'
 ```
 
-workspace 使用 Rust 1.85 并拒绝 Clippy warning。协议解析/序列化尽量保持纯函数；
-I/O ownership 放在 access、transport、native session 或 lifecycle 层。
+宿主命令只用于只读检查或经过明确授权的硬件资格测试。普通测试不会配对/断开
+手柄、加载模块、重启 BlueZ、挂载 FunctionFS、睡眠、重启或关机。
 
-## UI 与 Decky
+## Workspace 规则
 
-```sh
-distrobox enter dev -- bash -lc \
-  'cd /home/deck/Code/Steam/ds5bridge/ui && \
-   pnpm install --frozen-lockfile && \
-   pnpm verify && \
-   pnpm package'
+依赖方向保持精简；下列箭头表示“依赖于”：
+
+```text
+ds5bridge-linux-io   -> ds5bridge-core
+ds5bridge-audio      -> ds5bridge-core + ds5bridge-linux-io
+ds5bridge-runtime    -> ds5bridge-core + ds5bridge-linux-io + ds5bridge-audio
+ds5bridge-bluez-hook -> ds5bridge-core
 ```
 
-`pnpm verify` 构建、类型检查并测试所有适用 package。TypeScript 开启 unused
-local/parameter 门禁。Decky packager 验证 API version、root flag、固定 payload
-manifest、mode 和 hash，并递归拒绝链接与 `.ko`。
+协议/描述符纯逻辑放 `core`；Linux syscall 与 unsafe 边界放 `linux-io`；codec 和
+固定缓冲放 `audio`；会话/进程编排放 `runtime`。Hook 始终是独立 `cdylib`，不得
+链接 runtime 或 audio crate。
 
-桌面与 Decky 必须共享 `@ds5bridge/core` 和 `@ds5bridge/components`，不得
-在某个 shell 内再实现第二套协议或设置模型。
+除非有实测边界，不引入 async runtime、provider 框架、安装器抽象或新 crate。
+保持单一手柄 writer、有界固定容量队列和稳态无音频缓冲分配。
 
-Decky Loader 按文件位置导入插件根目录的 `main.py`，Python module path 只增加
-`DECKY_PLUGIN_DIR/py_modules`。因此 backend helper 必须位于该目录下的
-`ds5bridge_backend` package；即使根目录导入在开发 shell 中可用，对 Loader
-仍是错误。Python 测试与 staged-payload verifier 会在禁止写 bytecode 的情况下
-复现这一 Loader 边界，ZIP 审计也拒绝 Python cache。
+## 合同
 
-浏览器焦点不等于 Steam 手柄焦点。桌面保留共享 HTML panel；Decky 单独拥有只负责
-呈现的纵向页面栈，使用 CommonUI 的 `Field`、`ToggleField`、`DropdownItem` 和
-`SliderField`，两边仍共享同一个 `Bridge` hook 与 core type。生命周期确认必须留在
-当前页面，不能把连接控制器交给脱离渲染树的 Modal。
-概览不得拦截 B，每个子页通过 `Focusable.onCancelButton` 返回父页。Decky 不得出现
-横排的独立焦点目标：应改用下拉、滑杆或纵向全宽 action。测试必须覆盖启动、B
-导航，以及有符号滑杆的左右边界。
+公开行为变化必须在同一提交中同步机器合同与文档：
 
-## Tauri 与普通包
+- `contracts/features.v1.json`
+- `contracts/control-api.v1.json`
+- `contracts/kernel-requirements.v1.json`
 
-```sh
-distrobox enter dev -- cargo build \
-  --manifest-path /home/deck/Code/Steam/ds5bridge/ui/desktop/src-tauri/Cargo.toml \
-  --locked --release
+合同测试属于 `cargo test`；生产 runtime 不读取这些 JSON。
 
-distrobox enter dev -- python3 packaging/linux/build-packages.py \
-  --source-date-epoch "$(git show -s --format=%ct HEAD)"
-distrobox enter dev -- python3 packaging/linux/verify-packages.py dist/packages
-distrobox enter dev -- python3 -m unittest \
-  packaging/linux/tests/test_package_contract.py
-```
+## 诊断
 
-Release 要在两个独立目录各构建一次 deb/RPM/Arch，并比较全部包和
-`packages.json`。验证器解析真实包格式、maintainer script、依赖、owner、mode、
-glibc symbol 上限和 payload hash。
-
-## 内核集成
-
-主仓库只包含消费端契约。在相邻内核仓库执行：
-
-```sh
-./scripts/kernel/build-local.sh \
-  --target steamos-3.8-neptune-616-drm-exec-x86_64
-```
-
-固定 builder 准备完成后，编译容器禁网。普通构建不加载模块。加载或 native
-composite 资格测试必须完整匹配目标 `uname -r`、获得明确授权，并确认宿主可
-安全失去临时虚拟设备。
-
-## 安全诊断
+仓库保留只读采集和显式资格工具：
 
 | 工具 | 用途 |
 | --- | --- |
-| `scripts/capture-dualsense-baseline.sh` | 只读 USB/蓝牙描述符与 Feature 基线 |
-| `scripts/run-host-diagnostic.sh` | 有界收集宿主状态和日志 |
-| `scripts/qualify-native-bluetooth.sh` | 明确授权的 live native-session 资格测试 |
-| `scripts/reproduce-kernel-freeze.sh` | 受控故障复现，不是普通测试 |
-| `scripts/verify-release-tag.py` | tag/version/release 输入契约 |
-| `packaging/linux/verify-packages.py` | 真实包结构与 payload 验证 |
+| `scripts/capture-dualsense-baseline.sh` | 采集 USB/HID/音频基线 |
+| `scripts/dump-hid-features.pl` | 按 HID 描述符读取 Feature 报告 |
+| `scripts/qualify-native-bluetooth.sh` | 使用相邻内核仓库做显式端到端硬件资格测试 |
+| `ds5-diag-collector` | 有界采集内核诊断 ring |
+| `ds5-native-host-check` | 主机侧原生 HID 枚举和报告检查 |
+| `ds5-native-qualify` | 一次有界原生会话或残留恢复 |
 
-`tools/` 下的 Windows inspection helper 用于对比原生描述符、HID、音频和插件，
-不是 Linux 运行依赖。
-
-原始抓包和诊断可能包含手柄标识、校准、路径和日志，应在 Git 外以私有权限保存。
-禁止提交发布私钥、密码、`.ko`、包构建树或实体设备身份。
+`tools/` 下的 Windows 工具用于协议证据，不是 runtime 依赖。采集内容可能包含
+手柄标识和校准数据，应以私有权限保存在 Git 之外。
 
 ## 变更清单
 
-1. 改生命周期前先读产品和 ownership 契约。
-2. 保留 dirty worktree 中的用户改动。
-3. 为解析、状态迁移和失败回滚补定向测试。
-4. 在 distrobox 跑 Rust/UI 门禁。
-5. 构建输入变化时跑包或内核双构建。
-6. 检查文档链接和两种语言。
-7. 硬件声明不得超过证据；SteamOS 结果不能证明其他发行版。
+1. 保留脏工作树中的无关修改。
+2. 模块交付、服务管理和 UI 不得回流本仓库。
+3. 解析、所有权和回滚变化要补聚焦测试。
+4. 在 `dev` 中运行完整 workspace 门禁。
+5. 校验所有合同 JSON 和文档链接。
+6. 只有用户明确授权才运行硬件资格测试。
+7. 行为、合同、CI 和测试一致后停止，不追逐没有证据的微优化。

@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use ds5bridge_core::usb::HidControlState;
 use ds5bridge_linux_io::gadget::functionfs::{
     Error as FunctionFsError, Event, FunctionFsHid, FunctionFsInput, FunctionFsOutput,
 };
 use ds5bridge_linux_io::hidraw::HidRaw;
-use ds5bridge_protocol::usb::HidControlState;
 
 const INPUT_REPORT_LENGTH: usize = 64;
 const OUTPUT_REPORT_LENGTH: usize = 48;

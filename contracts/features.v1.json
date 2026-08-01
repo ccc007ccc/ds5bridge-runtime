@@ -1,0 +1,103 @@
+{
+  "contract": "ds5bridge.features",
+  "version": 1,
+  "runtime": "ds5bridge-runtime",
+  "status": "implemented",
+  "features": [
+    {
+      "id": "bridge.native_usb",
+      "state": "implemented",
+      "description": "Republish one hooked Bluetooth DualSense as one native USB composite DualSense.",
+      "controls": ["bridge.start", "bridge.stop"],
+      "requires": ["kernel.native_transport", "integration.bluez_hook"]
+    },
+    {
+      "id": "input.wired_reports",
+      "state": "implemented",
+      "description": "Expose buttons, sticks, touchpad, sensors, battery, LEDs and controller feature reports through the native HID surface.",
+      "controls": ["input.poll"]
+    },
+    {
+      "id": "feedback.rumble",
+      "state": "implemented",
+      "description": "Forward game-owned rumble with an optional signed intensity adjustment.",
+      "controls": ["controller.tuning"]
+    },
+    {
+      "id": "feedback.haptics",
+      "state": "implemented",
+      "description": "Map the rear stereo audio channels to the two HD haptic actuators.",
+      "controls": ["audio.set", "audio.trim", "controller.tuning"]
+    },
+    {
+      "id": "feedback.adaptive_triggers",
+      "state": "implemented",
+      "description": "Forward adaptive-trigger state with an optional signed intensity adjustment.",
+      "controls": ["controller.tuning"]
+    },
+    {
+      "id": "audio.speaker",
+      "state": "implemented",
+      "description": "Carry host speaker audio through the native four-channel UAC path.",
+      "controls": ["audio.set", "audio.buffer", "audio.pace", "audio.trim", "controller.tuning"]
+    },
+    {
+      "id": "audio.microphone",
+      "state": "implemented",
+      "description": "Carry the controller microphone through the private Bluetooth side channel and native UAC capture path.",
+      "controls": ["audio.set", "audio.trim"]
+    },
+    {
+      "id": "audio.self_test",
+      "state": "implemented",
+      "description": "Play a bounded tone and optional rumble while a bridge session is active.",
+      "controls": ["audio.test"]
+    },
+    {
+      "id": "runtime.settings",
+      "state": "implemented",
+      "description": "Persist input, audio and controller tuning at a downstream-provided state path.",
+      "controls": ["settings.reset"]
+    },
+    {
+      "id": "runtime.telemetry",
+      "state": "implemented",
+      "description": "Publish link rate, gaps, bridge latency, stalls, audio counters and microphone level.",
+      "controls": ["status", "subscribe", "unsubscribe"]
+    },
+    {
+      "id": "controller.idle_disconnect",
+      "state": "implemented",
+      "description": "Ask BlueZ to disconnect the active controller after a configured input-idle period.",
+      "controls": ["controller.idle_disconnect"]
+    },
+    {
+      "id": "integration.bluez_hook",
+      "state": "implemented",
+      "description": "A fail-open BlueZ preload hook rewrites DualSense UHID creation and report framing.",
+      "artifact": "ds5bridge-bluez-hook"
+    }
+  ],
+  "diagnostics": [
+    "controller_state",
+    "hid_report_rate",
+    "link_quality",
+    "input_gap_percentiles",
+    "bridge_latency_percentiles",
+    "transport_errors",
+    "speaker_frames",
+    "microphone_frames",
+    "microphone_peak",
+    "audio_errors"
+  ],
+  "not_owned_here": [
+    "kernel_module_build",
+    "kernel_module_download",
+    "kernel_module_load",
+    "kernel_module_remove",
+    "udev_rule_installation",
+    "wireplumber_configuration",
+    "service_supervision",
+    "user_interface"
+  ]
+}

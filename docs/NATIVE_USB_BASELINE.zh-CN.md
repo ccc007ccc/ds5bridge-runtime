@@ -67,7 +67,7 @@
 | 5 | capture mute | 反向 boolean | off/on |
 
 Linux v6.16.12 的公开范围推导出播放 resolution 256、录音 resolution 122。
-Stage 8 candidate 使用这些值。录音 `GET_RES` 尚未在自然枚举时保留 raw
+Native composite 使用这些值。录音 `GET_RES` 尚未在自然枚举时保留 raw
 usbmon payload；不能为了采集而解绑正在使用的 `snd-usb-audio`。
 
 ## 原生 HID

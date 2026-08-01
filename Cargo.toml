@@ -1,11 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["crates/ds5-audio", "crates/ds5-bridge", "crates/ds5-control", "crates/ds5bridge-linux-io", "crates/ds5bridge-protocol", "crates/ds5-uhid-hook"]
+members = [
+    "crates/ds5bridge-audio",
+    "crates/ds5bridge-bluez-hook",
+    "crates/ds5bridge-core",
+    "crates/ds5bridge-linux-io",
+    "crates/ds5bridge-runtime",
+]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
+version = "0.2.0-alpha.1"
 
 [workspace.dependencies]
 alsa = "0.9.1"

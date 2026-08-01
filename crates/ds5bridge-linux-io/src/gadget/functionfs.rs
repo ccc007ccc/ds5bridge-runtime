@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ds5bridge_protocol::usb::{
+use ds5bridge_core::usb::{
     functionfs_empty_strings_block, functionfs_hid_descriptor_block, ControlRequest,
     HidControlAction, HidControlState, HidReportType,
 };

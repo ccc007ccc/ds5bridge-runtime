@@ -266,10 +266,16 @@ done
 
 (
     cd -- "$capture_dir" || exit 1
-    find . -type f ! -name SHA256SUMS -print0 \
+    manifest_tmp=$(mktemp) || exit 1
+    trap 'rm -f -- "$manifest_tmp"' EXIT
+    if ! find . -type f ! -name SHA256SUMS -print0 \
         | sort -z \
-        | xargs -0 sha256sum > SHA256SUMS
-)
+        | xargs -0 sha256sum > "$manifest_tmp"; then
+        exit 1
+    fi
+    mv -- "$manifest_tmp" SHA256SUMS || exit 1
+    trap - EXIT
+) || exit 1
 
 printf 'capture_dir=%s\n' "$capture_dir"
 printf 'devices=%d\n' "${#hid_devices[@]}"

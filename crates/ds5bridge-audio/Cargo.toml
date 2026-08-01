@@ -1,0 +1,17 @@
+[package]
+name = "ds5bridge-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "ds5bridge_audio"
+
+[dependencies]
+alsa.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+opus.workspace = true
+ds5bridge-linux-io = { path = "../ds5bridge-linux-io" }
+ds5bridge-core = { path = "../ds5bridge-core" }
