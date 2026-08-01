@@ -190,6 +190,7 @@ class Fixture:
         self.package = self.root / "package"
         self.package.mkdir(mode=0o755)
         self.state_parent = self.root / "var/lib"
+        self.scratch_parent = self.root / "var/tmp"
         self.systemd = self.root / "etc/systemd/system"
         self.xdg = self.root / "etc/xdg"
         self.runtime_socket = self.root / "run/ds5bridge/control.sock"
@@ -209,6 +210,7 @@ class Fixture:
         self.boot_id = self.root / "proc/sys/kernel/random/boot_id"
         for directory in (
             self.state_parent,
+            self.scratch_parent,
             self.systemd,
             self.xdg,
             self.runtime_socket.parents[1],
@@ -223,6 +225,7 @@ class Fixture:
         self.layout = bootstrap.Layout(
             self.package,
             state_parent=self.state_parent,
+            scratch_parent=self.scratch_parent,
             systemd_root=self.systemd,
             xdg_root=self.xdg,
             runtime_socket=self.runtime_socket,
@@ -829,6 +832,39 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(result["purge_available"])
         self.assertEqual(result["purge_blocked_reason"], "no_retained_state")
         self.assertFalse(self.fixture.layout.state_root.exists())
+
+    def test_deferred_uninstall_purges_external_build_scratch_without_state_root(self) -> None:
+        scratch = self.fixture.layout.build_scratch_root
+        builds = scratch / "kernel-builds"
+        workspace = builds / ".build-5-1"
+        for directory in (scratch, builds, workspace):
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
+        write_file(
+            workspace / "workspace.json",
+            (
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "kind": "ds5bridge_local_build",
+                        "build_uid": os.geteuid(),
+                        "build_gid": os.getegid(),
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode(),
+            0o600,
+        )
+        manager = self.fixture.manager(Runner())
+
+        status = manager.cleanup_status()
+        self.assertTrue(status["retained_state"])
+        result = manager.purge_for_uninstall()
+
+        self.assertTrue(result["purged"])
+        self.assertFalse(result["retained_state"])
+        self.assertFalse(scratch.exists())
 
     def test_deferred_uninstall_uses_verified_installed_tree_after_plugin_removal(self) -> None:
         build_package(self.fixture.package, "0.1.0")

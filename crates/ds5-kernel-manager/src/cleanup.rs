@@ -42,7 +42,8 @@ pub struct CleanupPaths {
     pub state_path: PathBuf,
     pub cache_root: PathBuf,
     pub download_root: PathBuf,
-    pub build_root: PathBuf,
+    pub legacy_build_root: PathBuf,
+    pub scratch_root: PathBuf,
 }
 
 impl CleanupPaths {
@@ -50,13 +51,15 @@ impl CleanupPaths {
         state_path: impl Into<PathBuf>,
         cache_root: impl Into<PathBuf>,
         download_root: impl Into<PathBuf>,
-        build_root: impl Into<PathBuf>,
+        legacy_build_root: impl Into<PathBuf>,
+        scratch_root: impl Into<PathBuf>,
     ) -> Self {
         Self {
             state_path: state_path.into(),
             cache_root: cache_root.into(),
             download_root: download_root.into(),
-            build_root: build_root.into(),
+            legacy_build_root: legacy_build_root.into(),
+            scratch_root: scratch_root.into(),
         }
     }
 
@@ -75,7 +78,7 @@ impl CleanupPaths {
         for (path, name) in [
             (&self.cache_root, "cache"),
             (&self.download_root, "downloads"),
-            (&self.build_root, "builds"),
+            (&self.legacy_build_root, "builds"),
         ] {
             if path.parent() != Some(root)
                 || path.file_name().and_then(|value| value.to_str()) != Some(name)
@@ -84,6 +87,16 @@ impl CleanupPaths {
             }
         }
         Ok(root)
+    }
+
+    fn scratch_parent(&self) -> CleanupResult<&Path> {
+        if self.scratch_root.file_name().and_then(|name| name.to_str()) != Some("kernel-builds") {
+            return Err(CleanupError::InvalidLayout);
+        }
+        self.scratch_root
+            .parent()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("ds5bridge"))
+            .ok_or(CleanupError::InvalidLayout)
     }
 }
 
@@ -553,6 +566,67 @@ struct BuildWorkspaceReceipt {
     build_gid: u32,
 }
 
+/// Remove only interrupted local-build workspaces from both the legacy
+/// persistent location and the external scratch filesystem. Installed module
+/// candidates, manager state and downloads are deliberately retained.
+pub fn remove_managed_build_residue(
+    paths: &CleanupPaths,
+    contract: &Contract,
+    mut progress: impl FnMut(CleanupProgress),
+) -> CleanupResult<CleanupReport> {
+    let root = paths.kernel_root()?;
+    let scratch_parent = paths.scratch_parent()?;
+    let legacy_present = match fs::symlink_metadata(&paths.legacy_build_root) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => return Err(io_error(&paths.legacy_build_root, source)),
+    };
+    let scratch_present = match fs::symlink_metadata(scratch_parent) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => return Err(io_error(scratch_parent, source)),
+    };
+    if !legacy_present && !scratch_present {
+        return Ok(CleanupReport::default());
+    }
+
+    let owner = rustix::process::geteuid().as_raw();
+    let mut planner = Planner::new(contract);
+    let mut sync_parents = BTreeSet::new();
+    progress(CleanupProgress::ValidatingResidue);
+
+    if legacy_present {
+        require_directory(root, owner, &[0o700, 0o711, 0o755])?;
+        planner.validate_builds(&paths.legacy_build_root)?;
+        sync_parents.insert(root.to_owned());
+    }
+
+    if scratch_present {
+        let parent_metadata = require_directory(scratch_parent, owner, &[0o700, 0o711])?;
+        let entries = planner.entries(scratch_parent)?;
+        if entries.iter().any(|(name, _)| name != "kernel-builds") {
+            let path = entries
+                .into_iter()
+                .find(|(name, _)| name != "kernel-builds")
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| scratch_parent.to_owned());
+            return Err(CleanupError::UnsafePath(path));
+        }
+        if entries.iter().any(|(name, _)| name == "kernel-builds") {
+            planner.validate_builds(&paths.scratch_root)?;
+        }
+        planner.record_directory(scratch_parent, &parent_metadata);
+        sync_parents.insert(
+            scratch_parent
+                .parent()
+                .ok_or(CleanupError::InvalidLayout)?
+                .to_owned(),
+        );
+    }
+
+    execute_cleanup_plan(planner, None, sync_parents, &mut progress)
+}
+
 pub fn remove_managed_kernel_state(
     paths: &CleanupPaths,
     contract: &Contract,
@@ -560,62 +634,115 @@ pub fn remove_managed_kernel_state(
     mut progress: impl FnMut(CleanupProgress),
 ) -> CleanupResult<CleanupReport> {
     let root = paths.kernel_root()?;
-    match fs::symlink_metadata(root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(CleanupReport::default())
-        }
+    let scratch_parent = paths.scratch_parent()?;
+    let root_present = match fs::symlink_metadata(root) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(source) => return Err(io_error(root, source)),
-        Ok(_) => {}
+    };
+    let scratch_present = match fs::symlink_metadata(scratch_parent) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => return Err(io_error(scratch_parent, source)),
+    };
+    if !root_present && !scratch_present {
+        return Ok(CleanupReport::default());
     }
 
     let owner = rustix::process::geteuid().as_raw();
-    let root_metadata = require_directory(root, owner, &[0o700, 0o711, 0o755])?;
     let mut planner = Planner::new(contract);
+    let mut lock = None;
+    let mut sync_parents = BTreeSet::new();
 
-    let entries = planner.entries(root)?;
-    if entries
-        .iter()
-        .any(|(name, _)| !matches!(name.as_str(), "state" | "cache" | "downloads" | "builds"))
-    {
-        let path = entries
-            .into_iter()
-            .find(|(name, _)| !matches!(name.as_str(), "state" | "cache" | "downloads" | "builds"))
-            .map(|(_, path)| path)
-            .unwrap_or_else(|| root.to_owned());
-        return Err(CleanupError::UnsafePath(path));
-    }
+    if root_present {
+        let root_metadata = require_directory(root, owner, &[0o700, 0o711, 0o755])?;
+        let entries = planner.entries(root)?;
+        if entries
+            .iter()
+            .any(|(name, _)| !matches!(name.as_str(), "state" | "cache" | "downloads" | "builds"))
+        {
+            let path = entries
+                .into_iter()
+                .find(|(name, _)| {
+                    !matches!(name.as_str(), "state" | "cache" | "downloads" | "builds")
+                })
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| root.to_owned());
+            return Err(CleanupError::UnsafePath(path));
+        }
 
-    let entry_names: BTreeSet<_> = entries.iter().map(|(name, _)| name.as_str()).collect();
-    let lock = if entry_names.contains("state") {
-        Some(StateLock::acquire(&paths.state_path)?)
+        let entry_names: BTreeSet<_> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        if entry_names.contains("state") {
+            lock = Some(StateLock::acquire(&paths.state_path)?);
+        }
+        progress(CleanupProgress::ValidatingState);
+        if let Some(lock) = lock.as_ref() {
+            planner.validate_state(paths, lock, current_identity)?;
+        }
+        progress(CleanupProgress::ValidatingCache);
+        if entry_names.contains("cache") {
+            planner.validate_cache(&paths.cache_root)?;
+        }
+        progress(CleanupProgress::ValidatingResidue);
+        if entry_names.contains("downloads") {
+            planner.validate_downloads(&paths.download_root)?;
+        }
+        if entry_names.contains("builds") {
+            planner.validate_builds(&paths.legacy_build_root)?;
+        }
+        planner.record_directory(root, &root_metadata);
+        sync_parents.insert(root.parent().ok_or(CleanupError::InvalidLayout)?.to_owned());
     } else {
-        None
-    };
-    progress(CleanupProgress::ValidatingState);
-    if let Some(lock) = lock.as_ref() {
-        planner.validate_state(paths, lock, current_identity)?;
+        progress(CleanupProgress::ValidatingState);
+        progress(CleanupProgress::ValidatingCache);
+        progress(CleanupProgress::ValidatingResidue);
     }
-    progress(CleanupProgress::ValidatingCache);
-    if entry_names.contains("cache") {
-        planner.validate_cache(&paths.cache_root)?;
-    }
-    progress(CleanupProgress::ValidatingResidue);
-    if entry_names.contains("downloads") {
-        planner.validate_downloads(&paths.download_root)?;
-    }
-    if entry_names.contains("builds") {
-        planner.validate_builds(&paths.build_root)?;
-    }
-    planner.record_directory(root, &root_metadata);
 
+    if scratch_present {
+        let parent_metadata = require_directory(scratch_parent, owner, &[0o700, 0o711])?;
+        let entries = planner.entries(scratch_parent)?;
+        if entries.iter().any(|(name, _)| name != "kernel-builds") {
+            let path = entries
+                .into_iter()
+                .find(|(name, _)| name != "kernel-builds")
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| scratch_parent.to_owned());
+            return Err(CleanupError::UnsafePath(path));
+        }
+        if entries.iter().any(|(name, _)| name == "kernel-builds") {
+            planner.validate_builds(&paths.scratch_root)?;
+        }
+        planner.record_directory(scratch_parent, &parent_metadata);
+        sync_parents.insert(
+            scratch_parent
+                .parent()
+                .ok_or(CleanupError::InvalidLayout)?
+                .to_owned(),
+        );
+    }
+
+    execute_cleanup_plan(
+        planner,
+        lock.as_ref().map(StateLock::path),
+        sync_parents,
+        &mut progress,
+    )
+}
+
+fn execute_cleanup_plan(
+    mut planner: Planner<'_>,
+    lock_path: Option<&Path>,
+    sync_parents: BTreeSet<PathBuf>,
+    progress: &mut impl FnMut(CleanupProgress),
+) -> CleanupResult<CleanupReport> {
     progress(CleanupProgress::RemovingUserStorage);
     for tree in &planner.plan.opaque {
         remove_opaque_as_user(tree)?;
     }
     progress(CleanupProgress::RemovingFiles);
     planner.plan.files.sort_by(|left, right| {
-        let left_lock = lock.as_ref().is_some_and(|lock| left.path == lock.path());
-        let right_lock = lock.as_ref().is_some_and(|lock| right.path == lock.path());
+        let left_lock = lock_path.is_some_and(|path| left.path == path);
+        let right_lock = lock_path.is_some_and(|path| right.path == path);
         left_lock
             .cmp(&right_lock)
             .then_with(|| left.path.cmp(&right.path))
@@ -637,7 +764,9 @@ pub fn remove_managed_kernel_state(
         fs::remove_dir(&directory.path).map_err(|source| io_error(&directory.path, source))?;
     }
     progress(CleanupProgress::Finalizing);
-    sync_directory(root.parent().ok_or(CleanupError::InvalidLayout)?)?;
+    for parent in sync_parents {
+        sync_directory(&parent)?;
+    }
     Ok(planner.plan.report)
 }
 
@@ -953,6 +1082,7 @@ mod tests {
             root.join("kernel/cache"),
             root.join("kernel/downloads"),
             root.join("kernel/builds"),
+            root.join("scratch/ds5bridge/kernel-builds"),
         )
     }
 
@@ -970,7 +1100,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
         save_state_atomic(&paths.state_path, &ManagerState::default()).unwrap();
-        for path in [&paths.cache_root, &paths.download_root, &paths.build_root] {
+        for path in [
+            &paths.cache_root,
+            &paths.download_root,
+            &paths.legacy_build_root,
+        ] {
             create_directory(path, 0o700);
         }
         let contract = Contract::embedded().unwrap();
@@ -1235,8 +1369,8 @@ mod tests {
     fn interrupted_receipted_build_workspace_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
-        create_directory(&paths.build_root, 0o700);
-        let workspace = paths.build_root.join(".build-123-1");
+        create_directory(&paths.legacy_build_root, 0o700);
+        let workspace = paths.legacy_build_root.join(".build-123-1");
         create_directory(&workspace, 0o700);
         let manager_uid = rustix::process::geteuid().as_raw();
         let receipt = serde_json::json!({
@@ -1260,5 +1394,92 @@ mod tests {
 
         assert_eq!(report.build_workspaces, 1);
         assert!(!root.path().join("kernel").exists());
+    }
+
+    #[test]
+    fn external_build_scratch_is_removed_when_kernel_state_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        create_directory(&paths.scratch_root, 0o700);
+        let workspace = paths.scratch_root.join(".build-77-3");
+        create_directory(&workspace, 0o700);
+        let receipt_path = workspace.join("workspace.json");
+        let receipt = serde_json::json!({
+            "schema": BUILD_WORKSPACE_SCHEMA,
+            "kind": "ds5bridge_local_build",
+            "build_uid": rustix::process::geteuid().as_raw(),
+            "build_gid": rustix::process::getegid().as_raw(),
+        });
+        fs::write(&receipt_path, format!("{receipt}\n")).unwrap();
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report =
+            remove_managed_kernel_state(&paths, &Contract::embedded().unwrap(), None, |_| {})
+                .unwrap();
+
+        assert_eq!(report.build_workspaces, 1);
+        assert!(!paths.scratch_root.exists());
+        assert!(!paths.scratch_root.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn build_residue_cleanup_retains_candidates_state_and_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        save_state_atomic(&paths.state_path, &ManagerState::default()).unwrap();
+        create_directory(&paths.cache_root, 0o700);
+        create_directory(&paths.download_root, 0o700);
+        let owner = rustix::process::geteuid().as_raw();
+        let group = rustix::process::getegid().as_raw();
+        for (build_root, name) in [
+            (&paths.legacy_build_root, ".build-10-1"),
+            (&paths.scratch_root, ".build-10-2"),
+        ] {
+            create_directory(build_root, 0o700);
+            let workspace = build_root.join(name);
+            create_directory(&workspace, 0o700);
+            let receipt_path = workspace.join("workspace.json");
+            let receipt = serde_json::json!({
+                "schema": BUILD_WORKSPACE_SCHEMA,
+                "kind": "ds5bridge_local_build",
+                "build_uid": owner,
+                "build_gid": group,
+            });
+            fs::write(&receipt_path, format!("{receipt}\n")).unwrap();
+            fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let report =
+            remove_managed_build_residue(&paths, &Contract::embedded().unwrap(), |_| {}).unwrap();
+
+        assert_eq!(report.build_workspaces, 2);
+        assert!(paths.state_path.exists());
+        assert!(paths.cache_root.exists());
+        assert!(paths.download_root.exists());
+        assert!(!paths.legacy_build_root.exists());
+        assert!(!paths.scratch_root.exists());
+        assert!(!paths.scratch_root.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn unknown_external_scratch_entry_refuses_before_kernel_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        save_state_atomic(&paths.state_path, &ManagerState::default()).unwrap();
+        let scratch_parent = paths.scratch_root.parent().unwrap();
+        create_directory(scratch_parent, 0o700);
+        fs::write(scratch_parent.join("foreign"), b"not managed").unwrap();
+
+        let error = remove_managed_kernel_state(
+            &paths,
+            &Contract::embedded().unwrap(),
+            Some(("boot", "kernel")),
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CleanupError::UnsafePath(_)));
+        assert!(paths.state_path.exists());
+        assert!(scratch_parent.join("foreign").exists());
     }
 }

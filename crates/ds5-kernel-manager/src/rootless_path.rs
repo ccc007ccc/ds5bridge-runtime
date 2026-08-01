@@ -1,10 +1,11 @@
 //! Temporarily expose one manager-owned build workspace to a rootless worker.
 //!
-//! The kernel manager keeps `/var/lib/ds5bridge/kernel`, `builds`, and each
+//! The kernel manager keeps the managed build parent, build root, and each
 //! build workspace private.  A rootless Podman process only needs directory
 //! traversal, so these three directories are pinned with `O_NOFOLLOW`, checked
-//! against the fixed layout, changed to `0711` for the lifetime of this guard,
-//! and restored through the pinned descriptors on every exit path.
+//! against one of the supported fixed layouts, changed to `0711` for the
+//! lifetime of this guard, and restored through the pinned descriptors on every
+//! exit path.
 
 use std::fs::{self, File};
 use std::io;
@@ -114,17 +115,26 @@ pub(crate) struct BuildTraversalGuard {
     exposed: bool,
 }
 
-pub(crate) fn normalize_build_root(builds: &Path, owner: u32) -> Result<(), TraversalError> {
-    if builds.file_name().and_then(|value| value.to_str()) != Some("builds") {
-        return Err(TraversalError::unsafe_path(builds));
-    }
-    let kernel = builds
+fn managed_build_parent(build_root: &Path) -> Result<&Path, TraversalError> {
+    let parent = build_root
         .parent()
-        .filter(|path| path.file_name().and_then(|value| value.to_str()) == Some("kernel"))
-        .ok_or_else(|| TraversalError::unsafe_path(builds))?;
+        .ok_or_else(|| TraversalError::unsafe_path(build_root))?;
+    let root_name = build_root.file_name().and_then(|value| value.to_str());
+    let parent_name = parent.file_name().and_then(|value| value.to_str());
+    if !matches!(
+        (parent_name, root_name),
+        (Some("kernel"), Some("builds")) | (Some("ds5bridge"), Some("kernel-builds"))
+    ) {
+        return Err(TraversalError::unsafe_path(build_root));
+    }
+    Ok(parent)
+}
+
+pub(crate) fn normalize_build_root(build_root: &Path, owner: u32) -> Result<(), TraversalError> {
+    let parent = managed_build_parent(build_root)?;
     let directories = [
-        PinnedDirectory::open(kernel, owner, &[0o700, 0o711, 0o755])?,
-        PinnedDirectory::open(builds, owner, &[0o700, 0o711])?,
+        PinnedDirectory::open(parent, owner, &[0o700, 0o711, 0o755])?,
+        PinnedDirectory::open(build_root, owner, &[0o700, 0o711])?,
     ];
     for directory in directories.iter().rev() {
         directory.require_same_path()?;
@@ -142,18 +152,14 @@ impl BuildTraversalGuard {
         if !build_workspace_name(name) {
             return Err(TraversalError::unsafe_path(workspace));
         }
-        let builds = workspace
+        let build_root = workspace
             .parent()
-            .filter(|path| path.file_name().and_then(|value| value.to_str()) == Some("builds"))
             .ok_or_else(|| TraversalError::unsafe_path(workspace))?;
-        let kernel = builds
-            .parent()
-            .filter(|path| path.file_name().and_then(|value| value.to_str()) == Some("kernel"))
-            .ok_or_else(|| TraversalError::unsafe_path(builds))?;
+        let parent = managed_build_parent(build_root)?;
 
         let directories = vec![
-            PinnedDirectory::open(kernel, owner, &[0o700, 0o711, 0o755])?,
-            PinnedDirectory::open(builds, owner, &[0o700, 0o711])?,
+            PinnedDirectory::open(parent, owner, &[0o700, 0o711, 0o755])?,
+            PinnedDirectory::open(build_root, owner, &[0o700, 0o711])?,
             PinnedDirectory::open(workspace, owner, &[0o700, 0o711])?,
         ];
         let mut nodes = directories
@@ -291,6 +297,15 @@ mod tests {
         (root, workspace)
     }
 
+    fn scratch_fixture() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("ds5bridge/kernel-builds/.build-123-4");
+        create_directory(workspace.parent().unwrap().parent().unwrap(), 0o700);
+        create_directory(workspace.parent().unwrap(), 0o700);
+        create_directory(&workspace, 0o700);
+        (root, workspace)
+    }
+
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
     }
@@ -311,6 +326,25 @@ mod tests {
         guard.restore().unwrap();
         assert_eq!(mode(kernel), 0o700);
         assert_eq!(mode(builds), 0o700);
+        assert_eq!(mode(&workspace), 0o700);
+    }
+
+    #[test]
+    fn external_scratch_layout_has_the_same_pinned_traversal_contract() {
+        let (_root, workspace) = scratch_fixture();
+        let parent = workspace.parent().unwrap().parent().unwrap();
+        let build_root = workspace.parent().unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let mut guard = BuildTraversalGuard::open(&workspace, owner).unwrap();
+
+        guard.expose().unwrap();
+        assert_eq!(mode(parent), 0o711);
+        assert_eq!(mode(build_root), 0o711);
+        assert_eq!(mode(&workspace), 0o711);
+
+        guard.restore().unwrap();
+        assert_eq!(mode(parent), 0o700);
+        assert_eq!(mode(build_root), 0o700);
         assert_eq!(mode(&workspace), 0o700);
     }
 

@@ -189,6 +189,67 @@ class PurgeTests(unittest.TestCase):
         self.assertEqual(set(removed), set(plan.categories))
         self.assertFalse(self.root.exists())
 
+    def test_external_build_scratch_is_validated_and_removed_with_retained_state(self) -> None:
+        scratch = Path(self.temporary.name) / "scratch/ds5bridge"
+        builds = scratch / "kernel-builds"
+        workspace = builds / ".build-9-2"
+        private_directory(scratch)
+        private_directory(builds)
+        private_directory(workspace)
+        write_json(
+            workspace / "workspace.json",
+            {
+                "schema": 1,
+                "kind": "ds5bridge_local_build",
+                "build_uid": self.owner,
+                "build_gid": os.getegid(),
+            },
+        )
+
+        plans = purge.inspect_managed_state(self.root, scratch, self.owner)
+
+        self.assertEqual(len(plans), 2)
+        self.assertIn(
+            "kernel_build_scratch",
+            {category for plan in plans for category in plan.categories},
+        )
+        removed = purge.execute_plans(plans)
+        self.assertIn("kernel_build_scratch", removed)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(scratch.exists())
+
+    def test_unknown_external_scratch_blocks_all_plans_before_mutation(self) -> None:
+        write_json(self.root / "settings.json", {"version": 1})
+        scratch = Path(self.temporary.name) / "scratch/ds5bridge"
+        private_directory(scratch)
+        write_file(scratch / "foreign", b"not managed")
+
+        with self.assertRaisesRegex(purge.PurgeError, "unexpected entries"):
+            purge.inspect_managed_state(self.root, scratch, self.owner)
+
+        self.assertTrue((self.root / "settings.json").exists())
+        self.assertTrue((scratch / "foreign").exists())
+
+    def test_external_build_workspace_uses_the_pinned_traversal_guard(self) -> None:
+        scratch = Path(self.temporary.name) / "scratch/ds5bridge"
+        workspace = scratch / "kernel-builds/.build-4-8"
+        private_directory(scratch)
+        private_directory(workspace.parent)
+        private_directory(workspace)
+
+        guard = purge._BuildTraversalGuard.open(workspace, self.owner)
+        try:
+            guard.expose()
+            self.assertEqual(scratch.stat().st_mode & 0o7777, 0o711)
+            self.assertEqual(workspace.parent.stat().st_mode & 0o7777, 0o711)
+            self.assertEqual(workspace.stat().st_mode & 0o7777, 0o711)
+        finally:
+            guard.close()
+
+        self.assertEqual(scratch.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(workspace.parent.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(workspace.stat().st_mode & 0o7777, 0o700)
+
     def test_signed_feedback_settings_schema_is_supported(self) -> None:
         write_json(
             self.root / "settings.json",

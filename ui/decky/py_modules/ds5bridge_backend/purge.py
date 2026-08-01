@@ -108,6 +108,8 @@ FIXED_RUNTIME_PATHS = (
     Path("/run/udev/rules.d/61-ds5bridge-internal-audio.rules"),
 )
 FIXED_RUNTIME_SOCKET = Path("/run/ds5bridge/control.sock")
+FIXED_BUILD_SCRATCH_PARENT = Path("/var/tmp/ds5bridge")
+FIXED_BUILD_SCRATCH_ROOT = FIXED_BUILD_SCRATCH_PARENT / "kernel-builds"
 PURGE_REQUEST_FILE = ".purge-request"
 
 
@@ -160,17 +162,17 @@ class _BuildTraversalGuard:
 
     @classmethod
     def open(cls, workspace: Path, owner: int) -> _BuildTraversalGuard:
-        builds = workspace.parent
-        kernel = builds.parent
+        build_root = workspace.parent
+        parent = build_root.parent
         if (
             BUILD_RE.fullmatch(workspace.name) is None
-            or builds.name != "builds"
-            or kernel.name != "kernel"
+            or (parent.name, build_root.name)
+            not in {("kernel", "builds"), ("ds5bridge", "kernel-builds")}
         ):
             raise PurgeError(f"invalid local-build traversal layout at {workspace}")
         specifications = (
-            (kernel, {0o700, 0o711, 0o755}),
-            (builds, {0o700, 0o711}),
+            (parent, {0o700, 0o711, 0o755}),
+            (build_root, {0o700, 0o711}),
             (workspace, {0o700, 0o711}),
         )
         directories: list[_PinnedTraversalDirectory] = []
@@ -1146,15 +1148,43 @@ def _validate_kernel(planner: _Planner, directory: Path) -> None:
         planner.categories.add("kernel_downloads")
 
     if "builds" in entries:
-        builds_metadata = planner.directory(entries["builds"], modes={0o700, 0o711})
-        for name, workspace in sorted(planner.entries(entries["builds"]).items()):
-            if BUILD_RE.fullmatch(name) is None:
-                raise PurgeError(f"unexpected local-build workspace {workspace}")
-            _validate_build_workspace(planner, workspace)
-        planner.add_directory(entries["builds"], builds_metadata)
+        _validate_build_root(planner, entries["builds"])
         planner.categories.add("kernel_builds")
 
     planner.add_directory(directory, metadata)
+
+
+def _validate_build_root(planner: _Planner, directory: Path) -> None:
+    metadata = planner.directory(directory, modes={0o700, 0o711})
+    for name, workspace in sorted(planner.entries(directory).items()):
+        if BUILD_RE.fullmatch(name) is None:
+            raise PurgeError(f"unexpected local-build workspace {workspace}")
+        _validate_build_workspace(planner, workspace)
+    planner.add_directory(directory, metadata)
+
+
+def _finish_plan(planner: _Planner, root: Path) -> PurgePlan:
+    directories = tuple(
+        sorted(planner.directories, key=lambda item: (-len(item.path.parts), str(item.path)))
+    )
+    files = tuple(
+        sorted(
+            planner.files,
+            key=lambda item: (
+                item.path.name == ".bootstrap.lock",
+                -len(item.path.parts),
+                str(item.path),
+            ),
+        )
+    )
+    return PurgePlan(
+        root=root,
+        files=files,
+        links=tuple(sorted(planner.links, key=lambda item: str(item.path))),
+        directories=directories,
+        opaque_trees=tuple(sorted(planner.opaque_trees, key=lambda item: str(item.node.path))),
+        categories=tuple(sorted(planner.categories)),
+    )
 
 
 def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
@@ -1248,27 +1278,29 @@ def inspect_state(root: Path, owner: int = 0) -> PurgePlan | None:
         _validate_kernel(planner, entries["kernel"])
 
     planner.add_directory(root, root_metadata)
-    directories = tuple(
-        sorted(planner.directories, key=lambda item: (-len(item.path.parts), str(item.path)))
-    )
-    files = tuple(
-        sorted(
-            planner.files,
-            key=lambda item: (
-                item.path.name == ".bootstrap.lock",
-                -len(item.path.parts),
-                str(item.path),
-            ),
-        )
-    )
-    return PurgePlan(
-        root=root,
-        files=files,
-        links=tuple(sorted(planner.links, key=lambda item: str(item.path))),
-        directories=directories,
-        opaque_trees=tuple(sorted(planner.opaque_trees, key=lambda item: str(item.node.path))),
-        categories=tuple(sorted(planner.categories)),
-    )
+    return _finish_plan(planner, root)
+
+
+def inspect_build_scratch(root: Path, owner: int = 0) -> PurgePlan | None:
+    """Validate the fixed external local-build scratch tree."""
+
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return None
+    if root.name != "ds5bridge":
+        raise PurgeError(f"invalid local-build scratch root at {root}")
+    planner = _Planner(root, owner)
+    root_metadata = planner.directory(root, modes={0o700, 0o711})
+    entries = planner.entries(root)
+    if not set(entries).issubset({"kernel-builds"}):
+        unexpected = sorted(set(entries) - {"kernel-builds"})
+        raise PurgeError(f"local-build scratch has unexpected entries: {unexpected}")
+    if "kernel-builds" in entries:
+        _validate_build_root(planner, entries["kernel-builds"])
+        planner.categories.add("kernel_build_scratch")
+    planner.add_directory(root, root_metadata)
+    return _finish_plan(planner, root)
 
 
 def inspect_loaded_attempt(
@@ -1565,6 +1597,53 @@ def purge_state(
     return execute_plan(plan, opaque_remover)
 
 
+def inspect_managed_state(
+    state_root: Path,
+    scratch_root: Path,
+    owner: int = 0,
+) -> tuple[PurgePlan, ...]:
+    """Validate persistent state and external build scratch before mutation."""
+
+    plans = tuple(
+        plan
+        for plan in (
+            inspect_state(state_root, owner),
+            inspect_build_scratch(scratch_root, owner),
+        )
+        if plan is not None
+    )
+    identities = {
+        (node.device, node.inode)
+        for plan in plans
+        for node in (
+            *plan.files,
+            *plan.links,
+            *plan.directories,
+            *(tree.node for tree in plan.opaque_trees),
+        )
+    }
+    node_count = sum(
+        len(plan.files)
+        + len(plan.links)
+        + len(plan.directories)
+        + len(plan.opaque_trees)
+        for plan in plans
+    )
+    if len(identities) != node_count:
+        raise PurgeError("managed purge plans contain aliased paths")
+    return plans
+
+
+def execute_plans(
+    plans: Iterable[PurgePlan],
+    opaque_remover: Callable[[OpaqueTree], None] | None = None,
+) -> tuple[str, ...]:
+    categories: set[str] = set()
+    for plan in plans:
+        categories.update(execute_plan(plan, opaque_remover))
+    return tuple(sorted(categories))
+
+
 def _format_categories(categories: Iterable[str]) -> str:
     values = tuple(categories)
     return ",".join(values) if values else "empty"
@@ -1764,15 +1843,18 @@ def main(arguments: list[str] | None = None) -> int:
         if options.purge:
             _require_fixed_purge_idle()
             lock = _acquire_fixed_lock(root, 0)
-        plan = inspect_state(root, 0)
-        if plan is None:
+        plans = inspect_managed_state(root, FIXED_BUILD_SCRATCH_PARENT, 0)
+        if not plans:
             print("DS5Bridge retained state is absent")
             return 0
         if options.purge:
-            categories = execute_plan(plan)
+            categories = execute_plans(plans)
             print(f"purged DS5Bridge retained state: {_format_categories(categories)}")
         else:
-            print(f"validated DS5Bridge retained state: {_format_categories(plan.categories)}")
+            categories = tuple(
+                sorted({category for plan in plans for category in plan.categories})
+            )
+            print(f"validated DS5Bridge retained state: {_format_categories(categories)}")
         return 0
     except PurgeError as error:
         print(f"refusing DS5Bridge purge: {error}", file=os.sys.stderr)

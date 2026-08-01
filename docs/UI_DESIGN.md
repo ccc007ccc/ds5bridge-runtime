@@ -81,7 +81,9 @@ into the plugin:
   `uname -r` build tree. Only identical, fully verified results are installed.
   Before any source download, the fixed `podman`, `setpriv`, and cleanup
   executors must resolve to trusted system paths; missing or unsafe tools disable
-  local build up front.
+  local build up front. Temporary data uses the large `/var/tmp` filesystem;
+  the task requires at least 8 GiB free and first removes validated legacy or
+  interrupted build residue.
 - **Download from network** first checks the stable index under the configured
   metadata policy. It is selectable only for an exact architecture plus
   complete kernel-release match. No fuzzy match, downgrade or other-kernel

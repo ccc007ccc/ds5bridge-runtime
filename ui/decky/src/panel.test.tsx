@@ -168,7 +168,7 @@ function bootstrapReady(installed = true): BootstrapController {
     phase: "ready",
     status: {
       schema: 2,
-      package_version: "0.1.7",
+      package_version: "0.1.8",
       package_release: "a".repeat(64),
       architecture: "x86_64",
       installed,
@@ -271,7 +271,9 @@ describe("Decky module lifecycle", () => {
     };
     view.rerender(<DeckyPanel bridge={bridge} bootstrap={bootstrapReady()} />);
 
-    expect(screen.getByTestId("system-no-exact").textContent).toMatch(/no bundle matches/i);
+    expect(screen.getByTestId("system-no-exact").textContent).toMatch(
+      /network check complete.*no prebuilt bundle matches/i,
+    );
     expect(screen.getByTestId("system-job-progress").textContent).toMatch(/completed/i);
     expect(screen.queryByText(/check failed/i)).toBeNull();
   });
@@ -392,6 +394,28 @@ describe("Decky module lifecycle", () => {
     expect(screen.getByTestId("decky-progress").dataset.operation).toMatch(/first pass/i);
     click("system-job-details");
     expect(screen.getByText(/make -C \/headers/)).toBeTruthy();
+  });
+
+  it("shows actual workspace capacity immediately when local build space is insufficient", () => {
+    const bridge = bridgeFixture("absent");
+    bridge.status.system.job = {
+      id: 45,
+      state: "failed",
+      kind: "build_local",
+      stage: "checking_build_space",
+      completed_steps: 2,
+      total_steps: 15,
+      started_at_ms: Date.now() - 500,
+      updated_at_ms: Date.now(),
+      history: ["cleaning_build_residue", "checking_build_space"],
+      reason: "local_build_insufficient_space",
+      detail: "local-build workspace /var/tmp/ds5bridge/kernel-builds has 1048576 bytes available; at least 8589934592 bytes are required",
+    };
+
+    openModules(bridge);
+
+    expect(screen.getByText(/temporary build filesystem is too full/i)).toBeTruthy();
+    expect(screen.getByText(/1048576 bytes available/)).toBeTruthy();
   });
 
   it("disables stale actions when the daemon connection is gone", () => {

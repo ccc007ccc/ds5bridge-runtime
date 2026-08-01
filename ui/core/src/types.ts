@@ -137,6 +137,8 @@ export type LifecycleJobStage =
   | "selecting_candidate"
   | "fetching_build_plan"
   | "selecting_build_target"
+  | "cleaning_build_residue"
+  | "checking_build_space"
   | "creating_build_workspace"
   | "downloading_source"
   | "verifying_source"

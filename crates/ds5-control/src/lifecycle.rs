@@ -42,7 +42,8 @@ pub const SETTINGS_PATH: &str = "/var/lib/ds5bridge/lifecycle.json";
 pub const KERNEL_STATE_PATH: &str = "/var/lib/ds5bridge/kernel/state/state.json";
 pub const KERNEL_CACHE_ROOT: &str = "/var/lib/ds5bridge/kernel/cache";
 pub const KERNEL_DOWNLOAD_ROOT: &str = "/var/lib/ds5bridge/kernel/downloads";
-pub const KERNEL_BUILD_ROOT: &str = "/var/lib/ds5bridge/kernel/builds";
+pub const KERNEL_LEGACY_BUILD_ROOT: &str = "/var/lib/ds5bridge/kernel/builds";
+pub const KERNEL_BUILD_ROOT: &str = "/var/tmp/ds5bridge/kernel-builds";
 const INTEGRATION_ACTIVATION_NAME: &str = "integration-activation.json";
 const INTEGRATION_READINESS_NAME: &str = "integration-readiness.json";
 const LEGACY_SETTINGS_SCHEMA: u32 = 1;
@@ -460,6 +461,8 @@ pub enum LifecycleJobStage {
     SelectingCandidate,
     FetchingBuildPlan,
     SelectingBuildTarget,
+    CleaningBuildResidue,
+    CheckingBuildSpace,
     CreatingBuildWorkspace,
     DownloadingSource,
     VerifyingSource,
@@ -721,7 +724,9 @@ struct ManagerPaths {
     state: PathBuf,
     cache_root: PathBuf,
     download_root: PathBuf,
+    legacy_build_root: PathBuf,
     build_root: PathBuf,
+    minimum_build_free_bytes: u64,
 }
 
 impl Default for ManagerPaths {
@@ -730,7 +735,9 @@ impl Default for ManagerPaths {
             state: KERNEL_STATE_PATH.into(),
             cache_root: KERNEL_CACHE_ROOT.into(),
             download_root: KERNEL_DOWNLOAD_ROOT.into(),
+            legacy_build_root: KERNEL_LEGACY_BUILD_ROOT.into(),
             build_root: KERNEL_BUILD_ROOT.into(),
+            minimum_build_free_bytes: local_build::MINIMUM_LOCAL_BUILD_FREE_BYTES,
         }
     }
 }
@@ -1342,7 +1349,7 @@ impl Lifecycle {
             reservation,
             LifecycleJobKind::BuildLocal,
             None,
-            13,
+            15,
             |progress| self.build_local_operation(progress, 0),
             |cached| Some(cached.bundle.manifest_sha256.clone()),
         )
@@ -1459,7 +1466,8 @@ impl Lifecycle {
                 &self.manager_paths.download_root,
             ),
             &self.manager_paths.build_root,
-        );
+        )
+        .with_minimum_free_bytes(self.manager_paths.minimum_build_free_bytes);
         Ok((platform, user, engine, fetcher, paths))
     }
 
@@ -1468,6 +1476,16 @@ impl Lifecycle {
         progress: &JobProgress<'_>,
         completed_offset: u32,
     ) -> Result<CachedBundle, LifecycleOperationError> {
+        progress.update(LifecycleJobStage::CleaningBuildResidue, completed_offset);
+        let cleanup_paths = CleanupPaths::new(
+            &self.manager_paths.state,
+            &self.manager_paths.cache_root,
+            &self.manager_paths.download_root,
+            &self.manager_paths.legacy_build_root,
+            &self.manager_paths.build_root,
+        );
+        cleanup::remove_managed_build_residue(&cleanup_paths, &self.effective_contract(), |_| {})
+            .map_err(LifecycleOperationError::Cleanup)?;
         let (platform, user, engine, fetcher, paths) = self.local_build_inputs()?;
         local_build::install_local_build_with_updates(
             &fetcher,
@@ -1477,7 +1495,7 @@ impl Lifecycle {
             &paths,
             |stage| {
                 let (stage, completed) = local_build_job_stage(stage);
-                progress.update(stage, completed + completed_offset);
+                progress.update(stage, completed + completed_offset + 1);
             },
             |detail| progress.detail(detail),
         )
@@ -1503,11 +1521,18 @@ impl Lifecycle {
     }
 
     fn managed_kernel_state_present(&self) -> bool {
-        self.manager_paths
+        let retained_kernel_state = self
+            .manager_paths
             .state
             .parent()
             .and_then(Path::parent)
-            .is_some_and(|root| fs::symlink_metadata(root).is_ok())
+            .is_some_and(|root| fs::symlink_metadata(root).is_ok());
+        let retained_build_scratch = self
+            .manager_paths
+            .build_root
+            .parent()
+            .is_some_and(|root| fs::symlink_metadata(root).is_ok());
+        retained_kernel_state || retained_build_scratch
     }
 
     /// Remember the first non-root desktop account that appears after startup.
@@ -1854,7 +1879,7 @@ impl Lifecycle {
         if !self.contract.metadata_access_configured() {
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
-        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 13)?;
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::BuildLocal, None, 15)?;
         let lifecycle = Arc::clone(self);
         let job_id = receipt.job_id;
         self.spawn_reserved_job(receipt, "ds5-local-build", move || {
@@ -1925,7 +1950,7 @@ impl Lifecycle {
             .manifest_sha256
             .clone();
         let receipt =
-            self.reserve_lifecycle_job(LifecycleJobKind::UpdatePrebuilt, manifest_sha256, 16)?;
+            self.reserve_lifecycle_job(LifecycleJobKind::UpdatePrebuilt, manifest_sha256, 9)?;
         let lifecycle = Arc::clone(self);
         let job_id = receipt.job_id;
         self.spawn_reserved_job(receipt, "ds5-module-update-prebuilt", move || {
@@ -1940,7 +1965,7 @@ impl Lifecycle {
         if !self.contract.metadata_access_configured() {
             return Err(LifecycleOperationError::ReleaseTrustUnavailable);
         }
-        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::UpdateLocal, None, 22)?;
+        let receipt = self.reserve_lifecycle_job(LifecycleJobKind::UpdateLocal, None, 18)?;
         let lifecycle = Arc::clone(self);
         let job_id = receipt.job_id;
         self.spawn_reserved_job(receipt, "ds5-module-update-local", move || {
@@ -2135,6 +2160,7 @@ impl Lifecycle {
             &self.manager_paths.state,
             &self.manager_paths.cache_root,
             &self.manager_paths.download_root,
+            &self.manager_paths.legacy_build_root,
             &self.manager_paths.build_root,
         );
         cleanup::remove_managed_kernel_state(
@@ -2154,6 +2180,42 @@ impl Lifecycle {
         .map_err(LifecycleOperationError::Cleanup)
     }
 
+    fn stop_kernel_for_update(
+        &self,
+        supervisor: &Supervisor,
+        progress: &JobProgress<'_>,
+        completed_offset: u32,
+    ) -> Result<(), LifecycleOperationError> {
+        if self.runtime_bundle().ownership.current_boot_recorded {
+            let platform = self.platform_for_operation(false)?;
+            let contract = self.effective_contract();
+            let mut kernel =
+                LinuxKernelModules::discover().map_err(LifecycleOperationError::KernelBackend)?;
+            let mut quiesce = SupervisorQuiesce { supervisor };
+            unload_owned_transaction_with_progress(
+                &self.manager_paths.state,
+                &contract,
+                &platform.target,
+                &platform.boot_id,
+                &mut kernel,
+                &mut quiesce,
+                |stage| {
+                    let (stage, completed) = unload_job_stage(stage);
+                    progress.update(stage, completed + completed_offset);
+                },
+            )
+            .map_err(LifecycleOperationError::Transaction)?;
+        } else {
+            progress.update(LifecycleJobStage::StoppingBridge, completed_offset);
+            supervisor.stop().map_err(LifecycleOperationError::Bridge)?;
+            if !self.runtime_bundle().empty_for_load() {
+                return Err(LifecycleOperationError::RuntimeNotEmpty);
+            }
+            progress.update(LifecycleJobStage::RecordingStopped, completed_offset + 2);
+        }
+        Ok(())
+    }
+
     fn update_prebuilt_with_reservation(
         &self,
         supervisor: &Supervisor,
@@ -2170,27 +2232,11 @@ impl Lifecycle {
             reservation,
             LifecycleJobKind::UpdatePrebuilt,
             manifest_sha256,
-            16,
+            9,
             |progress| {
-                run_preflighted_module_update(
-                    || {
-                        // Clone and validate the exact release snapshot before
-                        // the old candidate is touched. A stale UI request
-                        // therefore fails safely instead of deleting first and
-                        // discovering no package.
-                        progress.update(LifecycleJobStage::ValidatingSnapshot, 0);
-                        Ok((
-                            self.platform_for_operation(false)?,
-                            self.release_snapshot_for_install()?,
-                        ))
-                    },
-                    || {
-                        self.remove_kernel_operation(supervisor, progress, 1)
-                            .map(|_| ())
-                    },
-                    |(platform, snapshot)| {
-                        self.install_prebuilt_snapshot_operation(progress, 10, &platform, &snapshot)
-                    },
+                run_staged_module_update(
+                    || self.install_prebuilt_operation(progress, 0),
+                    || self.stop_kernel_for_update(supervisor, progress, 6),
                 )
             },
             |cached| Some(cached.bundle.manifest_sha256.clone()),
@@ -2206,45 +2252,11 @@ impl Lifecycle {
             reservation,
             LifecycleJobKind::UpdateLocal,
             None,
-            22,
+            18,
             |progress| {
-                run_preflighted_module_update(
-                    || {
-                        let (platform, user, engine, fetcher, paths) = self.local_build_inputs()?;
-                        // Fetch the immutable plan and prove that it supports
-                        // this exact host before deleting the installed bundle.
-                        progress.update(LifecycleJobStage::FetchingBuildPlan, 0);
-                        let plan = fetcher
-                            .fetch_verified_local_build_plan()
-                            .map_err(local_build::LocalBuildError::from)
-                            .map_err(LifecycleOperationError::LocalBuild)?;
-                        progress.update(LifecycleJobStage::SelectingBuildTarget, 1);
-                        local_build::resolve_target(&plan, &platform)
-                            .map_err(LifecycleOperationError::LocalBuild)?;
-                        Ok((platform, user, engine, fetcher, paths, plan))
-                    },
-                    || {
-                        self.remove_kernel_operation(supervisor, progress, 2)
-                            .map(|_| ())
-                    },
-                    |(platform, user, engine, fetcher, paths, plan)| {
-                        local_build::install_local_build_from_verified_plan_with_updates(
-                            &fetcher,
-                            local_build::VerifiedLocalBuildRequest {
-                                plan: &plan,
-                                platform: &platform,
-                                engine,
-                                user: &user,
-                                paths: &paths,
-                            },
-                            |stage| {
-                                let (stage, completed) = local_build_job_stage(stage);
-                                progress.update(stage, completed + 9);
-                            },
-                            |detail| progress.detail(detail),
-                        )
-                        .map_err(LifecycleOperationError::LocalBuild)
-                    },
+                run_staged_module_update(
+                    || self.build_local_operation(progress, 0),
+                    || self.stop_kernel_for_update(supervisor, progress, 15),
                 )
             },
             |cached| Some(cached.bundle.manifest_sha256.clone()),
@@ -2880,16 +2892,16 @@ impl Lifecycle {
     }
 }
 
-/// Keep replacement ordering explicit and shared by local and network updates.
-/// A preflight error returns before `remove` is ever invoked.
-fn run_preflighted_module_update<Prepared, Output>(
-    preflight: impl FnOnce() -> Result<Prepared, LifecycleOperationError>,
-    remove: impl FnOnce() -> Result<(), LifecycleOperationError>,
-    install: impl FnOnce(Prepared) -> Result<Output, LifecycleOperationError>,
+/// Prepare and validate the replacement before stopping the currently usable
+/// module set. A failed download or build therefore leaves the old runtime and
+/// candidate untouched; only the final switch can interrupt bridge service.
+fn run_staged_module_update<Output>(
+    prepare: impl FnOnce() -> Result<Output, LifecycleOperationError>,
+    stop: impl FnOnce() -> Result<(), LifecycleOperationError>,
 ) -> Result<Output, LifecycleOperationError> {
-    let prepared = preflight()?;
-    remove()?;
-    install(prepared)
+    let prepared = prepare()?;
+    stop()?;
+    Ok(prepared)
 }
 
 fn acquisition_job_stage(stage: AcquisitionProgress) -> (LifecycleJobStage, u32) {
@@ -2907,17 +2919,18 @@ fn local_build_job_stage(stage: LocalBuildProgress) -> (LifecycleJobStage, u32) 
     match stage {
         LocalBuildProgress::FetchingPlan => (LifecycleJobStage::FetchingBuildPlan, 0),
         LocalBuildProgress::SelectingTarget => (LifecycleJobStage::SelectingBuildTarget, 1),
-        LocalBuildProgress::CreatingWorkspace => (LifecycleJobStage::CreatingBuildWorkspace, 2),
-        LocalBuildProgress::DownloadingSource => (LifecycleJobStage::DownloadingSource, 3),
-        LocalBuildProgress::VerifyingSource => (LifecycleJobStage::VerifyingSource, 4),
-        LocalBuildProgress::PreparingContainer => (LifecycleJobStage::PreparingContainer, 5),
-        LocalBuildProgress::BuildingImage => (LifecycleJobStage::BuildingContainerImage, 6),
-        LocalBuildProgress::CompilingFirst => (LifecycleJobStage::CompilingFirst, 7),
-        LocalBuildProgress::CompilingSecond => (LifecycleJobStage::CompilingSecond, 8),
-        LocalBuildProgress::CleaningContainer => (LifecycleJobStage::CleaningContainer, 9),
-        LocalBuildProgress::ComparingOutputs => (LifecycleJobStage::ComparingBuilds, 10),
-        LocalBuildProgress::PublishingCache => (LifecycleJobStage::PublishingCache, 11),
-        LocalBuildProgress::CleaningWorkspace => (LifecycleJobStage::CleaningWorkspace, 12),
+        LocalBuildProgress::CheckingWorkspaceSpace => (LifecycleJobStage::CheckingBuildSpace, 2),
+        LocalBuildProgress::CreatingWorkspace => (LifecycleJobStage::CreatingBuildWorkspace, 3),
+        LocalBuildProgress::DownloadingSource => (LifecycleJobStage::DownloadingSource, 4),
+        LocalBuildProgress::VerifyingSource => (LifecycleJobStage::VerifyingSource, 5),
+        LocalBuildProgress::PreparingContainer => (LifecycleJobStage::PreparingContainer, 6),
+        LocalBuildProgress::BuildingImage => (LifecycleJobStage::BuildingContainerImage, 7),
+        LocalBuildProgress::CompilingFirst => (LifecycleJobStage::CompilingFirst, 8),
+        LocalBuildProgress::CompilingSecond => (LifecycleJobStage::CompilingSecond, 9),
+        LocalBuildProgress::CleaningContainer => (LifecycleJobStage::CleaningContainer, 10),
+        LocalBuildProgress::ComparingOutputs => (LifecycleJobStage::ComparingBuilds, 11),
+        LocalBuildProgress::PublishingCache => (LifecycleJobStage::PublishingCache, 12),
+        LocalBuildProgress::CleaningWorkspace => (LifecycleJobStage::CleaningWorkspace, 13),
     }
 }
 
@@ -3625,7 +3638,9 @@ mod tests {
             state: root.join("kernel/state/state.json"),
             cache_root: root.join("kernel/cache"),
             download_root: root.join("kernel/downloads"),
-            build_root: root.join("kernel/builds"),
+            legacy_build_root: root.join("kernel/builds"),
+            build_root: root.join("scratch/ds5bridge/kernel-builds"),
+            minimum_build_free_bytes: 0,
         }
     }
 
@@ -4399,41 +4414,33 @@ mod tests {
     }
 
     #[test]
-    fn module_update_preflights_before_removal_and_installs_afterward() {
+    fn module_update_prepares_replacement_before_stopping_current_modules() {
         let events = RefCell::new(Vec::new());
-        let result = run_preflighted_module_update(
+        let result = run_staged_module_update(
             || {
-                events.borrow_mut().push("preflight");
-                Ok("verified source")
+                events.borrow_mut().push("prepare");
+                Ok("verified replacement")
             },
             || {
-                events.borrow_mut().push("remove");
+                events.borrow_mut().push("stop");
                 Ok(())
-            },
-            |source| {
-                events.borrow_mut().push("install");
-                Ok(source)
             },
         )
         .unwrap();
 
-        assert_eq!(result, "verified source");
-        assert_eq!(*events.borrow(), ["preflight", "remove", "install"]);
+        assert_eq!(result, "verified replacement");
+        assert_eq!(*events.borrow(), ["prepare", "stop"]);
 
         events.borrow_mut().clear();
-        let error = run_preflighted_module_update(
+        let error = run_staged_module_update(
             || {
-                events.borrow_mut().push("preflight");
+                events.borrow_mut().push("prepare");
                 Err::<(), _>(LifecycleOperationError::ReleaseUnavailable(
                     "release_no_exact_artifact",
                 ))
             },
             || {
-                events.borrow_mut().push("remove");
-                Ok(())
-            },
-            |_| {
-                events.borrow_mut().push("install");
+                events.borrow_mut().push("stop");
                 Ok(())
             },
         )
@@ -4443,7 +4450,7 @@ mod tests {
             error,
             LifecycleOperationError::ReleaseUnavailable("release_no_exact_artifact")
         ));
-        assert_eq!(*events.borrow(), ["preflight"]);
+        assert_eq!(*events.borrow(), ["prepare"]);
     }
 
     #[test]

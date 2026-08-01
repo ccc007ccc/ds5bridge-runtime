@@ -30,6 +30,7 @@ use crate::{ArtifactManifest, ArtifactOrigin, Contract, Target, ValidatedBundle}
 pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 2;
 pub const MAX_LOCAL_BUILD_PLAN_SIZE: u64 = 4 * 1024 * 1024;
 pub const MAX_SOURCE_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024;
+pub const MINIMUM_LOCAL_BUILD_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const LOCAL_BUILD_SOURCE_BUNDLE_SCHEMA: u32 = 1;
 const MAX_SOURCE_BUNDLE_SIZE: u64 = 64 * 1024;
 const MAX_INSTALLED_HEADERS_ENTRIES: usize = 500_000;
@@ -198,6 +199,14 @@ pub enum LocalBuildError {
     UnsupportedContainerEngine,
     #[error("no authorized desktop build user is available")]
     BuildUserUnavailable,
+    #[error(
+        "local-build workspace {path} has {available} bytes available; at least {required} bytes are required"
+    )]
+    InsufficientSpace {
+        path: PathBuf,
+        required: u64,
+        available: u64,
+    },
     #[error("local-build executable is unsafe or unavailable: {0}")]
     UnsafeExecutable(PathBuf),
     #[error("local-build command {phase} failed with {status}: {detail}")]
@@ -256,6 +265,7 @@ impl LocalBuildError {
             }
             Self::UnsupportedContainerEngine => "local_build_requires_podman",
             Self::BuildUserUnavailable => "local_build_user_unavailable",
+            Self::InsufficientSpace { .. } => "local_build_insufficient_space",
             Self::Validation(crate::Error::BundleStage { .. }) => "local_build_stage_too_low",
             Self::Validation(_) | Self::ManifestPlanMismatch(_) => "local_build_output_rejected",
             Self::NonReproducible(_) => "local_build_not_reproducible",
@@ -289,6 +299,7 @@ impl LocalBuildError {
 pub struct LocalBuildPaths {
     pub acquisition: AcquisitionPaths,
     pub work_root: PathBuf,
+    pub minimum_free_bytes: u64,
 }
 
 impl LocalBuildPaths {
@@ -296,7 +307,13 @@ impl LocalBuildPaths {
         Self {
             acquisition,
             work_root: work_root.into(),
+            minimum_free_bytes: MINIMUM_LOCAL_BUILD_FREE_BYTES,
         }
+    }
+
+    pub fn with_minimum_free_bytes(mut self, minimum_free_bytes: u64) -> Self {
+        self.minimum_free_bytes = minimum_free_bytes;
+        self
     }
 }
 
@@ -436,6 +453,7 @@ pub struct VerifiedLocalBuildRequest<'a> {
 pub enum LocalBuildProgress {
     FetchingPlan,
     SelectingTarget,
+    CheckingWorkspaceSpace,
     CreatingWorkspace,
     DownloadingSource,
     VerifyingSource,
@@ -563,8 +581,16 @@ fn install_local_build_from_verified_plan(
         plan,
     } = install;
     let selected = resolve_target(plan, platform)?;
+    progress(LocalBuildProgress::CheckingWorkspaceSpace);
+    let available = prepare_build_root(&paths.work_root, paths.minimum_free_bytes)?;
+    diagnostic(format!(
+        "local-build workspace {}: {} available; {} required",
+        paths.work_root.display(),
+        format_capacity(available),
+        format_capacity(paths.minimum_free_bytes),
+    ));
     progress(LocalBuildProgress::CreatingWorkspace);
-    let workspace = BuildWorkspace::create(&paths.work_root, executor.purge_identity())?;
+    let workspace = BuildWorkspace::create_prepared(&paths.work_root, executor.purge_identity())?;
     progress(LocalBuildProgress::DownloadingSource);
     source.fetch_source(plan, &workspace.download)?;
     progress(LocalBuildProgress::VerifyingSource);
@@ -887,8 +913,13 @@ struct BuildWorkspaceReceipt {
 }
 
 impl BuildWorkspace {
+    #[cfg(test)]
     fn create(work_root: &Path, purge_identity: (u32, u32)) -> LocalBuildResult<Self> {
-        ensure_private_directory(work_root)?;
+        prepare_build_root(work_root, 0)?;
+        Self::create_prepared(work_root, purge_identity)
+    }
+
+    fn create_prepared(work_root: &Path, purge_identity: (u32, u32)) -> LocalBuildResult<Self> {
         for _ in 0..MAX_BUILD_WORKSPACES {
             let sequence = BUILD_WORKSPACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let root = work_root.join(format!(".build-{}-{sequence}", std::process::id()));
@@ -933,6 +964,11 @@ impl BuildWorkspace {
     fn cleanup(mut self) -> LocalBuildResult<()> {
         require_root_owned_tree(&self.root)?;
         fs::remove_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
+        prune_empty_build_root(
+            self.root
+                .parent()
+                .ok_or_else(|| LocalBuildError::UnsafeDirectory(self.root.clone()))?,
+        )?;
         self.active = false;
         Ok(())
     }
@@ -966,9 +1002,15 @@ impl Drop for BuildWorkspace {
         // separately constrained cleanup. Successful jobs call cleanup only
         // after the executor removed its user-owned private storage.
         if self.active {
-            let _ = require_root_owned_tree(&self.root).and_then(|()| {
+            let work_root = self.root.parent().map(Path::to_owned);
+            let removed = require_root_owned_tree(&self.root).and_then(|()| {
                 fs::remove_dir_all(&self.root).map_err(|source| io_error(&self.root, source))
             });
+            if removed.is_ok() {
+                if let Some(work_root) = work_root {
+                    let _ = prune_empty_build_root(&work_root);
+                }
+            }
         }
     }
 }
@@ -1711,22 +1753,71 @@ fn make_source_read_only(path: &Path) -> LocalBuildResult<()> {
         .map_err(|source| io_error(path, source))
 }
 
+fn prepare_build_root(path: &Path, minimum_free_bytes: u64) -> LocalBuildResult<u64> {
+    ensure_private_directory(path)?;
+    let statistics = rustix::fs::statvfs(path).map_err(|source| io_error(path, source.into()))?;
+    let fragment_size = if statistics.f_frsize == 0 {
+        statistics.f_bsize
+    } else {
+        statistics.f_frsize
+    };
+    let available = statistics.f_bavail.saturating_mul(fragment_size);
+    if available < minimum_free_bytes {
+        let _ = prune_empty_build_root(path);
+        return Err(LocalBuildError::InsufficientSpace {
+            path: path.to_owned(),
+            required: minimum_free_bytes,
+            available,
+        });
+    }
+    Ok(available)
+}
+
+fn format_capacity(bytes: u64) -> String {
+    const GIB: f64 = (1024_u64 * 1024 * 1024) as f64;
+    format!("{:.2} GiB", bytes as f64 / GIB)
+}
+
+fn prune_empty_build_root(path: &Path) -> LocalBuildResult<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(source) => return Err(io_error(path, source)),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| LocalBuildError::UnsafeDirectory(path.to_owned()))?;
+    if path.file_name().and_then(|value| value.to_str()) == Some("kernel-builds")
+        && parent.file_name().and_then(|value| value.to_str()) == Some("ds5bridge")
+    {
+        match fs::remove_dir(parent) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(source) => return Err(io_error(parent, source)),
+        }
+    }
+    Ok(())
+}
+
 fn ensure_private_directory(path: &Path) -> LocalBuildResult<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)
         .map_err(|source| io_error(path, source))?;
-    if path.file_name().and_then(|value| value.to_str()) == Some("builds")
-        && path
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|value| value.to_str())
-            == Some("kernel")
-    {
-        normalize_build_root(path, rustix::process::geteuid().as_raw())
-            .map_err(local_build_traversal_error)?;
-    }
+    normalize_build_root(path, rustix::process::geteuid().as_raw())
+        .map_err(local_build_traversal_error)?;
     let metadata = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
@@ -3365,7 +3456,7 @@ mod tests {
     #[test]
     fn build_workspace_records_the_exact_purge_identity() {
         let root = tempfile::tempdir().unwrap();
-        let work_root = root.path().join("builds");
+        let work_root = root.path().join("ds5bridge/kernel-builds");
         let workspace = BuildWorkspace::create(&work_root, (1234, 5678)).unwrap();
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(workspace.root.join("workspace.json")).unwrap())
@@ -3467,8 +3558,9 @@ mod tests {
                 root.path().join("cache"),
                 root.path().join("downloads"),
             ),
-            root.path().join("work"),
-        );
+            root.path().join("ds5bridge/kernel-builds"),
+        )
+        .with_minimum_free_bytes(0);
 
         let error = install_local_build_with(&source, &mut executor, &contract, &platform, &paths)
             .unwrap_err();
@@ -3558,8 +3650,9 @@ mod tests {
                 root.path().join("cache"),
                 root.path().join("downloads"),
             ),
-            root.path().join("work"),
-        );
+            root.path().join("ds5bridge/kernel-builds"),
+        )
+        .with_minimum_free_bytes(0);
 
         let cached =
             install_local_build_with(&source, &mut executor, &contract, &platform, &paths).unwrap();
@@ -3574,7 +3667,28 @@ mod tests {
             .unwrap();
         assert_eq!(selected.origin, ArtifactOrigin::ExplicitLocalBuild);
         assert_eq!(selected.manifest_sha256, cached.bundle.manifest_sha256);
-        assert!(fs::read_dir(&paths.work_root).unwrap().next().is_none());
+        assert!(!paths.work_root.exists());
+        assert!(!paths.work_root.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn insufficient_workspace_space_fails_before_allocation_and_prunes_empty_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let work_root = root.path().join("ds5bridge/kernel-builds");
+
+        let error = prepare_build_root(&work_root, u64::MAX).unwrap_err();
+
+        assert!(matches!(
+            &error,
+            LocalBuildError::InsufficientSpace {
+                path,
+                required: u64::MAX,
+                available: _
+            } if path == &work_root
+        ));
+        assert_eq!(error.code(), "local_build_insufficient_space");
+        assert!(!work_root.exists());
+        assert!(!work_root.parent().unwrap().exists());
     }
 
     #[test]
@@ -3645,8 +3759,9 @@ mod tests {
                     root.path().join("cache"),
                     root.path().join("downloads"),
                 ),
-                root.path().join("work"),
-            );
+                root.path().join("ds5bridge/kernel-builds"),
+            )
+            .with_minimum_free_bytes(0);
 
             let error =
                 install_local_build_with(&source, &mut executor, &contract, &platform, &paths)

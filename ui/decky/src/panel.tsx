@@ -852,6 +852,8 @@ function JobProgressBody({
     job.started_at_ms,
     job.state === "running" ? now : (job.updated_at_ms ?? now),
   );
+  const showCapacityDetail =
+    job.reason === "local_build_insufficient_space" && Boolean(job.detail);
   return (
     <div className="ds5b-progress" data-testid="system-job-progress" role="status">
       {job.state === "running" ? (
@@ -895,7 +897,10 @@ function JobProgressBody({
         </ol>
       ) : null}
       {job.reason ? <Notice tone="bad">{capabilityReason(job.reason) ?? job.reason}</Notice> : null}
-      {!compact && detailsOpen && job.detail ? <code className="ds5b-code">{job.detail}</code> : null}
+      {showCapacityDetail ? <code className="ds5b-code">{job.detail}</code> : null}
+      {!showCapacityDetail && !compact && detailsOpen && job.detail ? (
+        <code className="ds5b-code">{job.detail}</code>
+      ) : null}
     </div>
   );
 }

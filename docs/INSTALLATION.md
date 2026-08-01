@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current `v0.1.7` release is a Stage 7 test candidate. Its off-by-default
+The current `v0.1.8` release is a Stage 7 test candidate. Its off-by-default
 developer mode lets that candidate use the normal install, local-build,
 validation, and load path. Production mode still accepts only Stage 8 or later.
 
@@ -83,15 +83,16 @@ Overview shows the current module phase and opens the Kernel Modules page.
 Clicking **Install modules** or **Update modules** expands two sources in place,
 without a detached modal:
 
-- **Build and install locally** performs two rootless-Podman builds for the
-  complete current `uname -r`;
+- **Build and install locally** removes managed build residue, checks for at
+  least 8 GiB free under `/var/tmp`, then performs two rootless-Podman builds
+  for the complete current `uname -r`;
 - **Network download** is selectable only when the index has an exact
   architecture and complete-kernel-release match.
 
-For an existing bundle, one daemon-owned task preflights the selected source,
-stops and unloads the old modules, removes their managed data, then builds or
-downloads, validates, and installs the replacement. The UI does not chain a
-delete request to a second task, and nothing is deleted before source choice.
+For an existing bundle, one daemon-owned task builds or downloads and fully
+validates the replacement first. Only after the new candidate is published does
+it stop and unload the current modules. The UI does not chain a delete request
+to a second task, and a preparation failure leaves the old runtime usable.
 
 **Stop modules** stops bridging and unloads modules while retaining files.
 **Delete modules** stops and unloads automatically, then schema-aware cleans

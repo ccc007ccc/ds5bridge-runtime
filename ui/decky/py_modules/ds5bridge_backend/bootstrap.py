@@ -125,6 +125,7 @@ class IntegrationReadiness:
 class Layout:
     package_root: Path
     state_parent: Path = Path("/var/lib")
+    scratch_parent: Path = Path("/var/tmp")
     systemd_root: Path = Path("/etc/systemd/system")
     xdg_root: Path = Path("/etc/xdg")
     runtime_socket: Path = Path("/run/ds5bridge/control.sock")
@@ -143,6 +144,10 @@ class Layout:
     @property
     def state_root(self) -> Path:
         return self.state_parent / "ds5bridge"
+
+    @property
+    def build_scratch_root(self) -> Path:
+        return self.scratch_parent / "ds5bridge"
 
     @property
     def versions_root(self) -> Path:
@@ -1391,23 +1396,28 @@ class Bootstrap:
             )
         runtime_residue = _runtime_residue(self.layout)
         integration_residue = _integration_residue(self.layout)
-        retained_state = _path_present(self.layout.state_root)
+        retained_state = _path_present(self.layout.state_root) or _path_present(
+            self.layout.build_scratch_root
+        )
         purge_error: str | None = None
         retained_data: list[str] = []
-        purge_plan: state_purge.PurgePlan | None = None
+        purge_plans: tuple[state_purge.PurgePlan, ...] = ()
         if retained_state:
             try:
-                purge_plan = state_purge.inspect_state(
-                    self.layout.state_root, self.owner
+                purge_plans = state_purge.inspect_managed_state(
+                    self.layout.state_root,
+                    self.layout.build_scratch_root,
+                    self.owner,
                 )
-                if purge_plan is not None:
-                    retained_data = list(purge_plan.categories)
+                retained_data = sorted(
+                    {category for plan in purge_plans for category in plan.categories}
+                )
             except state_purge.PurgeError as error:
                 purge_error = str(error)
 
         if purge_error is not None:
             purge_blocked_reason = "retained_state_unsafe"
-        elif not retained_state or purge_plan is None:
+        elif not retained_state or not purge_plans:
             purge_blocked_reason = "no_retained_state"
         elif integration_residue:
             purge_blocked_reason = "system_integration_present"
@@ -1473,7 +1483,8 @@ class Bootstrap:
             "daemon_running": runner.daemon_running(self.layout.runtime_socket),
             "runtime_residue": list(_runtime_residue(self.layout)),
             "integration_residue": list(_integration_residue(self.layout)),
-            "retained_state": _path_present(self.layout.state_root),
+            "retained_state": _path_present(self.layout.state_root)
+            or _path_present(self.layout.build_scratch_root),
         }
 
     def start_daemon_for_uninstall(self) -> dict[str, object]:
@@ -1798,12 +1809,13 @@ class Bootstrap:
         if self.require_root and os.geteuid() != 0:
             raise BootstrapError("the Decky bootstrap requires root")
 
-        try:
-            self.layout.state_root.lstat()
-        except FileNotFoundError as error:
-            raise BootstrapError("there is no retained DS5Bridge state to purge") from error
-        _validate_safe_directory(self.layout.state_root, self.owner)
-        lock_fd = self._install_lock()
+        state_present = _path_present(self.layout.state_root)
+        scratch_present = _path_present(self.layout.build_scratch_root)
+        if not state_present and not scratch_present:
+            raise BootstrapError("there is no retained DS5Bridge state to purge")
+        if state_present:
+            _validate_safe_directory(self.layout.state_root, self.owner)
+        lock_fd = self._install_lock() if state_present else None
         try:
             integration = _integration_residue(self.layout)
             if integration:
@@ -1821,10 +1833,14 @@ class Bootstrap:
                     + ", ".join(residue)
                 )
             try:
-                plan = state_purge.inspect_state(self.layout.state_root, self.owner)
-                if plan is None:
+                plans = state_purge.inspect_managed_state(
+                    self.layout.state_root,
+                    self.layout.build_scratch_root,
+                    self.owner,
+                )
+                if not plans:
                     raise BootstrapError("there is no retained DS5Bridge state to purge")
-                removed_categories = state_purge.execute_plan(plan)
+                removed_categories = state_purge.execute_plans(plans)
             except state_purge.PurgeError as error:
                 raise BootstrapError(f"retained-state purge refused: {error}") from error
 
@@ -1843,7 +1859,8 @@ class Bootstrap:
             )
             return result
         finally:
-            os.close(lock_fd)
+            if lock_fd is not None:
+                os.close(lock_fd)
 
     def _prepare_directories(self) -> None:
         _validate_safe_directory(self.layout.state_parent, self.owner)
