@@ -62,8 +62,10 @@ hidraw 读取并通过 FunctionFS 发布。固定 250/500 Hz 模式可以重复�
 音频会先于交互状态被丢弃。
 
 USB 音频为 S16LE 48 kHz：四路播放（扬声器左/右、触觉左/右）和两路麦克风
-采集。音频引擎独占 codec 状态并使用固定容量 ring；输入热路径不分配音频缓冲，
-也不等待 codec 工作。
+采集。ALSA 播放/采集、扬声器 Opus 编码、麦克风 Opus 解码和手柄 transmitter
+彼此独立执行，每份 codec 状态只归一个 worker。PCM 与麦克风帧使用固定容量
+SPSC ring，编码后的扬声器帧对使用预分配、有界、满时丢最旧项的队列。输入热
+路径不分配音频缓冲、不等待 codec；蓝牙写入也不持有音频队列锁。
 
 ## 进程与路径所有权
 
@@ -81,7 +83,7 @@ Runtime 只创建和删除精确会话对象：自己的 ConfigFS gadget、Funct
 
 ## 线程与性能
 
-数据通路使用普通线程和有界同步队列，不引入 async executor。
+数据通路使用普通线程和有界交接结构，不引入 async executor。
 
 | Owner | 工作 |
 | --- | --- |
@@ -89,10 +91,15 @@ Runtime 只创建和删除精确会话对象：自己的 ConfigFS gadget、Funct
 | FunctionFS input | USB interrupt IN |
 | FunctionFS control | EP0 Feature/Get/Set |
 | FunctionFS output | USB interrupt OUT |
-| ALSA backend | 内部 PCM 与 mixer 状态 |
-| 音频引擎 | Opus 编解码和声道校准 |
+| ALSA capture/playback/control | 内部 PCM 传输与 mixer 状态 |
+| 扬声器 codec | 声道校准、重采样和 Opus 编码 |
+| 麦克风 codec | Opus 解码和麦克风校准 |
 | Transmitter | 唯一手柄 writer |
 | 控制客户端 | 热路径之外的状态/设置 |
+
+多个 worker 同时可运行时，由 Linux 调度器把它们分配到可用 CPU 核心。本项目
+不强制绑核或实时优先级：同一处理器还可能在运行游戏，固定放置反而可能加重争
+用。空闲 worker 通过不会丢事件的通知休眠，不采用单片机式忙轮询。
 
 Telemetry 只读取 relaxed atomic 快照。控制客户端不能阻塞手柄或音频 worker，
 每个订阅客户端都有独立、有界的写循环。

@@ -168,6 +168,11 @@ gate.
 
 There is exactly one Bluetooth writer. Interactive state is ordered and never
 replaced by a later unsent change. Audio pairs may be dropped when stale.
-Input forwarding does not wait for output or Opus work. Latency-sensitive
-queues must be bounded; the remaining unbounded engine-to-transmitter inbox is
-tracked as a release risk.
+Input forwarding does not wait for output or Opus work. Encoded audio uses a
+preallocated bounded drop-oldest queue, while interactive controller commands
+use a separate bounded FIFO; therefore an audio burst cannot consume control
+slots or hold a trigger/light update behind it. The Bluetooth write occurs
+after removing an audio pair and never holds the queue lock. A ready interactive
+state may pre-empt audio once; if both remain ready, the following slot belongs
+to audio before another state is accepted, preventing starvation without
+coalescing distinct controller changes.

@@ -37,7 +37,7 @@ use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use ds5bridge_core::telemetry::Metrics;
-use ds5bridge_linux_io::transport::{Message, ReportSink, Transmitter};
+use ds5bridge_linux_io::transport::{AudioQueue, Doorbell, Message, ReportSink, Transmitter};
 
 pub use ds5bridge_core::protocol::output::{
     MicrophoneSource, FEEDBACK_INTENSITY_ADJUSTMENT_STEP, MAX_FEEDBACK_INTENSITY_ADJUSTMENT,
@@ -52,16 +52,13 @@ pub use engine::{Shared, SINK_FRAME_BYTES};
 pub use gain::{AudioTrim, MAX_TRIM_MILLIBELS, MIN_TRIM_MILLIBELS, TRIM_STEP_MILLIBELS};
 pub use ring::{ByteRing, MicRing, Waker};
 
-use engine::{Command, Engine};
+use engine::{Command, Engine, MicrophoneEngine};
 
-/// Mixed producer messages waiting for the single controller writer.
+/// Interactive commands waiting for the single controller writer.
 ///
-/// The transmitter drains consecutive audio into its own drop-oldest queue,
-/// so this is a memory/backpressure bound rather than an extra latency target.
-/// Thirty-two entries cover the measured eight-pair ALSA burst plus ample
-/// interactive control traffic without allowing a blocked hidraw write to
-/// accumulate indefinitely.
-const TRANSMITTER_INBOX_CAPACITY: usize = 32;
+/// Encoded audio has its own preallocated drop-oldest queue, so a burst cannot
+/// occupy these slots or hold rumble, trigger and light updates behind it.
+const TRANSMITTER_CONTROL_CAPACITY: usize = 32;
 use ring::ByteRing as Ring;
 
 pub const MIN_HAPTICS_GAIN_PERCENT: u16 = 0;
@@ -144,13 +141,15 @@ struct MicGateState {
 /// it. The user's switch is permission; USB capture activity is demand.
 pub(crate) struct MicGate {
     outbox: SyncSender<Message>,
+    transmitter_waker: Arc<Doorbell>,
     state: Mutex<MicGateState>,
 }
 
 impl MicGate {
-    fn new(outbox: SyncSender<Message>) -> Self {
+    fn new(outbox: SyncSender<Message>, transmitter_waker: Arc<Doorbell>) -> Self {
         Self {
             outbox,
+            transmitter_waker,
             state: Mutex::new(MicGateState::default()),
         }
     }
@@ -174,7 +173,11 @@ impl MicGate {
             return;
         }
         state.effective = Some(effective);
-        let _ = self.outbox.send(Message::SetMic(effective));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetMic(effective),
+        );
         ds5bridge_core::diagnostic::record(
             "audio",
             format_args!(
@@ -183,6 +186,25 @@ impl MicGate {
             ),
         );
     }
+}
+
+fn send_transmitter(
+    outbox: &SyncSender<Message>,
+    transmitter_waker: &Doorbell,
+    message: Message,
+) -> bool {
+    if outbox.send(message).is_err() {
+        return false;
+    }
+    transmitter_waker.wake();
+    true
+}
+
+fn stop_transmitter(outbox: &SyncSender<Message>, transmitter_waker: &Doorbell) {
+    // Shutdown must never wait for a full control queue: the stop flag is the
+    // authority, and the optional message only shortens the normal path.
+    let _ = outbox.try_send(Message::Stop);
+    transmitter_waker.wake();
 }
 
 /// Whole report pairs needed to cover the requested wall-clock duration.
@@ -211,14 +233,18 @@ pub enum StartError {
     },
 }
 
-/// The audio pipeline: one host backend, an encoder/decoder thread, and the
-/// transmitter that every output report leaves through.
+/// The audio pipeline: ALSA backend workers, independent speaker and microphone
+/// codec workers, and the transmitter that every controller report leaves
+/// through.
 pub struct Audio {
     outbox: SyncSender<Message>,
+    transmitter_waker: Arc<Doorbell>,
     speaker: Sender<Command>,
     mic: Arc<MicGate>,
+    shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     engine: Option<std::thread::JoinHandle<()>>,
+    microphone: Option<std::thread::JoinHandle<()>>,
     transmitter: Option<std::thread::JoinHandle<()>>,
     /// Dropped last: its rings outlive the engine threads that use them.
     backend: Option<alsa_backend::AlsaBackend>,
@@ -238,19 +264,22 @@ impl Audio {
         let speaker_pcm = Arc::new(Ring::new(256 * 1024));
         let mic_pcm = Arc::new(Ring::new(64 * 1024));
 
-        let (outbox, inbox) = std::sync::mpsc::sync_channel(TRANSMITTER_INBOX_CAPACITY);
-        let mic = Arc::new(MicGate::new(outbox.clone()));
+        let (outbox, inbox) = std::sync::mpsc::sync_channel(TRANSMITTER_CONTROL_CAPACITY);
+        let audio_queue = Arc::new(AudioQueue::new());
+        let transmitter_waker = Arc::new(Doorbell::default());
+        let mic = Arc::new(MicGate::new(outbox.clone(), Arc::clone(&transmitter_waker)));
 
-        // One doorbell, two producers: ALSA playback and the microphone input
-        // side channel. It exists before either worker starts.
-        let waker = Arc::clone(&shared.waker);
+        // Speaker PCM and microphone Opus wake different codec workers. They
+        // are intentionally independent so neither direction can delay the
+        // other under scheduler or codec load.
+        let speaker_waker = Arc::new(Waker::default());
         let backend = alsa_backend::spawn(
             alsa_backend::AlsaConfig {
                 device: device.into(),
             },
             Arc::clone(&speaker_pcm),
             Arc::clone(&mic_pcm),
-            Arc::clone(&waker),
+            Arc::clone(&speaker_waker),
         )
         .map_err(StartError::Alsa)?;
 
@@ -262,17 +291,25 @@ impl Audio {
         // healthy while silently dropping one half of the native audio
         // contract.
         let mut engine_worker = Engine::new(
-            outbox.clone(),
+            Arc::clone(&audio_queue),
+            Arc::clone(&transmitter_waker),
             speaker_rx,
-            shared,
+            Arc::clone(&shared),
             Arc::clone(&metrics),
             speaker_pcm,
-            mic_pcm,
         )?;
+        let mut microphone_worker =
+            MicrophoneEngine::new(Arc::clone(&shared), Arc::clone(&metrics), mic_pcm)?;
 
         let transmitter = {
             let stop = Arc::clone(&stop);
-            let transmitter = Transmitter::new(writer, inbox, Arc::clone(&metrics));
+            let transmitter = Transmitter::new(
+                writer,
+                inbox,
+                audio_queue,
+                Arc::clone(&transmitter_waker),
+                Arc::clone(&metrics),
+            );
             std::thread::Builder::new()
                 .name("ds5-transmit".into())
                 .spawn(move || transmitter.run(&stop))
@@ -285,30 +322,55 @@ impl Audio {
         let engine = {
             let engine_stop = Arc::clone(&stop);
             match std::thread::Builder::new()
-                .name("ds5bridge-audio".into())
+                .name("ds5bridge-speaker-codec".into())
                 .spawn(move || engine_worker.run(&engine_stop))
             {
                 Ok(thread) => thread,
                 Err(source) => {
                     stop.store(true, Ordering::Release);
-                    let _ = outbox.send(Message::Stop);
+                    stop_transmitter(&outbox, &transmitter_waker);
                     let _ = transmitter.join();
                     return Err(StartError::Spawn {
-                        worker: "audio codec engine",
+                        worker: "speaker codec engine",
                         source,
                     });
                 }
             }
         };
 
-        waker.attach(engine.thread().clone());
+        speaker_waker.attach(engine.thread().clone());
+
+        let microphone = {
+            let microphone_stop = Arc::clone(&stop);
+            match std::thread::Builder::new()
+                .name("ds5bridge-microphone-codec".into())
+                .spawn(move || microphone_worker.run(&microphone_stop))
+            {
+                Ok(thread) => thread,
+                Err(source) => {
+                    stop.store(true, Ordering::Release);
+                    engine.thread().unpark();
+                    stop_transmitter(&outbox, &transmitter_waker);
+                    let _ = engine.join();
+                    let _ = transmitter.join();
+                    return Err(StartError::Spawn {
+                        worker: "microphone codec engine",
+                        source,
+                    });
+                }
+            }
+        };
+        shared.mic_waker.attach(microphone.thread().clone());
 
         Ok(Audio {
             outbox,
+            transmitter_waker,
             speaker,
             mic,
+            shared,
             stop,
             engine: Some(engine),
+            microphone: Some(microphone),
             transmitter: Some(transmitter),
             backend: Some(backend),
         })
@@ -334,6 +396,10 @@ impl Audio {
             .as_ref()
             .is_some_and(|thread| !thread.is_finished())
             && self
+                .microphone
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            && self
                 .transmitter
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
@@ -356,7 +422,14 @@ impl Audio {
             .as_ref()
             .is_none_or(std::thread::JoinHandle::is_finished)
         {
-            return Some("audio codec engine stopped unexpectedly".into());
+            return Some("speaker codec engine stopped unexpectedly".into());
+        }
+        if self
+            .microphone
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            return Some("microphone codec engine stopped unexpectedly".into());
         }
         if self
             .transmitter
@@ -377,7 +450,11 @@ impl Audio {
     /// Hand a wired output report (rumble, lightbar, triggers) to the
     /// transmitter.
     pub fn forward_output(&self, report: Vec<u8>) {
-        let _ = self.outbox.send(Message::Output(report));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::Output(report),
+        );
     }
 
     pub fn set_mic(&self, enabled: bool) {
@@ -405,24 +482,38 @@ impl Audio {
     }
 
     pub fn set_microphone_source(&self, source: MicrophoneSource) {
-        let _ = self.outbox.send(Message::SetMicrophoneSource(source));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetMicrophoneSource(source),
+        );
     }
 
     pub fn set_speaker_hardware_gain(&self, gain: u8) {
-        let _ = self.outbox.send(Message::SetSpeakerHardwareGain(gain));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetSpeakerHardwareGain(gain),
+        );
     }
 
     pub fn set_feedback_intensity(&self, rumble_adjustment: i8, trigger_adjustment: i8) {
-        let _ = self.outbox.send(Message::SetFeedbackIntensity {
-            rumble_adjustment,
-            trigger_adjustment,
-        });
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetFeedbackIntensity {
+                rumble_adjustment,
+                trigger_adjustment,
+            },
+        );
     }
 
     /// Set the optional bridge-side calibration. Unity is bit-exact and is the
     /// default; this never represents the host's native UAC volume control.
     pub fn set_trim(&self, trim: AudioTrim) {
-        self.command(Command::Trim(trim.clamped()));
+        let trim = trim.clamped();
+        self.shared.set_microphone_trim(trim.microphone_mb);
+        self.command(Command::Trim(trim));
     }
 
     /// Play a self-test tone for `millis`, generated inside the daemon.
@@ -434,24 +525,40 @@ impl Audio {
 
     /// Drive the motors for `millis`, so the player can feel the path.
     pub fn rumble_test(&self, millis: u32, strength: u8) {
-        let _ = self.outbox.send(Message::RumbleTest { millis, strength });
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::RumbleTest { millis, strength },
+        );
     }
 
     /// How much the controller is asked to buffer. Takes effect on the next
     /// audio report, with no restart.
     pub fn set_buffer_len(&self, len: u8) {
-        let _ = self.outbox.send(Message::SetBufferLen(len));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetBufferLen(len),
+        );
     }
 
     /// The gap between audio reports, in microseconds. Tuned by ear because
     /// the controller's true consumption rate has never been verified.
     pub fn set_audio_interval(&self, micros: u32) {
-        let _ = self.outbox.send(Message::SetAudioInterval(micros));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetAudioInterval(micros),
+        );
     }
 
     /// Refresh the audio status on the firmware's cadence, or only on demand.
     pub fn set_keepalive(&self, on: bool) {
-        let _ = self.outbox.send(Message::SetKeepalive(on));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetKeepalive(on),
+        );
     }
 
     fn command(&self, command: Command) {
@@ -467,8 +574,10 @@ impl Audio {
     pub fn handle(&self) -> AudioHandle {
         AudioHandle {
             outbox: self.outbox.clone(),
+            transmitter_waker: Arc::clone(&self.transmitter_waker),
             speaker: self.speaker.clone(),
             mic: Arc::clone(&self.mic),
+            shared: Arc::clone(&self.shared),
             engine: self.engine.as_ref().map(|handle| handle.thread().clone()),
         }
     }
@@ -482,10 +591,17 @@ impl Drop for Audio {
         if let Some(handle) = &self.engine {
             handle.thread().unpark();
         }
-        let _ = self.outbox.send(Message::Stop);
-        for thread in [self.engine.take(), self.transmitter.take()]
-            .into_iter()
-            .flatten()
+        if let Some(handle) = &self.microphone {
+            handle.thread().unpark();
+        }
+        stop_transmitter(&self.outbox, &self.transmitter_waker);
+        for thread in [
+            self.engine.take(),
+            self.microphone.take(),
+            self.transmitter.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = thread.join();
         }
@@ -498,14 +614,20 @@ impl Drop for Audio {
 #[derive(Clone)]
 pub struct AudioHandle {
     outbox: SyncSender<Message>,
+    transmitter_waker: Arc<Doorbell>,
     speaker: Sender<Command>,
     mic: Arc<MicGate>,
+    shared: Arc<Shared>,
     engine: Option<std::thread::Thread>,
 }
 
 impl AudioHandle {
     pub fn forward_output(&self, report: Vec<u8>) {
-        let _ = self.outbox.send(Message::Output(report));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::Output(report),
+        );
     }
 
     pub fn set_mic(&self, enabled: bool) {
@@ -533,22 +655,36 @@ impl AudioHandle {
     }
 
     pub fn set_microphone_source(&self, source: MicrophoneSource) {
-        let _ = self.outbox.send(Message::SetMicrophoneSource(source));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetMicrophoneSource(source),
+        );
     }
 
     pub fn set_speaker_hardware_gain(&self, gain: u8) {
-        let _ = self.outbox.send(Message::SetSpeakerHardwareGain(gain));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetSpeakerHardwareGain(gain),
+        );
     }
 
     pub fn set_feedback_intensity(&self, rumble_adjustment: i8, trigger_adjustment: i8) {
-        let _ = self.outbox.send(Message::SetFeedbackIntensity {
-            rumble_adjustment,
-            trigger_adjustment,
-        });
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetFeedbackIntensity {
+                rumble_adjustment,
+                trigger_adjustment,
+            },
+        );
     }
 
     pub fn set_trim(&self, trim: AudioTrim) {
-        self.command(Command::Trim(trim.clamped()));
+        let trim = trim.clamped();
+        self.shared.set_microphone_trim(trim.microphone_mb);
+        self.command(Command::Trim(trim));
     }
 
     pub fn play_test_tone(&self, millis: u32) {
@@ -558,19 +694,35 @@ impl AudioHandle {
     }
 
     pub fn rumble_test(&self, millis: u32, strength: u8) {
-        let _ = self.outbox.send(Message::RumbleTest { millis, strength });
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::RumbleTest { millis, strength },
+        );
     }
 
     pub fn set_buffer_len(&self, len: u8) {
-        let _ = self.outbox.send(Message::SetBufferLen(len));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetBufferLen(len),
+        );
     }
 
     pub fn set_audio_interval(&self, micros: u32) {
-        let _ = self.outbox.send(Message::SetAudioInterval(micros));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetAudioInterval(micros),
+        );
     }
 
     pub fn set_keepalive(&self, on: bool) {
-        let _ = self.outbox.send(Message::SetKeepalive(on));
+        send_transmitter(
+            &self.outbox,
+            &self.transmitter_waker,
+            Message::SetKeepalive(on),
+        );
     }
 
     fn command(&self, command: Command) {
@@ -588,9 +740,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use ds5bridge_linux_io::transport::Message;
+    use ds5bridge_linux_io::transport::{Doorbell, Message};
 
-    use super::{tone_frames, AudioHandle, AudioOutputRoute, Command, TRANSMITTER_INBOX_CAPACITY};
+    use super::{
+        tone_frames, AudioHandle, AudioOutputRoute, Command, TRANSMITTER_CONTROL_CAPACITY,
+    };
 
     #[test]
     fn a_sixty_second_tone_is_not_capped_or_left_as_a_half_pair() {
@@ -600,9 +754,9 @@ mod tests {
     }
 
     #[test]
-    fn controller_output_inbox_has_a_hard_memory_bound() {
-        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_INBOX_CAPACITY);
-        for _ in 0..TRANSMITTER_INBOX_CAPACITY {
+    fn controller_control_inbox_has_a_hard_memory_bound() {
+        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_CONTROL_CAPACITY);
+        for _ in 0..TRANSMITTER_CONTROL_CAPACITY {
             outbox
                 .try_send(Message::SetMic(false))
                 .expect("the advertised capacity must be usable");
@@ -614,15 +768,32 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_never_blocks_on_a_full_control_inbox() {
+        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_CONTROL_CAPACITY);
+        for _ in 0..TRANSMITTER_CONTROL_CAPACITY {
+            outbox.try_send(Message::SetMic(false)).unwrap();
+        }
+        let started = Instant::now();
+        super::stop_transmitter(&outbox, &Doorbell::default());
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
     fn control_handle_wakes_an_idle_audio_engine() {
-        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_INBOX_CAPACITY);
+        let (outbox, _inbox) = mpsc::sync_channel(TRANSMITTER_CONTROL_CAPACITY);
         let (speaker, commands) = mpsc::channel();
+        let transmitter_waker = Arc::new(Doorbell::default());
         // Consume any unrelated permit before measuring this handle's wake.
         std::thread::park_timeout(Duration::ZERO);
         let handle = AudioHandle {
-            mic: Arc::new(super::MicGate::new(outbox.clone())),
+            mic: Arc::new(super::MicGate::new(
+                outbox.clone(),
+                Arc::clone(&transmitter_waker),
+            )),
             outbox,
+            transmitter_waker,
             speaker,
+            shared: Arc::new(super::Shared::new()),
             engine: Some(std::thread::current()),
         };
 

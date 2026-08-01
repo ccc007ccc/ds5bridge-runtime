@@ -87,7 +87,7 @@ impl MicrophoneReceiver {
                                 .expect("fixed microphone frame length");
                             if shared.mic.push(opus) {
                                 queued += 1;
-                                shared.waker.wake();
+                                shared.mic_waker.wake();
                             }
                         }
                         Ok(_) => malformed += 1,

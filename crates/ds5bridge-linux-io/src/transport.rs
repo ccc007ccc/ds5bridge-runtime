@@ -21,9 +21,9 @@
 //! now owns).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ds5bridge_core::protocol::output::{
@@ -117,14 +117,6 @@ const PACE_TRIM: Duration = Duration::from_micros(400);
 /// transport already costs more than that.
 const TARGET_QUEUE: usize = 3;
 
-/// Queue occupancy that leaves `TARGET_QUEUE` pairs after the first send.
-///
-/// Starting from an empty queue made the rate matcher spend several seconds
-/// slowly building its safety margin. Prebuffering one report beyond the
-/// target starts at the steady-state depth instead. A timeout below still
-/// lets very short sounds through when they cannot fill the queue.
-const START_QUEUE: usize = TARGET_QUEUE + 1;
-
 /// Beyond this the oldest pairs have missed their moment.
 ///
 /// Like the engine's backlog bound this is a *latency* bound, while still
@@ -174,10 +166,117 @@ impl ReportSink for crate::hidraw::HidRaw {
 
 /// Two 10 ms frames and their haptics, ready for one `0x39`.
 pub struct AudioPair {
-    pub opus: [Box<[u8; SPEAKER_OPUS_LEN]>; 2],
+    pub opus: [[u8; SPEAKER_OPUS_LEN]; 2],
     pub haptics: [[u8; HAPTICS_BLOCK_LEN]; 2],
     /// Which block id the frames carry, from the headset jack.
     pub headset: bool,
+}
+
+/// Preallocated handoff from the speaker encoder to the controller writer.
+///
+/// The radio write never holds this lock. The critical section is only a
+/// bounded `VecDeque` move, so a blocked Bluetooth stack cannot block the
+/// encoder or allocate an unbounded backlog. When full, the oldest pair has
+/// already missed its playback moment and is replaced by the newest one.
+pub struct AudioQueue {
+    pairs: Mutex<VecDeque<AudioPair>>,
+    dropped: AtomicU64,
+}
+
+impl AudioQueue {
+    pub fn new() -> Self {
+        Self {
+            pairs: Mutex::new(VecDeque::with_capacity(MAX_QUEUE)),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Push the newest pair. Returns whether an older pair was evicted.
+    pub fn push_latest(&self, pair: AudioPair) -> bool {
+        let mut pairs = self
+            .pairs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let evicted = if pairs.len() >= MAX_QUEUE {
+            pairs.pop_front();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
+        pairs.push_back(pair);
+        evicted
+    }
+
+    pub fn pop(&self) -> Option<AudioPair> {
+        self.pairs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pairs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for AudioQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Sticky wakeup shared by every producer and the transmitter thread.
+///
+/// `Thread::unpark` is enough here: messages and audio are published before
+/// ringing the doorbell, and an early wake remains as a permit for the next
+/// `park_timeout`. The pre-attach bit closes the startup window before the
+/// transmitter thread has published its handle.
+#[derive(Default)]
+pub struct Doorbell {
+    thread: OnceLock<std::thread::Thread>,
+    before_attach: AtomicBool,
+}
+
+impl Doorbell {
+    pub fn wake(&self) {
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+            return;
+        }
+        self.before_attach.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.get() {
+            if self.before_attach.swap(false, Ordering::AcqRel) {
+                thread.unpark();
+            }
+        }
+    }
+
+    fn attach(&self) {
+        if self.thread.set(std::thread::current()).is_ok()
+            && self.before_attach.swap(false, Ordering::AcqRel)
+        {
+            self.thread
+                .get()
+                .expect("transmitter thread was just attached")
+                .unpark();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) {
+        std::thread::park_timeout(timeout);
+    }
 }
 
 impl std::fmt::Debug for AudioPair {
@@ -191,8 +290,6 @@ impl std::fmt::Debug for AudioPair {
 /// What producers ask the transmitter for.
 #[derive(Debug)]
 pub enum Message {
-    /// Encoded audio, ready to send.
-    Audio(Box<AudioPair>),
     /// A wired output report from the virtual device, report id included.
     Output(Vec<u8>),
     /// Turn the controller's microphone stream on or off.
@@ -263,10 +360,8 @@ pub enum Sent {
 pub struct Transmitter<S: ReportSink> {
     sink: S,
     inbox: Receiver<Message>,
-    /// First non-audio message encountered while collapsing an audio burst.
-    /// It is processed before reading the channel again, so interactive USB
-    /// output retains its exact order relative to the audio around it.
-    pending: Option<Message>,
+    audio: Arc<AudioQueue>,
+    doorbell: Arc<Doorbell>,
     metrics: Arc<Metrics>,
 
     /// Shared by every report; see the module documentation.
@@ -277,10 +372,12 @@ pub struct Transmitter<S: ReportSink> {
     microphone_source_pending: bool,
     mic_handshake_after_state: bool,
 
-    queue: VecDeque<Box<AudioPair>>,
     audio_due: Option<Instant>,
     audio_started: bool,
-    prebuffer_due: Option<Instant>,
+    /// One ready interactive state has already taken the audio slot. The next
+    /// dispatch must service that still-due audio before another state can
+    /// pre-empt it.
+    audio_preempted: bool,
     audio_last_sent: Option<Instant>,
 
     state_dirty: bool,
@@ -358,11 +455,18 @@ struct Debug {
 }
 
 impl<S: ReportSink> Transmitter<S> {
-    pub fn new(sink: S, inbox: Receiver<Message>, metrics: Arc<Metrics>) -> Self {
+    pub fn new(
+        sink: S,
+        inbox: Receiver<Message>,
+        audio: Arc<AudioQueue>,
+        doorbell: Arc<Doorbell>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Transmitter {
             sink,
             inbox,
-            pending: None,
+            audio,
+            doorbell,
             metrics,
             sequence: 0,
             packet_counter: 0,
@@ -370,10 +474,9 @@ impl<S: ReportSink> Transmitter<S> {
             tuning: ControllerTuning::default(),
             microphone_source_pending: false,
             mic_handshake_after_state: false,
-            queue: VecDeque::with_capacity(MAX_QUEUE + 1),
             audio_due: None,
             audio_started: false,
-            prebuffer_due: None,
+            audio_preempted: false,
             audio_last_sent: None,
             state_dirty: false,
             state_due: None,
@@ -467,41 +570,36 @@ impl<S: ReportSink> Transmitter<S> {
 
     /// Run until told to stop or every sender is gone.
     ///
-    /// Waits on the earliest deadline it has, and is woken early by anything
-    /// arriving in the inbox. It does not poll: with nothing pending it blocks
-    /// for 200 ms at a time, which is a shutdown bound rather than a poll
-    /// interval — five wakes a second, against the 500 a 2 ms tick cost.
+    /// Waits on the earliest deadline and is woken by either control traffic or
+    /// a newly encoded pair. The audio queue is independent from the controller
+    /// write, so radio backpressure never extends into the codec thread.
     pub fn run(mut self, stop: &AtomicBool) {
+        self.doorbell.attach();
         while !stop.load(Ordering::Relaxed) {
+            match self.inbox.try_recv() {
+                Ok(Message::Stop) | Err(TryRecvError::Disconnected) => break,
+                Ok(message) => {
+                    self.accept(message);
+                    self.dispatch_after_message();
+                    if self.transport_failed {
+                        break;
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+
+            self.dispatch();
+            if self.transport_failed {
+                break;
+            }
+
             let now = Instant::now();
             let wait = self
                 .next_deadline()
                 .map(|deadline| deadline.saturating_duration_since(now))
-                // Nothing pending: sleep until something arrives. The bound is
-                // a shutdown guarantee, not a poll interval.
                 .unwrap_or(Duration::from_millis(200));
-
-            let received = self
-                .pending
-                .take()
-                .map_or_else(|| self.inbox.recv_timeout(wait), Ok);
-            let mut stop_after_dispatch = false;
-            match received {
-                Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(Message::Audio(pair)) => {
-                    self.accept(Message::Audio(pair));
-                    stop_after_dispatch = self.absorb_audio_burst();
-                }
-                Ok(message) => self.accept(message),
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            self.dispatch();
-            if stop_after_dispatch {
-                break;
-            }
-            if self.transport_failed {
-                break;
-            }
+            self.doorbell.wait(wait);
         }
         // Leaving the microphone enabled past our lifetime would have the
         // controller streaming audio at a bridge that no longer exists.
@@ -511,54 +609,23 @@ impl<S: ReportSink> Transmitter<S> {
         }
     }
 
-    /// Move a consecutive producer burst into the already bounded audio queue.
+    /// Service one accepted control message without accepting a later state
+    /// over the top of it.
     ///
-    /// The outer channel may contain mixed audio and interactive controller
-    /// state. Only adjacent audio is drained: the first control message is
-    /// retained for the next loop, which preserves every changed trigger,
-    /// rumble and light update one-for-one. Once audio reaches `queue`, its
-    /// existing drop-oldest latency bound applies immediately instead of only
-    /// after an arbitrarily large channel backlog has been consumed.
-    fn absorb_audio_burst(&mut self) -> bool {
-        loop {
-            match self.inbox.try_recv() {
-                Ok(Message::Audio(pair)) => self.accept(Message::Audio(pair)),
-                Ok(Message::Stop) => return true,
-                Ok(message) => {
-                    debug_assert!(self.pending.is_none());
-                    self.pending = Some(message);
-                    return false;
-                }
-                Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => return true,
-            }
+    /// Usually this sends one report. When an earlier interactive state has
+    /// already pre-empted due audio, fairness sends that audio first and this
+    /// loop immediately follows with the newly accepted state. Thus audio
+    /// cannot starve, while distinct trigger/rumble/light changes are not
+    /// coalesced merely because they arrived faster than the audio cadence.
+    fn dispatch_after_message(&mut self) {
+        let mut sent = self.dispatch();
+        while sent.is_some() && self.state_dirty && !self.transport_failed {
+            sent = self.dispatch();
         }
     }
 
     fn accept(&mut self, message: Message) {
         match message {
-            Message::Audio(pair) => {
-                // Bounded and drop-oldest: a pair that missed its moment is
-                // worse than a gap, because it is heard late *and* delays
-                // everything behind it.
-                while self.queue.len() >= MAX_QUEUE {
-                    self.queue.pop_front();
-                    self.metrics.record_audio_error();
-                }
-                self.queue.push_back(pair);
-                if !self.audio_started {
-                    let now = Instant::now();
-                    // The first complete 0x39 already contains 21.333 ms of
-                    // samples. Holding another four reports before sending it
-                    // added about 64 ms of artificial startup latency. Start
-                    // immediately; the controller-side buffer and bounded
-                    // queue absorb later producer jitter without delaying the
-                    // first audible sample.
-                    self.audio_started = true;
-                    self.audio_due = Some(now);
-                    self.prebuffer_due = None;
-                }
-            }
             Message::Output(report) => {
                 // Only the wired set-state report means anything here.
                 if report.first() == Some(&0x02)
@@ -674,13 +741,7 @@ impl<S: ReportSink> Transmitter<S> {
     /// The earliest moment anything could need to be sent.
     fn next_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        let audio = (!self.queue.is_empty()).then(|| {
-            if self.audio_started {
-                self.audio_due.unwrap_or(now)
-            } else {
-                self.prebuffer_due.unwrap_or(now)
-            }
-        });
+        let audio = (!self.audio.is_empty()).then(|| self.audio_due.unwrap_or(now));
         let state = self.state_dirty.then(|| self.state_due.unwrap_or(now));
         let handshake = self.handshake_due;
         let rumble = self.rumble_until;
@@ -693,17 +754,13 @@ impl<S: ReportSink> Transmitter<S> {
     /// Send at most one report, prioritising interactive state once eligible.
     pub fn dispatch(&mut self) -> Option<Sent> {
         let now = Instant::now();
-        if !self.audio_started
-            && !self.queue.is_empty()
-            && (self.queue.len() >= START_QUEUE || self.prebuffer_due.is_some_and(|due| now >= due))
-        {
+        if !self.audio_started && !self.audio.is_empty() {
             self.audio_started = true;
             self.audio_due = Some(now);
-            self.prebuffer_due = None;
         }
         let state_ready = self.state_dirty && self.state_due.is_none_or(|due| now >= due);
         let audio_ready = self.audio_started
-            && !self.queue.is_empty()
+            && !self.audio.is_empty()
             && self.audio_due.is_none_or(|due| now >= due);
 
         // Never let a stale microphone counter cancel a handshake that is due
@@ -723,17 +780,18 @@ impl<S: ReportSink> Transmitter<S> {
             return Some(Sent::Handshake);
         }
 
-        // Trigger and classic-rumble state is interactive control, so it
-        // pre-empts an audio packet whenever both are ready. Every genuinely
-        // changed USB report leaves immediately; after this one short write
-        // the already-due audio packet is selected on the next dispatch.
-        if state_ready {
+        // Trigger and classic-rumble state gets the first slot when both paths
+        // become ready together. It may pre-empt only once: a continuous game
+        // output stream must not starve the independent audio queue.
+        if state_ready && (!audio_ready || !self.audio_preempted) {
             self.send_state(now);
+            self.audio_preempted = audio_ready && !self.state_dirty;
             self.note(Sent::State);
             return Some(Sent::State);
         }
         if audio_ready {
             self.send_audio(now);
+            self.audio_preempted = false;
             self.note(Sent::Audio);
             return Some(Sent::Audio);
         }
@@ -790,7 +848,7 @@ impl<S: ReportSink> Transmitter<S> {
     }
 
     fn send_audio(&mut self, now: Instant) {
-        let Some(pair) = self.queue.pop_front() else {
+        let Some(pair) = self.audio.pop() else {
             return;
         };
 
@@ -830,7 +888,7 @@ impl<S: ReportSink> Transmitter<S> {
                     .push(started.duration_since(last).as_nanos() as u64);
             }
             debug.last_send = Some(started);
-            debug.depth.push(self.queue.len());
+            debug.depth.push(self.audio.len());
         }
         if sent.is_ok() {
             if self
@@ -841,7 +899,7 @@ impl<S: ReportSink> Transmitter<S> {
                     "transport",
                     format_args!(
                         "audio_stream_started queued_after_send={} buffer_len={} packet_counter={} sequence={}",
-                        self.queue.len(), self.audio_buffer_len, self.packet_counter, self.sequence
+                        self.audio.len(), self.audio_buffer_len, self.packet_counter, self.sequence
                     ),
                 );
             }
@@ -859,10 +917,9 @@ impl<S: ReportSink> Transmitter<S> {
             self.metrics.record_audio_error();
         }
 
-        if self.queue.is_empty() {
+        if self.audio.is_empty() {
             self.audio_started = false;
             self.audio_due = None;
-            self.prebuffer_due = None;
             return;
         }
 
@@ -878,7 +935,7 @@ impl<S: ReportSink> Transmitter<S> {
             base
         };
         self.audio_due = Some(
-            base + match self.queue.len().cmp(&TARGET_QUEUE) {
+            base + match self.audio.len().cmp(&TARGET_QUEUE) {
                 std::cmp::Ordering::Greater => self.audio_interval - PACE_TRIM,
                 std::cmp::Ordering::Less => self.audio_interval + PACE_TRIM,
                 std::cmp::Ordering::Equal => self.audio_interval,
@@ -989,15 +1046,12 @@ mod tests {
         }
     }
 
-    fn pair() -> Box<AudioPair> {
-        Box::new(AudioPair {
-            opus: [
-                Box::new([0x33; SPEAKER_OPUS_LEN]),
-                Box::new([0x44; SPEAKER_OPUS_LEN]),
-            ],
+    fn pair() -> AudioPair {
+        AudioPair {
+            opus: [[0x33; SPEAKER_OPUS_LEN], [0x44; SPEAKER_OPUS_LEN]],
             haptics: [[0x11; HAPTICS_BLOCK_LEN], [0x22; HAPTICS_BLOCK_LEN]],
             headset: false,
-        })
+        }
     }
 
     fn rumble(value: u8) -> Vec<u8> {
@@ -1025,10 +1079,35 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (reports_tx, reports_rx) = mpsc::channel();
         (
-            Transmitter::new(Capture(reports_tx), rx, Arc::new(Metrics::new())),
+            test_transmitter(Capture(reports_tx), rx, Arc::new(Metrics::new())),
             tx,
             reports_rx,
         )
+    }
+
+    fn test_transmitter<S: ReportSink>(
+        sink: S,
+        inbox: Receiver<Message>,
+        metrics: Arc<Metrics>,
+    ) -> Transmitter<S> {
+        Transmitter::new(
+            sink,
+            inbox,
+            Arc::new(AudioQueue::new()),
+            Arc::new(Doorbell::default()),
+            metrics,
+        )
+    }
+
+    #[test]
+    fn a_wake_before_the_transmitter_attaches_is_not_lost() {
+        std::thread::park_timeout(Duration::ZERO);
+        let doorbell = Doorbell::default();
+        doorbell.wake();
+        doorbell.attach();
+        let started = Instant::now();
+        doorbell.wait(Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
@@ -1102,7 +1181,7 @@ mod tests {
         let (mut t, _tx, reports) = transmitter();
         t.accept(Message::Output(rumble(0x99)));
         for _ in 0..10 {
-            t.accept(Message::Audio(pair()));
+            t.audio.push_latest(pair());
         }
 
         t.audio_due = None;
@@ -1117,40 +1196,51 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_pair_is_dropped_rather_than_queued() {
-        let (mut t, _tx, _reports) = transmitter();
-        for _ in 0..(MAX_QUEUE * 3) {
-            t.accept(Message::Audio(pair()));
+    fn continuous_controller_state_cannot_starve_audio_or_coalesce_changes() {
+        let (mut t, _tx, reports) = transmitter();
+        for _ in 0..4 {
+            t.audio.push_latest(pair());
         }
-        assert_eq!(t.queue.len(), MAX_QUEUE, "the queue is a latency bound");
+
+        t.accept(Message::Output(rumble(0x41)));
+        t.dispatch_after_message();
+        let first = reports.try_recv().expect("the first state pre-empts audio");
+        assert_eq!(first[0], 0x31);
+        assert_eq!(first[3 + 2], 0x41);
+
+        t.accept(Message::Output(rumble(0x42)));
+        t.dispatch_after_message();
+        let audio = reports
+            .try_recv()
+            .expect("the already-due audio gets the next slot");
+        let second = reports
+            .try_recv()
+            .expect("the accepted state follows before another is read");
+        assert_eq!(audio[0], 0x39);
+        assert_eq!(second[0], 0x31);
+        assert_eq!(second[3 + 2], 0x42);
+        assert!(reports.try_recv().is_err());
     }
 
     #[test]
-    fn a_channel_audio_burst_is_bounded_without_crossing_the_next_control_message() {
+    fn a_stale_pair_is_dropped_rather_than_queued() {
+        let (t, _tx, _reports) = transmitter();
+        for _ in 0..(MAX_QUEUE * 3) {
+            t.audio.push_latest(pair());
+        }
+        assert_eq!(t.audio.len(), MAX_QUEUE, "the queue is a latency bound");
+        assert_eq!(t.audio.dropped(), (MAX_QUEUE * 2) as u64);
+    }
+
+    #[test]
+    fn an_audio_burst_cannot_hold_the_next_control_message() {
         let (mut t, tx, reports) = transmitter();
         for _ in 0..(MAX_QUEUE * 3) {
-            tx.send(Message::Audio(pair())).unwrap();
+            t.audio.push_latest(pair());
         }
         tx.send(Message::Output(rumble(0x77))).unwrap();
 
-        let first = t.inbox.recv_timeout(Duration::ZERO).unwrap();
-        assert!(matches!(&first, Message::Audio(_)));
-        t.accept(first);
-        assert!(!t.absorb_audio_burst());
-        assert_eq!(
-            t.queue.len(),
-            MAX_QUEUE,
-            "the burst must enter the bounded queue"
-        );
-        assert!(matches!(t.pending.as_ref(), Some(Message::Output(_))));
-
-        assert_eq!(t.dispatch(), Some(Sent::Audio));
-        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
-
-        let control = t
-            .pending
-            .take()
-            .expect("control message must remain ordered");
+        let control = t.inbox.try_recv().expect("control has its own queue");
         t.accept(control);
         assert_eq!(t.dispatch(), Some(Sent::State));
         let report = reports
@@ -1158,6 +1248,9 @@ mod tests {
             .expect("the following state must be preserved");
         assert_eq!(report[0], 0x31);
         assert_eq!(report[3 + 2], 0x77);
+
+        assert_eq!(t.dispatch(), Some(Sent::Audio));
+        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
     }
 
     #[test]
@@ -1170,32 +1263,19 @@ mod tests {
             "the queue ({MAX_QUEUE} pairs) must hold one accepted burst ({burst} pairs)"
         );
 
-        let (mut t, _tx, _reports) = transmitter();
+        let (t, _tx, _reports) = transmitter();
         for _ in 0..burst {
-            t.accept(Message::Audio(pair()));
+            t.audio.push_latest(pair());
         }
-        assert_eq!(t.queue.len(), burst, "a whole burst must survive intact");
+        assert_eq!(t.audio.len(), burst, "a whole burst must survive intact");
     }
 
     #[test]
     fn audio_starts_with_the_first_complete_report() {
         let (mut t, _tx, reports) = transmitter();
-        t.accept(Message::Audio(pair()));
+        t.audio.push_latest(pair());
         assert_eq!(t.dispatch(), Some(Sent::Audio));
-        assert!(t.queue.is_empty());
-        assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
-    }
-
-    #[test]
-    fn a_short_sound_starts_after_the_prebuffer_timeout() {
-        let (mut t, _tx, reports) = transmitter();
-        t.accept(Message::Audio(pair()));
-        t.prebuffer_due = Some(Instant::now() - Duration::from_millis(1));
-
-        assert_eq!(t.dispatch(), Some(Sent::Audio));
-        assert!(t.queue.is_empty());
-        assert!(!t.audio_started);
-        assert!(t.audio_due.is_none());
+        assert!(t.audio.is_empty());
         assert_eq!(reports.try_recv().map(|report| report[0]), Ok(0x39));
     }
 
@@ -1205,7 +1285,7 @@ mod tests {
         // failure never advances the counters. A gap in the sequence makes
         // the controller believe a report was lost.
         let (tx, rx) = mpsc::channel();
-        let mut t = Transmitter::new(Broken, rx, Arc::new(Metrics::new()));
+        let mut t = test_transmitter(Broken, rx, Arc::new(Metrics::new()));
         drop(tx);
         t.accept(Message::Output(rumble(1)));
         t.dispatch();
@@ -1225,7 +1305,7 @@ mod tests {
     #[test]
     fn persistent_state_write_failure_marks_the_transmitter_dead() {
         let (tx, rx) = mpsc::channel();
-        let mut t = Transmitter::new(Broken, rx, Arc::new(Metrics::new()));
+        let mut t = test_transmitter(Broken, rx, Arc::new(Metrics::new()));
         drop(tx);
         t.accept(Message::Output(rumble(1)));
 
@@ -1258,7 +1338,7 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel();
-        let mut t = Transmitter::new(
+        let mut t = test_transmitter(
             Flaky {
                 remaining_failures: MAX_CONSECUTIVE_WRITE_FAILURES - 1,
             },
@@ -1333,7 +1413,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let metrics = Arc::new(Metrics::new());
         let (reports_tx, reports) = mpsc::channel();
-        let mut t = Transmitter::new(Capture(reports_tx), rx, Arc::clone(&metrics));
+        let mut t = test_transmitter(Capture(reports_tx), rx, Arc::clone(&metrics));
         drop(tx);
 
         t.accept(Message::SetMic(true));
@@ -1365,7 +1445,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let metrics = Arc::new(Metrics::new());
         let (reports_tx, reports) = mpsc::channel();
-        let mut t = Transmitter::new(Capture(reports_tx), rx, Arc::clone(&metrics));
+        let mut t = test_transmitter(Capture(reports_tx), rx, Arc::clone(&metrics));
         drop(tx);
 
         t.accept(Message::SetMic(true));
@@ -1390,7 +1470,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let metrics = Arc::new(Metrics::new());
         let (reports_tx, reports) = mpsc::channel();
-        let mut t = Transmitter::new(Capture(reports_tx), rx, Arc::clone(&metrics));
+        let mut t = test_transmitter(Capture(reports_tx), rx, Arc::clone(&metrics));
         drop(tx);
 
         t.accept(Message::SetMic(true));
@@ -1443,10 +1523,7 @@ mod tests {
 
         let mut headset = pair();
         headset.headset = true;
-        t.accept(Message::Audio(headset));
-        for _ in 1..START_QUEUE {
-            t.accept(Message::Audio(pair()));
-        }
+        t.audio.push_latest(headset);
         t.audio_due = None;
         t.handshake_due = None;
         t.dispatch();

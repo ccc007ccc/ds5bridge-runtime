@@ -119,10 +119,11 @@ impl ByteRing {
 
 /// Wakes the engine when a producer has given it work.
 ///
-/// Both producers use it: the ALSA capture worker after pushing PCM, and
-/// the input hot path after pushing a microphone frame. Neither may block, and
-/// the engine sleeps indefinitely between them, so the wake has to be both
-/// realtime-safe and impossible to lose.
+/// Each SPSC path has its own instance: the ALSA capture worker rings the
+/// speaker encoder after pushing PCM, and the input hot path rings the
+/// microphone decoder after pushing an Opus frame. Neither producer may block,
+/// and each consumer parks when idle, so the wake has to be realtime-safe and
+/// impossible to lose.
 ///
 /// `Thread::unpark` is the only notification primitive here that is both
 /// realtime-safe and free of the lost-wakeup race. It is an atomic swap plus a

@@ -2,9 +2,9 @@
 //!
 //! This is the middle of the audio pipeline: native USB PCM on one side, the
 //! transmitter on the other, and nothing here knows about either. PCM arrives
-//! in a lock-free ring and encoded pairs leave through a channel; whether the
-//! far side is a controller or a test is not this module's business, which is
-//! also what makes it testable without hardware.
+//! in a lock-free ring and encoded pairs leave through a preallocated bounded
+//! handoff; whether the far side is a controller or a test is not this module's
+//! business, which is also what makes it testable without hardware.
 //!
 //! It does *not* write to the controller. An earlier version did, and also
 //! owned the sequence counter, the set-state block and the microphone
@@ -12,14 +12,14 @@
 //! `ds5-transport`; see `docs/ARCHITECTURE.md` for why they belong
 //! together, and apart from this.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU8, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ds5bridge_core::protocol::output::{HAPTICS_BLOCK_LEN, SPEAKER_OPUS_LEN};
 use ds5bridge_core::telemetry::Metrics;
-use ds5bridge_linux_io::transport::{AudioPair, Message};
+use ds5bridge_linux_io::transport::{AudioPair, AudioQueue, Doorbell};
 
 use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
 use crate::gain::ChannelGains;
@@ -114,7 +114,7 @@ pub struct Shared {
     /// The input payload's status byte 53. Written by the hot path with one
     /// relaxed store per report; bit 0 is the headset jack.
     pub jack: AtomicU8,
-    /// The engine's doorbell, rung after a push to `mic`.
+    /// The microphone decoder's doorbell, rung after a push to `mic`.
     ///
     /// Without it the engine learns about microphone frames only when
     /// something else wakes it, which with nothing playing is its 200 ms
@@ -122,9 +122,10 @@ pub struct Shared {
     /// frames is forty frames a second through a hundred-frame stream. That
     /// was measured, at exactly 40/s, before this existed.
     ///
-    /// Shared with the ALSA producer rather than duplicated, because both
-    /// producers are waking the same thread for the same reason.
-    pub waker: Arc<Waker>,
+    pub mic_waker: Arc<Waker>,
+    /// Microphone calibration is read by its dedicated decoder thread. A trim
+    /// change is rare; every frame only pays one relaxed atomic load.
+    microphone_trim_mb: AtomicI16,
 }
 
 impl Shared {
@@ -135,12 +136,25 @@ impl Shared {
             // only that small because `waker` empties it promptly.
             mic: MicRing::new(8),
             jack: AtomicU8::new(0),
-            waker: Arc::new(Waker::default()),
+            mic_waker: Arc::new(Waker::default()),
+            microphone_trim_mb: AtomicI16::new(0),
         }
     }
 
     pub fn headphones_connected(&self) -> bool {
         self.jack.load(Ordering::Relaxed) & 0x01 != 0
+    }
+
+    pub(crate) fn set_microphone_trim(&self, millibels: i16) {
+        self.microphone_trim_mb.store(
+            millibels.clamp(crate::MIN_TRIM_MILLIBELS, crate::MAX_TRIM_MILLIBELS),
+            Ordering::Relaxed,
+        );
+        self.mic_waker.wake();
+    }
+
+    fn microphone_trim(&self) -> i16 {
+        self.microphone_trim_mb.load(Ordering::Relaxed)
     }
 }
 
@@ -173,9 +187,10 @@ pub enum Command {
     Tone { frames: u32 },
 }
 
-/// Encodes application audio into frame pairs and decodes the microphone.
+/// Encodes application audio into frame pairs.
 pub struct Engine {
-    outbox: SyncSender<Message>,
+    audio: Arc<AudioQueue>,
+    transmitter_waker: Arc<Doorbell>,
     /// Engine controls stay on their own channel so codec state never crosses
     /// into the controller-output scheduler.
     speaker_switch: Receiver<Command>,
@@ -183,11 +198,8 @@ pub struct Engine {
     metrics: Arc<Metrics>,
     /// Application audio for the controller, four-channel interleaved S16.
     speaker_pcm: Arc<ByteRing>,
-    /// Decoded microphone audio for the host, mono S16.
-    mic_pcm: Arc<ByteRing>,
 
     encoder: Option<SpeakerEncoder>,
-    decoder: Option<MicDecoder>,
 
     output_route: AudioOutputRoute,
     haptics_enabled: bool,
@@ -208,7 +220,7 @@ pub struct Engine {
     tone_phase: f32,
     tone_due: Option<std::time::Instant>,
     /// The first frame of a pair, waiting for its partner.
-    pending: Option<(Box<[u8; SPEAKER_OPUS_LEN]>, [u8; HAPTICS_BLOCK_LEN])>,
+    pending: Option<([u8; SPEAKER_OPUS_LEN], [u8; HAPTICS_BLOCK_LEN])>,
 
     /// DS5_CODEC_DEBUG=1: what the controller actually sends, and what the
     /// codecs actually cost. Both were documented from the firmware's source
@@ -219,14 +231,7 @@ pub struct Engine {
 #[derive(Default)]
 struct CodecDebug {
     since: Option<std::time::Instant>,
-    /// Distinct microphone TOC bytes seen. The TOC encodes mode, bandwidth,
-    /// channel count and frame size, so one byte answers what the stream is.
-    mic_toc: std::collections::BTreeSet<u8>,
-    mic_samples: std::collections::BTreeSet<usize>,
     encode_ns: Vec<u64>,
-    decode_ns: Vec<u64>,
-    /// One frame is dumped verbatim, to be shipped as a test fixture.
-    dumped: bool,
     /// Distinct values of the byte the jack state is read from. A stable
     /// value with bit 0 clear is a jack byte with nothing plugged in; a value
     /// wandering over a low nibble would mean we were reading battery
@@ -347,10 +352,8 @@ impl CodecDebug {
             format!("p50 {}us p99 {}us max {}us", at(0.5), at(0.99), at(1.0))
         };
         eprintln!(
-            "[codec] mic_toc {:02X?} | encode {} | decode {} | jack {:02X?}",
-            self.mic_toc,
+            "[codec] encode {} | jack {:02X?}",
             stat(&mut self.encode_ns),
-            stat(&mut self.decode_ns),
             self.jack
         );
         eprintln!(
@@ -363,7 +366,6 @@ impl CodecDebug {
         );
         *self = CodecDebug {
             since: Some(now),
-            dumped: self.dumped,
             tail: self.tail,
             loopback: self.loopback.take(),
             lb_tail: self.lb_tail,
@@ -374,26 +376,21 @@ impl CodecDebug {
 
 impl Engine {
     pub fn new(
-        outbox: SyncSender<Message>,
+        audio: Arc<AudioQueue>,
+        transmitter_waker: Arc<Doorbell>,
         speaker_switch: Receiver<Command>,
         shared: Arc<Shared>,
         metrics: Arc<Metrics>,
         speaker_pcm: Arc<ByteRing>,
-        mic_pcm: Arc<ByteRing>,
     ) -> Result<Self, codec::Error> {
-        ds5bridge_core::diagnostic::record(
-            "audio",
-            format_args!("microphone_channel aux={}", codec::MIC_AUX_CHANNEL),
-        );
         Ok(Engine {
-            outbox,
+            audio,
+            transmitter_waker,
             speaker_switch,
             shared,
             metrics,
             speaker_pcm,
-            mic_pcm,
             encoder: Some(SpeakerEncoder::new()?),
-            decoder: Some(MicDecoder::new()?),
             output_route: AudioOutputRoute::Auto,
             haptics_enabled: true,
             // The engine is also used without the native gadget in unit and
@@ -473,7 +470,7 @@ impl Engine {
                     }
                 }
             }
-            let worked = self.pump_speaker() | self.pump_mic();
+            let worked = self.pump_speaker();
             let jack = self.shared.jack.load(Ordering::Relaxed);
             if let Some(debug) = self.debug.as_mut() {
                 debug.jack.insert(jack);
@@ -529,9 +526,9 @@ impl Engine {
         let mut frame = [0u8; SINK_FRAME_BYTES];
         let mut worked = false;
 
-        // Bounded per pass so a burst cannot hold this thread away from the
-        // microphone, but generous enough that one large-quantum callback
-        // drains over a handful of passes.
+        // Bounded per pass so a burst cannot postpone speaker-control changes,
+        // but generous enough that one large-quantum callback drains over a
+        // handful of passes. Microphone decoding owns another worker entirely.
         for _ in 0..8 {
             if !self.speaker_pcm.pop(&mut frame) {
                 break;
@@ -557,7 +554,7 @@ impl Engine {
                 debug.inspect(&stereo);
             }
 
-            let mut opus = Box::new([0u8; SPEAKER_OPUS_LEN]);
+            let mut opus = [0u8; SPEAKER_OPUS_LEN];
             let started = self.debug.is_some().then(std::time::Instant::now);
             // The borrow is scoped to the encode so the pairing below can take
             // `&mut self` again. The jack decides the channel count, and the
@@ -578,7 +575,7 @@ impl Engine {
                 continue;
             }
             if let Some(debug) = self.debug.as_mut() {
-                debug.inspect_encoded(opus.as_slice());
+                debug.inspect_encoded(&opus);
             }
 
             self.emit(opus, haptics, headphones);
@@ -630,7 +627,7 @@ impl Engine {
                 debug.inspect(&stereo);
             }
 
-            let mut opus = Box::new([0u8; SPEAKER_OPUS_LEN]);
+            let mut opus = [0u8; SPEAKER_OPUS_LEN];
             let started = self.debug.is_some().then(std::time::Instant::now);
             let encoded = match self.encoder.as_mut() {
                 Some(encoder) => {
@@ -647,7 +644,7 @@ impl Engine {
                 continue;
             }
             if let Some(debug) = self.debug.as_mut() {
-                debug.inspect_encoded(opus.as_slice());
+                debug.inspect_encoded(&opus);
             }
             self.emit(opus, haptics, headset);
         }
@@ -661,7 +658,7 @@ impl Engine {
     /// three Bluetooth baseband slots a single-frame report would cost.
     fn emit(
         &mut self,
-        opus: Box<[u8; SPEAKER_OPUS_LEN]>,
+        opus: [u8; SPEAKER_OPUS_LEN],
         haptics: [u8; HAPTICS_BLOCK_LEN],
         headset: bool,
     ) {
@@ -673,7 +670,10 @@ impl Engine {
                     haptics: [first_haptics, haptics],
                     headset,
                 };
-                let _ = self.outbox.send(Message::Audio(Box::new(pair)));
+                if self.audio.push_latest(pair) {
+                    self.metrics.record_audio_error();
+                }
+                self.transmitter_waker.wake();
             }
         }
     }
@@ -722,11 +722,116 @@ impl Engine {
         }
     }
 
-    /// Decode whatever microphone frames are waiting.
-    pub fn pump_mic(&mut self) -> bool {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return false;
+    /// Discard buffered PCM so a re-enabled speaker starts from now rather
+    /// than replaying half a second of stale audio.
+    fn drain_stale_pcm(&mut self) {
+        let mut scratch = [0u8; SINK_FRAME_BYTES];
+        while self.speaker_pcm.pop_up_to(&mut scratch) != 0 {}
+        self.pending = None;
+    }
+}
+
+#[derive(Default)]
+struct MicrophoneDebug {
+    since: Option<std::time::Instant>,
+    toc: std::collections::BTreeSet<u8>,
+    samples: std::collections::BTreeSet<usize>,
+    decode_ns: Vec<u64>,
+    dumped: bool,
+}
+
+impl MicrophoneDebug {
+    fn flush(&mut self, now: std::time::Instant) {
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_secs(1) {
+            return;
+        }
+        self.decode_ns.sort_unstable();
+        let timing = if self.decode_ns.is_empty() {
+            "-".to_string()
+        } else {
+            let at =
+                |q: f64| self.decode_ns[((self.decode_ns.len() - 1) as f64 * q) as usize] / 1000;
+            format!("p50 {}us p99 {}us max {}us", at(0.5), at(0.99), at(1.0))
         };
+        eprintln!(
+            "[mic-codec] toc {:02X?} samples {:?} decode {}",
+            self.toc, self.samples, timing
+        );
+        *self = Self {
+            since: Some(now),
+            dumped: self.dumped,
+            ..Default::default()
+        };
+    }
+}
+
+/// Decodes controller microphone Opus on a core independent from speaker
+/// encoding and Bluetooth output.
+pub(crate) struct MicrophoneEngine {
+    shared: Arc<Shared>,
+    metrics: Arc<Metrics>,
+    mic_pcm: Arc<ByteRing>,
+    decoder: MicDecoder,
+    gain_mb: i16,
+    gains: ChannelGains,
+    debug: Option<MicrophoneDebug>,
+}
+
+impl MicrophoneEngine {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        metrics: Arc<Metrics>,
+        mic_pcm: Arc<ByteRing>,
+    ) -> Result<Self, codec::Error> {
+        ds5bridge_core::diagnostic::record(
+            "audio",
+            format_args!("microphone_channel aux={}", codec::MIC_AUX_CHANNEL),
+        );
+        let gain_mb = shared.microphone_trim();
+        Ok(Self {
+            shared,
+            metrics,
+            mic_pcm,
+            decoder: MicDecoder::new()?,
+            gain_mb,
+            gains: ChannelGains::new(
+                AudioTrim {
+                    microphone_mb: gain_mb,
+                    ..AudioTrim::UNITY
+                },
+                DEFAULT_HAPTICS_GAIN_PERCENT,
+            ),
+            debug: std::env::var_os("DS5_CODEC_DEBUG").map(|_| MicrophoneDebug::default()),
+        })
+    }
+
+    pub(crate) fn run(&mut self, stop: &AtomicBool) {
+        while !stop.load(Ordering::Relaxed) {
+            let worked = self.pump();
+            if let Some(debug) = self.debug.as_mut() {
+                debug.flush(std::time::Instant::now());
+            }
+            if !worked {
+                std::thread::park_timeout(Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// Decode all microphone frames currently waiting.
+    pub(crate) fn pump(&mut self) -> bool {
+        let gain_mb = self.shared.microphone_trim();
+        if gain_mb != self.gain_mb {
+            self.gain_mb = gain_mb;
+            self.gains = ChannelGains::new(
+                AudioTrim {
+                    microphone_mb: gain_mb,
+                    ..AudioTrim::UNITY
+                },
+                DEFAULT_HAPTICS_GAIN_PERCENT,
+            );
+        }
+
         let mut frame = [0u8; ds5bridge_core::protocol::MIC_OPUS_FRAME_LEN];
         let mut pcm = [0i16; FRAME_SAMPLES];
         let mut bytes = [0u8; FRAME_SAMPLES * 2];
@@ -735,30 +840,27 @@ impl Engine {
         while self.shared.mic.pop(&mut frame) {
             worked = true;
             let started = self.debug.is_some().then(std::time::Instant::now);
-            let decoded = decoder.decode(&frame, &mut pcm);
+            let decoded = self.decoder.decode(&frame, &mut pcm);
             if let (Some(debug), Some(started)) = (self.debug.as_mut(), started) {
                 debug.decode_ns.push(started.elapsed().as_nanos() as u64);
-                debug.mic_toc.insert(frame[0]);
+                debug.toc.insert(frame[0]);
                 if let Ok(samples) = decoded {
-                    debug.mic_samples.insert(samples);
+                    debug.samples.insert(samples);
                 }
                 if !debug.dumped {
                     debug.dumped = true;
                     let hex: Vec<String> =
                         frame.iter().map(|byte| format!("0x{byte:02x}")).collect();
-                    eprintln!("[codec] captured mic frame: [{}]", hex.join(", "));
+                    eprintln!("[mic-codec] captured frame: [{}]", hex.join(", "));
                 }
             }
-            // A frame that will not decode is exactly what packet loss
-            // concealment is for: let the codec extrapolate from what it has
-            // already played, which sounds like a brief smear rather than the
-            // hard click of a hole. The error is still counted — concealment
-            // hides the artefact, not the fault.
+            // A malformed or lost frame becomes Opus concealment rather than a
+            // hard hole in the host stream.
             let samples = match decoded {
                 Ok(samples) => Some(samples),
                 Err(_) => {
                     self.metrics.record_audio_error();
-                    decoder.conceal(&mut pcm).ok()
+                    self.decoder.conceal(&mut pcm).ok()
                 }
             };
             if let Some(samples) = samples {
@@ -774,14 +876,6 @@ impl Engine {
             }
         }
         worked
-    }
-
-    /// Discard buffered PCM so a re-enabled speaker starts from now rather
-    /// than replaying half a second of stale audio.
-    fn drain_stale_pcm(&mut self) {
-        let mut scratch = [0u8; SINK_FRAME_BYTES];
-        while self.speaker_pcm.pop_up_to(&mut scratch) != 0 {}
-        self.pending = None;
     }
 }
 
@@ -885,13 +979,14 @@ mod tests {
 
     fn engine() -> (
         Engine,
-        mpsc::Receiver<Message>,
+        Arc<AudioQueue>,
         Arc<Shared>,
         Arc<ByteRing>,
         Arc<ByteRing>,
     ) {
-        let (tx, rx) = mpsc::sync_channel(64);
         let (_switch_tx, switch_rx) = mpsc::channel();
+        let audio = Arc::new(AudioQueue::new());
+        let transmitter_waker = Arc::new(Doorbell::default());
         let shared = Arc::new(Shared::new());
         // Sized as production sizes them: one maximum-quantum callback is a
         // single 64 KiB chunk, and a ring smaller than one chunk rejects every
@@ -900,15 +995,15 @@ mod tests {
         let speaker = Arc::new(ByteRing::new(256 * 1024));
         let mic = Arc::new(ByteRing::new(64 * 1024));
         let engine = Engine::new(
-            tx,
+            Arc::clone(&audio),
+            transmitter_waker,
             switch_rx,
             Arc::clone(&shared),
             Arc::new(Metrics::new()),
             Arc::clone(&speaker),
-            Arc::clone(&mic),
         )
         .expect("test codecs must initialize");
-        (engine, rx, shared, speaker, mic)
+        (engine, audio, shared, speaker, mic)
     }
 
     fn tone_frame() -> [u8; SINK_FRAME_BYTES] {
@@ -929,11 +1024,11 @@ mod tests {
         let (mut engine, outbox, _, speaker, _) = engine();
         assert!(speaker.push(&tone_frame()));
         engine.pump_speaker();
-        assert!(outbox.try_recv().is_err(), "one frame is not a pair");
+        assert!(outbox.is_empty(), "one frame is not a pair");
 
         assert!(speaker.push(&tone_frame()));
         engine.pump_speaker();
-        assert!(matches!(outbox.try_recv(), Ok(Message::Audio(_))));
+        assert!(outbox.pop().is_some());
     }
 
     #[test]
@@ -944,9 +1039,7 @@ mod tests {
             speaker.push(&tone_frame());
         }
         engine.pump_speaker();
-        let Ok(Message::Audio(pair)) = outbox.try_recv() else {
-            panic!("expected a pair");
-        };
+        let pair = outbox.pop().expect("expected a pair");
         assert!(pair.headset, "a plugged headset routes to the jack");
     }
 
@@ -987,7 +1080,7 @@ mod tests {
         for _ in 0..8 {
             engine.pump_speaker();
         }
-        let pairs = std::iter::from_fn(|| outbox.try_recv().ok()).count();
+        let pairs = outbox.len();
         assert!(
             pairs >= BURST_FRAMES / 2 - 1,
             "one burst produced only {pairs} pairs from {BURST_FRAMES} frames"
@@ -1105,11 +1198,17 @@ mod tests {
 
     #[test]
     fn mic_frames_decode_into_the_source_ring() {
-        let (mut engine, _outbox, shared, _, mic_pcm) = engine();
+        let (_engine, _outbox, shared, _, mic_pcm) = engine();
+        let mut microphone = MicrophoneEngine::new(
+            Arc::clone(&shared),
+            Arc::new(Metrics::new()),
+            Arc::clone(&mic_pcm),
+        )
+        .unwrap();
         let mut frame = [0u8; ds5bridge_core::protocol::MIC_OPUS_FRAME_LEN];
         frame.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
         shared.mic.push(&frame);
-        engine.pump_mic();
+        microphone.pump();
 
         let mut pcm = [0u8; FRAME_SAMPLES * 2];
         assert!(mic_pcm.pop(&mut pcm), "one decoded frame must be waiting");
@@ -1122,15 +1221,62 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_microphone_worker_observes_a_trim_change() {
+        fn decoded_peak(trim_mb: Option<i16>) -> u16 {
+            let shared = Arc::new(Shared::new());
+            let mic_pcm = Arc::new(ByteRing::new(64 * 1024));
+            let mut microphone = MicrophoneEngine::new(
+                Arc::clone(&shared),
+                Arc::new(Metrics::new()),
+                Arc::clone(&mic_pcm),
+            )
+            .unwrap();
+
+            // Change the shared value after constructing the worker. This is
+            // the production ordering when the control plane updates trim
+            // while the dedicated decoder thread is already running.
+            if let Some(trim_mb) = trim_mb {
+                shared.set_microphone_trim(trim_mb);
+            }
+
+            let mut frame = [0u8; ds5bridge_core::protocol::MIC_OPUS_FRAME_LEN];
+            frame.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
+            assert!(shared.mic.push(&frame));
+            assert!(microphone.pump());
+
+            let mut pcm = [0u8; FRAME_SAMPLES * 2];
+            assert!(mic_pcm.pop(&mut pcm));
+            pcm.chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs())
+                .max()
+                .unwrap()
+        }
+
+        let unity = u32::from(decoded_peak(None));
+        let minus_six_db = u32::from(decoded_peak(Some(-600)));
+        assert!(unity > 100, "the fixture must contain measurable speech");
+        assert!(
+            minus_six_db * 100 >= unity * 49 && minus_six_db * 100 <= unity * 51,
+            "-6 dB should be about half amplitude: unity={unity}, trimmed={minus_six_db}"
+        );
+    }
+
+    #[test]
     fn a_corrupt_frame_becomes_concealment_rather_than_a_hole() {
         // A hole in the stream is a click. The codec can extrapolate from what
         // it has already played, so a frame that will not decode should still
         // produce ten milliseconds of something.
-        let (mut engine, _outbox, shared, _, mic_pcm) = engine();
+        let (_engine, _outbox, shared, _, mic_pcm) = engine();
+        let mut microphone = MicrophoneEngine::new(
+            Arc::clone(&shared),
+            Arc::new(Metrics::new()),
+            Arc::clone(&mic_pcm),
+        )
+        .unwrap();
         let mut good = [0u8; ds5bridge_core::protocol::MIC_OPUS_FRAME_LEN];
         good.copy_from_slice(&crate::codec::tests_support::CAPTURED_MIC_FRAME);
         shared.mic.push(&good);
-        engine.pump_mic();
+        microphone.pump();
         let mut scratch = [0u8; FRAME_SAMPLES * 2];
         assert!(mic_pcm.pop(&mut scratch), "the good frame decoded");
 
@@ -1138,7 +1284,7 @@ mod tests {
         let mut corrupt = [0xFFu8; ds5bridge_core::protocol::MIC_OPUS_FRAME_LEN];
         corrupt[0] = 0x00;
         shared.mic.push(&corrupt);
-        engine.pump_mic();
+        microphone.pump();
         assert!(
             mic_pcm.pop(&mut scratch),
             "a frame that will not decode must still yield audio"
@@ -1147,15 +1293,15 @@ mod tests {
 
     #[test]
     fn an_idle_engine_does_no_work() {
-        // Nothing in either ring: both pumps report they did nothing, which is
-        // what lets the run loop park instead of spinning.
-        let (mut engine, outbox, _, _, _) = engine();
+        let (mut engine, outbox, shared, _, mic_pcm) = engine();
+        let mut microphone =
+            MicrophoneEngine::new(shared, Arc::new(Metrics::new()), mic_pcm).unwrap();
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(10) {
             assert!(!engine.pump_speaker());
-            assert!(!engine.pump_mic());
+            assert!(!microphone.pump());
         }
-        assert!(outbox.try_recv().is_err());
+        assert!(outbox.is_empty());
     }
 
     #[test]
@@ -1168,7 +1314,7 @@ mod tests {
         engine.set_haptics(false);
         engine.pump_speaker();
         assert_eq!(speaker.len(), 0, "stale audio must not resume later");
-        assert!(outbox.try_recv().is_err());
+        assert!(outbox.is_empty());
     }
 
     #[test]
@@ -1185,17 +1331,18 @@ mod tests {
 
         assert!(engine.pending.is_none());
         assert_eq!(speaker.len(), 0);
-        assert!(outbox.try_recv().is_err());
+        assert!(outbox.is_empty());
     }
 
     #[test]
     fn host_playback_idle_discards_a_partial_alsa_period() {
-        let (mut engine, _, _, speaker, _) = engine();
+        let (mut engine, outbox, _, speaker, _) = engine();
         assert!(speaker.push(&[0x55; 1408]));
 
         engine.host_playback_active = false;
         engine.pump_speaker();
 
         assert_eq!(speaker.len(), 0);
+        assert!(outbox.is_empty());
     }
 }

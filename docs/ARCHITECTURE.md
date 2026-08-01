@@ -70,8 +70,12 @@ bounded and stale audio is discarded before interactive state.
 
 The USB audio surface is S16LE 48 kHz: four playback channels (speaker left,
 speaker right, haptics left, haptics right) and two microphone capture channels.
-The audio engine owns codec state and uses fixed-capacity rings; the input hot
-path does not allocate audio buffers or wait for codec work.
+ALSA playback/capture, speaker Opus encoding, microphone Opus decoding and the
+controller transmitter execute independently. Each codec state belongs to one
+worker. PCM and microphone frames use fixed-capacity SPSC rings; encoded speaker
+pairs use a preallocated bounded drop-oldest queue. The input hot path does not
+allocate audio buffers or wait for codec work, and a Bluetooth write never holds
+the audio-queue lock.
 
 ## Process and Path Ownership
 
@@ -90,7 +94,7 @@ objects.
 
 ## Threads and Performance
 
-The runtime deliberately uses ordinary threads and bounded synchronous queues;
+The runtime deliberately uses ordinary threads and bounded data-path handoffs;
 there is no async executor in the data path.
 
 | Owner | Work |
@@ -99,10 +103,18 @@ there is no async executor in the data path.
 | FunctionFS input | USB interrupt IN |
 | FunctionFS control | EP0 Feature/Get/Set handling |
 | FunctionFS output | USB interrupt OUT |
-| ALSA backend | Internal PCM and mixer state |
-| Audio engine | Opus encode/decode and channel calibration |
+| ALSA capture/playback/control | Internal PCM transfer and mixer state |
+| Speaker codec | Channel calibration, resampling and Opus encoding |
+| Microphone codec | Opus decoding and microphone calibration |
 | Transmitter | The only controller writer |
 | Control clients | Status/settings outside the hot path |
+
+When several workers are runnable, the Linux scheduler may place them on
+different CPU cores. The runtime does not force CPU affinity or realtime
+priority: a downstream system may be running a game on the same processor, and
+fixed placement can create worse contention than scheduler migration. Workers
+sleep on sticky notifications when idle; none uses a microcontroller-style busy
+poll loop.
 
 Telemetry is derived from relaxed atomic snapshots. Control clients cannot
 block controller or audio workers, and each subscribed client has its own
