@@ -190,6 +190,7 @@ function bootstrapReady(installed = true): BootstrapController {
       setup_completed: true,
     },
     error: null,
+    operation: null,
     refresh: vi.fn(),
     install: vi.fn(),
     start: vi.fn(),
@@ -298,7 +299,7 @@ describe("Decky module lifecycle", () => {
     render(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
 
     click("bootstrap-update");
-    expect(screen.getByText(/update stops the bridge and old management daemon/i)).toBeTruthy();
+    expect(screen.getByText(/update stops the bridge and old runtime service/i)).toBeTruthy();
     expect(bootstrap.install).not.toHaveBeenCalled();
     click("bootstrap-confirm");
 
@@ -464,11 +465,80 @@ describe("Decky userspace recovery", () => {
     expect(bridge.reconnect).not.toHaveBeenCalled();
 
     bootstrap.phase = "installing";
+    bootstrap.operation = {
+      action: "update",
+      state: "running",
+      packageVersion: "0.1.9",
+      startedAtMs: 10,
+    };
     view.rerender(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
     bootstrap.phase = "ready";
+    bootstrap.operation = {
+      ...bootstrap.operation,
+      state: "succeeded",
+      finishedAtMs: 20,
+    };
     view.rerender(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
 
     expect(bridge.connection.kind).toBe("connected");
     expect(bridge.reconnect).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the completed version visible instead of making the update area disappear", () => {
+    const bridge = bridgeFixture("absent");
+    const bootstrap = bootstrapReady();
+    bootstrap.operation = {
+      action: "update",
+      state: "succeeded",
+      packageVersion: "0.1.8",
+      startedAtMs: 10,
+      finishedAtMs: 20,
+    };
+
+    render(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+
+    expect(screen.getByTestId("bootstrap-ready").textContent).toMatch(
+      /DS5Bridge 0\.1\.8 is updated/i,
+    );
+    expect(screen.getByTestId("overview-open-modules")).toBeTruthy();
+  });
+
+  it("shows the update immediately while the backend is switching versions", () => {
+    const bridge = bridgeFixture("absent");
+    const bootstrap = bootstrapReady();
+    bootstrap.phase = "installing";
+    bootstrap.status!.update_available = true;
+    bootstrap.operation = {
+      action: "update",
+      state: "running",
+      packageVersion: "0.1.8",
+      startedAtMs: Date.now(),
+    };
+
+    render(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+
+    expect(screen.getByTestId("bootstrap-progress").textContent).toMatch(
+      /Switching to DS5Bridge 0\.1\.8/i,
+    );
+  });
+
+  it("retries the failed operation instead of only hiding its error", () => {
+    const bridge = bridgeFixture("absent");
+    const bootstrap = bootstrapReady();
+    bootstrap.phase = "error";
+    bootstrap.error = "injected update failure";
+    bootstrap.operation = {
+      action: "update",
+      state: "failed",
+      packageVersion: "0.1.8",
+      startedAtMs: 10,
+      finishedAtMs: 20,
+    };
+
+    render(<DeckyPanel bridge={bridge} bootstrap={bootstrap} />);
+    click("bootstrap-retry");
+
+    expect(bootstrap.install).toHaveBeenCalledOnce();
+    expect(bootstrap.refresh).not.toHaveBeenCalled();
   });
 });

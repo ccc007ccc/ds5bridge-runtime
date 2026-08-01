@@ -1,6 +1,6 @@
 [package]
 name = "ds5bridge-desktop"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 license = "MIT"
 description = "Desktop shell for the DS5 bridge"

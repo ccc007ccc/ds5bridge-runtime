@@ -401,37 +401,48 @@
     }
   },
   "bootstrap": {
-    "title": "DS5Bridge 系统组件",
-    "checking": "正在校验插件内置的用户态文件并检查系统安装状态…",
-    "error": "固定 bootstrap 无法验证插件包或当前安装状态。",
+    "title": "DS5Bridge 安装状态",
+    "checking": "正在检查插件附带的 DS5Bridge 与当前运行版本…",
+    "error": "无法检查或完成 DS5Bridge 安装。",
     "retry": "重新检查",
-    "missing": "系统服务尚未安装。",
+    "retryOperation": "重试刚才的操作",
+    "missing": "DS5Bridge 尚未完成安装。",
     "damaged": "已记录 DS5Bridge 版本 {release}，但它管理的系统集成不完整或已与该版本不一致。",
-    "installed": "系统文件已从版本 {release} 安装。",
-    "package": "插件内置用户态版本：{version}",
-    "serviceReady": "DS5Bridge 管理后台已就绪；蓝牙和音频服务尚未因安装而重启。",
-    "recovery": "系统组件已经安装，但 DS5Bridge 管理后台没有运行。恢复它不会重启蓝牙。",
-    "kernelBlocked": "请先在概览完成 DS5Bridge 用户态组件的安装、更新或后台恢复，再操作内核模块。",
+    "installed": "DS5Bridge 运行服务已经安装。",
+    "package": "当前插件附带版本：{version}",
+    "ready": "DS5Bridge {version} 已就绪，运行服务正在工作。",
+    "recovery": "DS5Bridge 已安装，但运行服务没有工作。重新启动它不会重启蓝牙。",
+    "kernelBlocked": "请先在概览完成 DS5Bridge 安装、更新或运行服务恢复，再操作内核模块。",
     "confirm": "请确认以下固定的 root 系统改动：",
-    "working": "正在安装…",
-    "workingRepair": "正在修复…",
-    "workingStart": "正在恢复…",
-    "workingSetup": "正在完成设置…",
+    "progress": {
+      "install": "正在验证并安装 DS5Bridge {version}…",
+      "repair": "正在验证并修复 DS5Bridge {version}…",
+      "update": "正在切换到 DS5Bridge {version} 并重启运行服务…",
+      "start": "正在重新启动 DS5Bridge {version}…",
+      "completeSetup": "正在刷新系统服务并完成 DS5Bridge {version} 设置…"
+    },
+    "completed": {
+      "install": "DS5Bridge {version} 已安装，运行服务已启动。",
+      "repair": "DS5Bridge {version} 已修复，运行服务已启动。",
+      "update": "DS5Bridge {version} 已更新，运行服务已启动。",
+      "start": "DS5Bridge {version} 运行服务已恢复。",
+      "completeSetup": "DS5Bridge {version} 设置已完成。"
+    },
     "change": {
       "versioned": "把已验证的守护进程和蓝牙 hook 复制到 /var/lib/ds5bridge/versions/，并原子更新 /var/lib/ds5bridge/current。",
       "service": "写入 /etc/systemd/system/ds5bridge.service 与 /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf，并为下次开机创建 /etc/systemd/system/multi-user.target.wants/ds5bridge.service。",
       "audio": "写入 /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf。",
-      "startsService": "安装完成后只启动 DS5Bridge 管理后台；不重启蓝牙，也不加载内核模块。",
-      "updateStopsBridge": "如果当前正在桥接，更新会先停止桥接和旧管理后台，再切换到新版本；手柄会交还系统，但 Bluetooth 不会在这一步重启。",
+      "startsService": "安装完成后只启动 DS5Bridge 运行服务；不重启蓝牙，也不加载内核模块。",
+      "updateStopsBridge": "如果当前正在桥接，更新会先停止桥接和旧运行服务，再切换到新版本；手柄会交还系统，但 Bluetooth 不会在这一步重启。",
       "updateRequiresSetup": "更新后会重新进入“集成待生效”状态；已加载模块可以保留，但必须再次完成服务刷新后才允许桥接。",
-      "repairStopsBridge": "修复会先停止旧桥接和管理后台，再恢复经验证的系统组件；手柄会交还系统，但 Bluetooth 不会在这一步重启。",
+      "repairStopsBridge": "修复会先停止旧桥接和运行服务，再恢复经验证的 DS5Bridge 文件；手柄会交还系统，但 Bluetooth 不会在这一步重启。",
       "repairRequiresSetup": "修复后会重新进入“集成待生效”状态；已加载模块可以保留，但必须再次完成服务刷新后才允许桥接。"
     },
     "overview": {
-      "installHint": "安装经插件清单验证的用户态组件并启动管理后台；不会捆绑、加载内核模块或重启蓝牙。",
-      "updateHint": "只更新守护进程和固定系统集成文件并重新连接管理后台；不会删除、下载、构建或加载内核模块。",
-      "repairHint": "恢复经验证的用户态组件并重启管理后台。这可能会停止旧桥接；此时不会重启蓝牙或音频，之后需要重新完成首次设置。",
-      "startHint": "只恢复管理后台，不重启蓝牙或音频服务。",
+      "installHint": "完成 DS5Bridge 安装并启动运行服务；不会捆绑、加载内核模块或重启蓝牙。",
+      "updateHint": "完成插件附带版本的切换并自动重新连接；不会删除、下载、构建或加载内核模块。",
+      "repairHint": "恢复经验证的 DS5Bridge 文件并重启运行服务。这可能会停止旧桥接；此时不会重启蓝牙或音频，之后需要重新完成首次设置。",
+      "startHint": "只重新启动 DS5Bridge，不重启蓝牙或音频服务。",
       "setupHint": "在模块已经加载后刷新音频策略与蓝牙 hook；所有蓝牙设备会暂时断开。"
     },
     "setup": {
@@ -446,16 +457,16 @@
       }
     },
     "action": {
-      "install": "安装后台组件",
-      "repair": "修复后台组件",
-      "update": "更新后台组件",
-      "start": "恢复管理后台",
+      "install": "完成 DS5Bridge 安装",
+      "repair": "修复 DS5Bridge 安装",
+      "update": "完成 DS5Bridge 更新",
+      "start": "重新启动 DS5Bridge",
       "completeSetup": "刷新服务并完成设置",
       "cancel": "取消",
       "confirm": {
-        "install": "确认安装后台组件",
-        "repair": "确认修复后台组件",
-        "update": "确认更新后台组件",
+        "install": "确认安装 DS5Bridge",
+        "repair": "确认修复 DS5Bridge",
+        "update": "确认完成 DS5Bridge 更新",
         "completeSetup": "确认刷新并完成设置"
       }
     }

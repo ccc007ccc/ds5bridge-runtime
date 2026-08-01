@@ -22,7 +22,10 @@ import {
 } from "react-icons/fa";
 
 import {
+  bootstrapCompletionMessage,
   bootstrapInstallAction,
+  bootstrapOperationMessage,
+  retryBootstrapOperation,
   type BootstrapController,
   type Bridge,
 } from "@ds5bridge/components";
@@ -204,6 +207,36 @@ function bootstrapReadyForKernel(bootstrap: BootstrapController | undefined): bo
   );
 }
 
+function BootstrapOperationProgress({ bootstrap }: { bootstrap: BootstrapController }) {
+  const operation = bootstrap.operation;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (operation?.state !== "running") return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [operation?.state, operation?.startedAtMs]);
+  if (operation?.state !== "running") return null;
+  return (
+    <Notice testId="bootstrap-progress">
+      <SteamSpinner background="transparent" /> {bootstrapOperationMessage(operation)}
+      <div className="ds5b-helper">{elapsed(operation.startedAtMs, now)}</div>
+    </Notice>
+  );
+}
+
+function BootstrapReadyNotice({ bootstrap }: { bootstrap: BootstrapController }) {
+  const status = bootstrap.status;
+  if (!status) return null;
+  const operation = bootstrap.operation;
+  return (
+    <Notice tone="good" testId="bootstrap-ready">
+      {operation?.state === "succeeded"
+        ? bootstrapCompletionMessage(operation)
+        : t("bootstrap.ready", { version: status.package_version })}
+    </Notice>
+  );
+}
+
 function BootstrapPrimary({
   bootstrap,
   kernelReady,
@@ -235,9 +268,11 @@ function BootstrapPrimary({
           {bootstrap.error ? <code className="ds5b-code">{bootstrap.error}</code> : null}
         </Notice>
         <ActionItem
-          label={t("bootstrap.retry")}
+          label={bootstrap.operation?.state === "failed"
+            ? t("bootstrap.retryOperation")
+            : t("bootstrap.retry")}
           icon={<FaSyncAlt aria-hidden="true" />}
-          onClick={bootstrap.refresh}
+          onClick={() => retryBootstrapOperation(bootstrap)}
           testId="bootstrap-retry"
         />
       </PageSection>
@@ -268,11 +303,14 @@ function BootstrapPrimary({
     ];
     return (
       <PageSection title={t("bootstrap.title")}>
+        {bootstrap.operation?.state === "running" ? (
+          <BootstrapOperationProgress bootstrap={bootstrap} />
+        ) : null}
         <Notice tone={action === "install" ? "bad" : "warn"}>
           {action === "repair"
             ? t("bootstrap.damaged", { release: short(status.current_release) })
             : status.installed
-            ? t("bootstrap.installed", { release: short(status.current_release) })
+            ? t("bootstrap.installed")
             : t("bootstrap.missing")}
           <div>{t("bootstrap.package", { version: status.package_version })}</div>
         </Notice>
@@ -284,9 +322,13 @@ function BootstrapPrimary({
             </Notice>
             <ActionItem
               label={busy
-                ? t(action === "repair" ? "bootstrap.workingRepair" : "bootstrap.working")
+                ? bootstrap.operation
+                  ? bootstrapOperationMessage(bootstrap.operation)
+                  : t(`bootstrap.progress.${action}`, { version: status.package_version })
                 : t(`bootstrap.action.confirm.${action}`)}
-              icon={<FaDownload aria-hidden="true" />}
+              icon={action === "install"
+                ? <FaDownload aria-hidden="true" />
+                : <FaSyncAlt aria-hidden="true" />}
               disabled={actionBlocked}
               testId="bootstrap-confirm"
               onClick={bootstrap.install}
@@ -308,9 +350,9 @@ function BootstrapPrimary({
                   ? "bootstrap.overview.updateHint"
                   : "bootstrap.overview.installHint",
             )}
-            icon={action === "repair"
-              ? <FaSyncAlt aria-hidden="true" />
-              : <FaDownload aria-hidden="true" />}
+            icon={action === "install"
+              ? <FaDownload aria-hidden="true" />
+              : <FaSyncAlt aria-hidden="true" />}
             disabled={actionBlocked}
             testId={`bootstrap-${action}`}
             onClick={() => setConfirmation("install")}
@@ -322,9 +364,14 @@ function BootstrapPrimary({
   if (status.daemon_start_required || !status.daemon_running) {
     return (
       <PageSection title={t("bootstrap.title")}>
+        {bootstrap.operation?.state === "running" ? (
+          <BootstrapOperationProgress bootstrap={bootstrap} />
+        ) : null}
         <Notice>{t("bootstrap.recovery")}</Notice>
         <ActionItem
-          label={busy ? t("bootstrap.workingStart") : t("bootstrap.action.start")}
+          label={busy && bootstrap.operation
+            ? bootstrapOperationMessage(bootstrap.operation)
+            : t("bootstrap.action.start")}
           description={t("bootstrap.overview.startHint")}
           icon={<FaPlay aria-hidden="true" />}
           disabled={actionBlocked}
@@ -337,6 +384,12 @@ function BootstrapPrimary({
   if (kernelReady && status.integration_activation_required) {
     return (
       <PageSection title={t("bootstrap.setup.title")}>
+        {bootstrap.operation?.state === "succeeded" ? (
+          <BootstrapReadyNotice bootstrap={bootstrap} />
+        ) : null}
+        {bootstrap.operation?.state === "running" ? (
+          <BootstrapOperationProgress bootstrap={bootstrap} />
+        ) : null}
         <Notice tone="warn">{t("bootstrap.setup.required")}</Notice>
         {confirmation === "setup" ? (
           <>
@@ -350,7 +403,9 @@ function BootstrapPrimary({
             </Notice>
             <ActionItem
               label={busy
-                ? t("bootstrap.workingSetup")
+                ? bootstrap.operation
+                  ? bootstrapOperationMessage(bootstrap.operation)
+                  : t("bootstrap.progress.completeSetup", { version: status.package_version })
                 : t("bootstrap.action.confirm.completeSetup")}
               icon={<FaSyncAlt aria-hidden="true" />}
               disabled={actionBlocked}
@@ -381,11 +436,16 @@ function BootstrapPrimary({
   if (kernelReady && status.integration_active && status.setup_completed && !bridgeActive) {
     return (
       <PageSection title={t("bootstrap.setup.title")}>
+        <BootstrapReadyNotice bootstrap={bootstrap} />
         <Notice tone="good">{t("bootstrap.setup.completed")}</Notice>
       </PageSection>
     );
   }
-  return null;
+  return (
+    <PageSection title={t("bootstrap.title")}>
+      <BootstrapReadyNotice bootstrap={bootstrap} />
+    </PageSection>
+  );
 }
 
 function Overview({
@@ -1440,12 +1500,8 @@ export function DeckyPanel({
 }) {
   const [page, setPage] = useState<Page>("overview");
   const daemonWasReady = useRef(false);
-  const bootstrapOperationWasRunning = useRef(false);
-  const bootstrapOperationRunning = Boolean(
-    bootstrap?.phase === "installing" ||
-    bootstrap?.phase === "starting" ||
-    bootstrap?.phase === "completing",
-  );
+  const reconnectedBootstrapOperation = useRef<number | null>(null);
+  const bootstrapOperation = bootstrap?.operation;
   const daemonReady = Boolean(
     bootstrap?.phase === "ready" &&
     bootstrap.status?.installed &&
@@ -1453,22 +1509,26 @@ export function DeckyPanel({
     bootstrap.status.daemon_running,
   );
   useEffect(() => {
-    if (bootstrapOperationRunning) {
-      bootstrapOperationWasRunning.current = true;
-    }
     const completedBootstrapOperation =
-      daemonReady && bootstrapOperationWasRunning.current;
+      daemonReady &&
+      bootstrapOperation?.state === "succeeded" &&
+      bootstrapOperation.action !== "completeSetup" &&
+      reconnectedBootstrapOperation.current !== bootstrapOperation.startedAtMs;
     const daemonBecameReachable =
       daemonReady &&
       !daemonWasReady.current &&
       (bridge.connection.kind === "unreachable" || bridge.connection.kind === "incompatible");
     if (completedBootstrapOperation || daemonBecameReachable) {
       bridge.reconnect();
-      bootstrapOperationWasRunning.current = false;
+      if (completedBootstrapOperation) {
+        reconnectedBootstrapOperation.current = bootstrapOperation.startedAtMs;
+      }
     }
     daemonWasReady.current = daemonReady;
   }, [
-    bootstrapOperationRunning,
+    bootstrapOperation?.action,
+    bootstrapOperation?.startedAtMs,
+    bootstrapOperation?.state,
     bridge.connection.kind,
     bridge.reconnect,
     daemonReady,

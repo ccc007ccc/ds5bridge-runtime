@@ -51,7 +51,7 @@
 
 1. 下载公开 Decky ZIP；
 2. 通过 Decky Loader 安装；
-3. 确认**安装 DS5Bridge**只做文档声明的用户态修改，并且只启动管理 daemon；
+3. 确认**完成 DS5Bridge 安装**只做文档声明的用户态修改，并且只启动管理 daemon；
 4. 为当前完整内核构建，或下载精确合格 bundle，再明确加载，期间不提前重启蓝牙；
 5. 模块加载后确认**完成首次设置**才刷新 WirePlumber 和 Bluetooth，再重连手柄；
 6. 实际使用后测试停止与 schema-aware **删除模块**事务；

@@ -15,6 +15,7 @@ path that refreshes Bluetooth and WirePlumber -- see `docs/ARCHITECTURE.md`.
 
 import asyncio
 import os
+from collections.abc import Callable
 
 import decky
 
@@ -31,6 +32,18 @@ from ds5bridge_backend.uninstall import (
 SOCKET_PATH = os.environ.get("DS5BRIDGE_SOCKET", "/run/ds5bridge/control.sock")
 
 
+def _bootstrap_summary(status: dict[str, object]) -> str:
+    fields = (
+        "package_version",
+        "current_release",
+        "installed",
+        "update_available",
+        "daemon_running",
+        "integration_active",
+    )
+    return " ".join(f"{field}={status.get(field, '-')}" for field in fields)
+
+
 class Plugin:
     def __init__(self) -> None:
         self._reader: asyncio.StreamReader | None = None
@@ -41,57 +54,65 @@ class Plugin:
         self._connection_lock = asyncio.Lock()
         self._bootstrap_lock = asyncio.Lock()
 
-    async def bootstrap_status(self) -> dict:
-        """Inspect only the fixed packaged payload and fixed system targets."""
+    async def _run_bootstrap(
+        self,
+        operation: str,
+        error_code: str,
+        execute: Callable[[], dict[str, object]],
+    ) -> dict[str, object]:
         async with self._bootstrap_lock:
+            decky.logger.info(
+                f"ds5bridge bootstrap operation={operation} state=started"
+            )
             try:
-                status = await asyncio.to_thread(default_bootstrap().status)
+                status = await asyncio.to_thread(execute)
             except (BootstrapError, OSError, ValueError) as error:
+                decky.logger.error(
+                    f"ds5bridge bootstrap operation={operation} "
+                    f"state=failed error={error}"
+                )
                 return {
                     "ok": False,
-                    "error_code": "bootstrap_status_failed",
+                    "error_code": error_code,
                     "error": str(error),
                 }
-        return {"ok": True, "status": status}
+            decky.logger.info(
+                f"ds5bridge bootstrap operation={operation} state=succeeded "
+                f"{_bootstrap_summary(status)}"
+            )
+            return {"ok": True, "status": status}
+
+    async def bootstrap_status(self) -> dict:
+        """Inspect only the fixed packaged payload and fixed system targets."""
+        return await self._run_bootstrap(
+            "status",
+            "bootstrap_status_failed",
+            lambda: default_bootstrap().status(),
+        )
 
     async def bootstrap_install(self) -> dict:
         """Install the bundled payload; accepts no caller-selected input."""
-        async with self._bootstrap_lock:
-            try:
-                status = await asyncio.to_thread(default_bootstrap().install)
-            except (BootstrapError, OSError, ValueError) as error:
-                return {
-                    "ok": False,
-                    "error_code": "bootstrap_install_failed",
-                    "error": str(error),
-                }
-        return {"ok": True, "status": status}
+        return await self._run_bootstrap(
+            "install",
+            "bootstrap_install_failed",
+            lambda: default_bootstrap().install(),
+        )
 
     async def bootstrap_start(self) -> dict:
         """Start only the fixed management daemon; do not touch Bluetooth."""
-        async with self._bootstrap_lock:
-            try:
-                status = await asyncio.to_thread(default_bootstrap().start)
-            except (BootstrapError, OSError, ValueError) as error:
-                return {
-                    "ok": False,
-                    "error_code": "bootstrap_start_failed",
-                    "error": str(error),
-                }
-        return {"ok": True, "status": status}
+        return await self._run_bootstrap(
+            "start",
+            "bootstrap_start_failed",
+            lambda: default_bootstrap().start(),
+        )
 
     async def bootstrap_complete_setup(self) -> dict:
         """Refresh WirePlumber and Bluetooth after the modules are loaded."""
-        async with self._bootstrap_lock:
-            try:
-                status = await asyncio.to_thread(default_bootstrap().complete_setup)
-            except (BootstrapError, OSError, ValueError) as error:
-                return {
-                    "ok": False,
-                    "error_code": "bootstrap_setup_failed",
-                    "error": str(error),
-                }
-        return {"ok": True, "status": status}
+        return await self._run_bootstrap(
+            "complete_setup",
+            "bootstrap_setup_failed",
+            lambda: default_bootstrap().complete_setup(),
+        )
 
     async def connect(self, connection_id: str) -> dict:
         """Open the socket and start forwarding lines to the panel.

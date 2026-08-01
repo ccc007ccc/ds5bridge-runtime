@@ -8,7 +8,7 @@
 Debian/Ubuntu、Fedora/RPM 和 Arch 包只通过了可复现构建、结构与 maintainer
 script 测试；没有在这些发行版上安装或运行，不能据此宣称支持。
 
-当前 `v0.1.8` 是 Stage 7 测试候选版，提供默认关闭的开发者模式，
+当前 `v0.1.9` 是 Stage 7 测试候选版，提供默认关闭的开发者模式，
 用于在普通安装、本地构建、校验和加载路径中测试产品 Stage 7 候选内核。正式
 模式仍只接受 Stage 8 或更高版本。
 
@@ -16,17 +16,17 @@ script 测试；没有在这些发行版上安装或运行，不能据此宣称�
 
 1. 从 Release 附件下载 `ds5bridge-decky-VERSION.zip`。
 2. 通过 Decky Loader 的本地/手动插件流程安装这个精确 ZIP。
-3. 打开 **DS5 Bridge**，首页会显示 **安装后台组件**。
+3. 打开 **DS5 Bridge**，首页会显示 **完成 DS5Bridge 安装**。
 4. 安装会验证 manifest、hash、owner 和 mode，把一个不可变用户态版本复制
    到 `/var/lib/ds5bridge/versions`，再原子发布项目拥有的 systemd、Bluetooth 和
    WirePlumber 集成；随后只启动 DS5Bridge 管理 daemon，并等待 control
    socket 可用。
 
-“安装”不会重启 Bluetooth 或 WirePlumber，也不会加载模块。如果管理 daemon
-后来停止，**恢复管理后台**只启动该服务，不会中断蓝牙。
+“安装”不会重启 Bluetooth 或 WirePlumber，也不会加载模块。如果运行服务
+后来停止，**重新启动 DS5Bridge**只启动该服务，不会中断蓝牙。
 
 如果版本记录仍在，但某个固定系统文件或启用链接缺失、已不再匹配，概览会显示
-**修复后台组件**，不会把它伪装成首次安装。修复会在必要时停止旧桥接和 daemon，
+**修复 DS5Bridge 安装**，不会把它伪装成首次安装。修复会在必要时停止旧桥接和 daemon，
 重新发布经验证的集成并再次启动 daemon，同时把首次设置恢复为待完成；修复本身仍
 不会重启 Bluetooth 或 WirePlumber。
 

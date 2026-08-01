@@ -61,7 +61,7 @@ or retained state:
 
 1. download the public Decky ZIP;
 2. install through Decky Loader;
-3. verify **Install DS5Bridge** makes only the documented userspace changes and
+3. verify **Complete DS5Bridge installation** makes only the documented userspace changes and
    starts only the management daemon;
 4. build for the complete current kernel or download an exact accepted bundle,
    then load it explicitly without an early Bluetooth restart;

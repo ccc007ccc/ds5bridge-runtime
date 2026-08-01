@@ -41,13 +41,13 @@ on Debian/Ubuntu, Fedora/RPM or Arch hosts.
 7. Bridge control appears only after userspace, modules and both service
    integrations are actually ready. These remain distinct actions.
 
-`v0.1.8` is a Stage 7 qualification hotfix, not a stable bridge release. Local
-build scratch data moves from the tiny `/var/lib` filesystem to `/var/tmp`.
-Before building, DS5Bridge removes validated v0.1.7/interrupted residue and
-requires at least 8 GiB free; success and failure both clean the temporary
-environment. Module updates now build or download, validate, and publish the
-replacement before stopping the old modules, so preparation failures no longer
-delete a usable version. Developer mode remains visibly marked and never
+`v0.1.9` is a Stage 7 qualification UI hotfix, not a stable bridge release. It
+retains v0.1.8's transactional `/var/tmp` local build and prepare-before-stop
+module update. It fixes the silent userspace switch after a Decky overlay
+update: submission now immediately shows the operation and elapsed time,
+success retains the actual ready version, and failure retries the same action.
+Reopening the panel still reports the result from the installed version and
+runtime-service state. Developer mode remains visibly marked and never
 relabels the kernel as Stage 8.
 
 ## Ordinary Linux installation

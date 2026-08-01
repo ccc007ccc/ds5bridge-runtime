@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current `v0.1.8` release is a Stage 7 test candidate. Its off-by-default
+The current `v0.1.9` release is a Stage 7 test candidate. Its off-by-default
 developer mode lets that candidate use the normal install, local-build,
 validation, and load path. Production mode still accepts only Stage 8 or later.
 
@@ -17,7 +17,7 @@ validation, and load path. Production mode still accepts only Stage 8 or later.
 
 1. Download `ds5bridge-decky-VERSION.zip` from the release assets.
 2. Install the exact ZIP through Decky Loader's local/manual plugin flow.
-3. Open **DS5 Bridge**; Overview presents **Install background components**.
+3. Open **DS5 Bridge**; Overview presents **Complete DS5Bridge installation**.
 4. Installation verifies the bundled manifest, hashes, owners and modes, copies
    one immutable userspace version below `/var/lib/ds5bridge/versions` and
    atomically publishes the owned systemd, Bluetooth and WirePlumber
@@ -29,7 +29,7 @@ If the management daemon later stops, **Restore management service** starts only
 service; it does not interrupt Bluetooth.
 
 If a release is still recorded but one of its fixed system files or enablement
-links is missing or no longer matches, Overview shows **Repair background components**
+links is missing or no longer matches, Overview shows **Repair DS5Bridge installation**
 instead of pretending this is a first install. Repair stops an old bridge and
 daemon when necessary, republishes the verified integration, starts the daemon
 again and returns setup to pending. It still does not restart Bluetooth or

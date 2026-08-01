@@ -31,9 +31,21 @@ implementation terms must not become the navigation structure.
 ### DS5Bridge userspace
 
 The Decky ZIP contains the UI and a manifest-verified userspace payload. The
-Overview **Install DS5Bridge** action publishes the daemon, systemd unit,
-Bluetooth hook and WirePlumber rule to fixed locations. The action disappears
-after installation.
+Overview **Complete DS5Bridge installation** action publishes the daemon, systemd unit,
+Bluetooth hook and WirePlumber rule to fixed locations. The plugin directory is
+a Loader-owned publication tree which is replaced during an overlay update, not
+a stable systemd runtime path. The daemon is therefore verified from the plugin
+package and published into a root-owned version directory, while the user sees
+one complete DS5Bridge install or update rather than a second independently
+maintained product.
+
+Once install or update is submitted, Overview immediately retains visible
+operation state and elapsed time. Success remains explicit as “DS5Bridge
+{version} is ready”; the whole area or action must never disappear silently.
+After closing and reopening the panel, the current installed version and daemon
+state still produce the same ready conclusion even when the in-memory completion
+event is gone. Failure retains its concrete reason and retries the same fixed
+operation directly.
 
 Installation contains no `.ko` and never embeds a kernel module in the plugin.
 It starts only the management daemon and does not load modules, restart
@@ -127,8 +139,9 @@ Overview contains, in order:
 1. **Overall state**: not installed, service recovery required, modules
    required, load required, setup completion required, waiting for controller,
    ready, bridging or blocked.
-2. **One primary action** selected from the state. Completion replaces it with
-   the next action; completed installation actions are not retained.
+2. **One primary action** selected from the state. While running it shows the
+   operation, elapsed time and a non-repeatable submitted state; completion
+   retains an explicit result alongside the next action.
 3. **Bridge control**, interactive only when its prerequisites hold.
 4. **Live summary**, shown only while bridging with real samples.
 5. **Configuration navigation**: four full-width rows.
@@ -136,9 +149,9 @@ Overview contains, in order:
 Primary-action state machine:
 
 ```text
-userspace missing       -> Install DS5Bridge
+userspace missing       -> Complete DS5Bridge installation
 recorded install damaged -> Repair DS5Bridge (stop old daemon, setup becomes pending)
-installed, daemon down  -> Restore DS5Bridge (no Bluetooth restart)
+installed, daemon down  -> Restart DS5Bridge (no Bluetooth restart)
 daemon up, modules not ready -> Open Kernel Modules
 modules installed       -> Open Kernel Modules
 modules loaded, setup pending -> Complete first-time setup (WirePlumber, then Bluetooth)

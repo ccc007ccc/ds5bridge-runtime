@@ -27,7 +27,10 @@ import {
 import { BridgePanel } from "./bridgePanel.js";
 import {
   BootstrapNotice,
+  useBootstrap,
+  type BootstrapAdapter,
   type BootstrapController,
+  type BootstrapResponse,
 } from "./bootstrap.js";
 import { useBridge } from "./useBridge.js";
 import type { Bridge } from "./useBridge.js";
@@ -856,6 +859,7 @@ describe("the fixed Decky bootstrap", () => {
         purge_blocked_reason: "no_retained_state",
       },
       error: null,
+      operation: null,
       refresh: vi.fn(),
       install: vi.fn(),
       start: vi.fn(),
@@ -874,7 +878,7 @@ describe("the fixed Decky bootstrap", () => {
     expect(screen.getByText(/50-ds5bridge-hook\.conf/i)).toBeTruthy();
     expect(screen.getByText(/multi-user\.target\.wants/i)).toBeTruthy();
     expect(screen.getByText(/90-ds5bridge-usb-audio\.conf/i)).toBeTruthy();
-    expect(screen.getByText(/start only the DS5Bridge management service/i)).toBeTruthy();
+    expect(screen.getByText(/start only the DS5Bridge runtime service/i)).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("bootstrap-confirm"));
     expect(bootstrap.install).toHaveBeenCalledOnce();
@@ -922,6 +926,111 @@ describe("the fixed Decky bootstrap", () => {
     expect(screen.getByText(/After repair, integration returns to pending/i)).toBeTruthy();
     fireEvent.click(screen.getByTestId("bootstrap-confirm"));
     expect(bootstrap.install).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an explicit result after a bundled update succeeds", () => {
+    const bootstrap = controller({
+      status: {
+        ...controller().status!,
+        installed: true,
+        current_release: "b".repeat(64),
+        service_enabled: true,
+        daemon_running: true,
+        remove_available: true,
+        remove_blocked_reason: null,
+      },
+      operation: {
+        action: "update",
+        state: "succeeded",
+        packageVersion: "0.1.8",
+        startedAtMs: 10,
+        finishedAtMs: 20,
+      },
+    });
+
+    render(<BootstrapNotice bootstrap={bootstrap} />);
+
+    expect(screen.getByTestId("bootstrap-ready").textContent).toMatch(
+      /DS5Bridge 0\.1\.8 is updated/i,
+    );
+  });
+
+  it("shows a submitted update as a running operation", () => {
+    const bootstrap = controller({
+      phase: "installing",
+      status: {
+        ...controller().status!,
+        installed: true,
+        current_release: "b".repeat(64),
+        update_available: true,
+        daemon_running: true,
+      },
+      operation: {
+        action: "update",
+        state: "running",
+        packageVersion: "0.1.8",
+        startedAtMs: Date.now(),
+      },
+    });
+
+    render(<BootstrapNotice bootstrap={bootstrap} />);
+
+    expect(screen.getByTestId("bootstrap-progress").textContent).toMatch(
+      /Switching to DS5Bridge 0\.1\.8/i,
+    );
+  });
+
+  it("moves a real controller from submitted update to a retained success", async () => {
+    const initial = {
+      ...controller().status!,
+      package_version: "0.1.8",
+      installed: true,
+      current_release: "b".repeat(64),
+      update_available: true,
+      daemon_running: true,
+    };
+    const completed = {
+      ...initial,
+      current_release: initial.package_release,
+      update_available: false,
+      changed: true,
+    };
+    let finishInstall!: (response: BootstrapResponse) => void;
+    const adapter: BootstrapAdapter = {
+      status: vi.fn(async (): Promise<BootstrapResponse> => ({
+        ok: true,
+        status: initial,
+      })),
+      install: vi.fn(() => new Promise<BootstrapResponse>((resolve) => {
+        finishInstall = resolve;
+      })),
+      start: vi.fn(async (): Promise<BootstrapResponse> => ({
+        ok: true,
+        status: completed,
+      })),
+      completeSetup: vi.fn(async (): Promise<BootstrapResponse> => ({
+        ok: true,
+        status: completed,
+      })),
+    };
+    function Harness() {
+      const bootstrap = useBootstrap(adapter, true);
+      return bootstrap ? <BootstrapNotice bootstrap={bootstrap} /> : null;
+    }
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId("bootstrap-update")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("bootstrap-update"));
+    fireEvent.click(screen.getByTestId("bootstrap-confirm"));
+
+    expect(screen.getByTestId("bootstrap-progress").textContent).toMatch(
+      /Switching to DS5Bridge 0\.1\.8/i,
+    );
+    await act(async () => finishInstall({ ok: true, status: completed }));
+
+    await waitFor(() => expect(screen.getByTestId("bootstrap-ready").textContent).toMatch(
+      /DS5Bridge 0\.1\.8 is updated/i,
+    ));
   });
 
   it("replaces the generic daemon hint only on Decky's unreachable path", () => {

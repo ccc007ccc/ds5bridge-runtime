@@ -401,37 +401,48 @@
     }
   },
   "bootstrap": {
-    "title": "DS5Bridge system components",
-    "checking": "Checking the bundled userspace payload and system installation…",
-    "error": "The fixed bootstrap could not verify or inspect this installation.",
+    "title": "DS5Bridge installation",
+    "checking": "Checking the DS5Bridge bundled with this plugin against the running version…",
+    "error": "DS5Bridge installation could not be checked or completed.",
     "retry": "Check again",
-    "missing": "The system service is not installed.",
+    "retryOperation": "Retry the operation",
+    "missing": "DS5Bridge installation is not complete.",
     "damaged": "A DS5Bridge release ({release}) is recorded, but its managed system integration is incomplete or no longer matches it.",
-    "installed": "System files are installed from release {release}.",
-    "package": "Bundled userspace version: {version}",
-    "serviceReady": "The DS5Bridge management service is ready; installation has not restarted Bluetooth or audio services.",
-    "recovery": "The system components are installed, but the DS5Bridge management service is not running. Restoring it does not restart Bluetooth.",
-    "kernelBlocked": "Finish installing, updating, or restoring the DS5Bridge userspace components from Overview before changing kernel modules.",
+    "installed": "The DS5Bridge runtime service is installed.",
+    "package": "Version bundled with this plugin: {version}",
+    "ready": "DS5Bridge {version} is ready and its runtime service is running.",
+    "recovery": "DS5Bridge is installed, but its runtime service is not running. Restarting it does not restart Bluetooth.",
+    "kernelBlocked": "Finish installing, updating, or restarting DS5Bridge from Overview before changing kernel modules.",
     "confirm": "Confirm these fixed root-owned changes:",
-    "working": "Installing…",
-    "workingRepair": "Repairing…",
-    "workingStart": "Restoring…",
-    "workingSetup": "Completing setup…",
+    "progress": {
+      "install": "Verifying and installing DS5Bridge {version}…",
+      "repair": "Verifying and repairing DS5Bridge {version}…",
+      "update": "Switching to DS5Bridge {version} and restarting its runtime service…",
+      "start": "Restarting DS5Bridge {version}…",
+      "completeSetup": "Refreshing system services and completing DS5Bridge {version} setup…"
+    },
+    "completed": {
+      "install": "DS5Bridge {version} is installed and its runtime service has started.",
+      "repair": "DS5Bridge {version} is repaired and its runtime service has started.",
+      "update": "DS5Bridge {version} is updated and its runtime service has started.",
+      "start": "The DS5Bridge {version} runtime service has been restored.",
+      "completeSetup": "DS5Bridge {version} setup is complete."
+    },
     "change": {
       "versioned": "Copy the verified daemon and Bluetooth hook below /var/lib/ds5bridge/versions/ and atomically update /var/lib/ds5bridge/current.",
       "service": "Write /etc/systemd/system/ds5bridge.service and /etc/systemd/system/bluetooth.service.d/50-ds5bridge-hook.conf, then create /etc/systemd/system/multi-user.target.wants/ds5bridge.service for the next boot.",
       "audio": "Write /etc/xdg/wireplumber/wireplumber.conf.d/90-ds5bridge-usb-audio.conf.",
-      "startsService": "After installation, start only the DS5Bridge management service; do not restart Bluetooth or load a kernel module.",
-      "updateStopsBridge": "If bridging is active, update stops the bridge and old management daemon before switching versions; the controller is handed back, but Bluetooth is not restarted at this step.",
+      "startsService": "After installation, start only the DS5Bridge runtime service; do not restart Bluetooth or load a kernel module.",
+      "updateStopsBridge": "If bridging is active, update stops the bridge and old runtime service before switching versions; the controller is handed back, but Bluetooth is not restarted at this step.",
       "updateRequiresSetup": "After an update, integration returns to pending. Loaded modules may remain, but bridging stays blocked until the service refresh is completed again.",
-      "repairStopsBridge": "Repair stops any old bridge and management daemon before restoring the verified system components; the controller is handed back, but Bluetooth is not restarted at this step.",
+      "repairStopsBridge": "Repair stops any old bridge and runtime service before restoring the verified DS5Bridge files; the controller is handed back, but Bluetooth is not restarted at this step.",
       "repairRequiresSetup": "After repair, integration returns to pending. Loaded modules may remain, but bridging stays blocked until the service refresh is completed again."
     },
     "overview": {
-      "installHint": "Install the manifest-verified userspace components and start the management service; this does not bundle or load modules or restart Bluetooth.",
-      "updateHint": "Update only the daemon and fixed system-integration files, then reconnect the management service; this does not delete, download, build, or load kernel modules.",
-      "repairHint": "Restore the verified userspace components and restart the management service. This may stop an old bridge; Bluetooth and audio are not restarted yet, and setup must be completed again.",
-      "startHint": "Restore only the management service without restarting Bluetooth or audio services.",
+      "installHint": "Complete DS5Bridge installation and start its runtime service; this does not bundle or load modules or restart Bluetooth.",
+      "updateHint": "Finish switching to the version bundled with this plugin and reconnect automatically; this does not delete, download, build, or load kernel modules.",
+      "repairHint": "Restore the verified DS5Bridge files and restart its runtime service. This may stop an old bridge; Bluetooth and audio are not restarted yet, and setup must be completed again.",
+      "startHint": "Restart only DS5Bridge without restarting Bluetooth or audio services.",
       "setupHint": "After modules are loaded, refresh the audio policy and Bluetooth hook; all Bluetooth devices disconnect briefly."
     },
     "setup": {
@@ -446,16 +457,16 @@
       }
     },
     "action": {
-      "install": "Install background components",
-      "repair": "Repair background components",
-      "update": "Update background components",
-      "start": "Restore management service",
+      "install": "Complete DS5Bridge installation",
+      "repair": "Repair DS5Bridge installation",
+      "update": "Complete DS5Bridge update",
+      "start": "Restart DS5Bridge",
       "completeSetup": "Refresh services and finish setup",
       "cancel": "Cancel",
       "confirm": {
-        "install": "Confirm background installation",
-        "repair": "Confirm background repair",
-        "update": "Confirm background update",
+        "install": "Confirm DS5Bridge installation",
+        "repair": "Confirm DS5Bridge repair",
+        "update": "Confirm DS5Bridge update",
         "completeSetup": "Confirm refresh and finish setup"
       }
     }

@@ -90,6 +90,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(main, "default_bootstrap", return_value=fixed),
             patch.object(main.asyncio, "to_thread", new=inline),
+            patch.object(main.decky.logger, "info") as log_info,
         ):
             status = await plugin.bootstrap_status()
             install = await plugin.bootstrap_install()
@@ -124,6 +125,50 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fixed.setup_calls, 1)
         self.assertEqual(fixed.remove_calls, 0)
         self.assertEqual(fixed.purge_calls, 0)
+        messages = [call.args[0] for call in log_info.call_args_list]
+        self.assertIn(
+            "ds5bridge bootstrap operation=install state=started",
+            messages,
+        )
+        self.assertTrue(
+            any(
+                "operation=install state=succeeded" in message
+                and "daemon_running=True" in message
+                for message in messages
+            )
+        )
+
+    async def test_bootstrap_failure_is_returned_and_logged(self) -> None:
+        fixed = FakeBootstrap()
+        plugin = main.Plugin()
+
+        async def inline(function):
+            return function()
+
+        with (
+            patch.object(main, "default_bootstrap", return_value=fixed),
+            patch.object(main.asyncio, "to_thread", new=inline),
+            patch.object(
+                fixed,
+                "install",
+                side_effect=main.BootstrapError("injected install failure"),
+            ),
+            patch.object(main.decky.logger, "error") as log_error,
+        ):
+            result = await plugin.bootstrap_install()
+
+        self.assertEqual(
+            result,
+            {
+                "ok": False,
+                "error_code": "bootstrap_install_failed",
+                "error": "injected install failure",
+            },
+        )
+        log_error.assert_called_once_with(
+            "ds5bridge bootstrap operation=install state=failed "
+            "error=injected install failure"
+        )
 
     async def test_plugin_unload_only_closes_the_socket_relay(self) -> None:
         fixed = FakeBootstrap()

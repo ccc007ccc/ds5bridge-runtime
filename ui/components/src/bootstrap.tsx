@@ -64,6 +64,7 @@ export interface BootstrapController {
     | "error";
   status: BootstrapStatus | null;
   error: string | null;
+  operation: BootstrapOperation | null;
   refresh(): void;
   install(): void;
   start(): void;
@@ -71,6 +72,18 @@ export interface BootstrapController {
 }
 
 export type BootstrapInstallAction = "install" | "repair" | "update";
+export type BootstrapOperationAction =
+  | BootstrapInstallAction
+  | "start"
+  | "completeSetup";
+
+export interface BootstrapOperation {
+  action: BootstrapOperationAction;
+  state: "running" | "succeeded" | "failed";
+  packageVersion: string;
+  startedAtMs: number;
+  finishedAtMs?: number;
+}
 
 /** Distinguish a first install from repairing an already recorded release. */
 export function bootstrapInstallAction(
@@ -86,6 +99,15 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function bootstrapBusy(phase: BootstrapController["phase"]): boolean {
+  return (
+    phase === "checking" ||
+    phase === "installing" ||
+    phase === "starting" ||
+    phase === "completing"
+  );
+}
+
 /** Keep Decky's fixed system operations available independently of daemon reachability. */
 export function useBootstrap(
   adapter: BootstrapAdapter | undefined,
@@ -94,6 +116,7 @@ export function useBootstrap(
   const [phase, setPhase] = useState<BootstrapController["phase"]>("idle");
   const [status, setStatus] = useState<BootstrapStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [operation, setOperation] = useState<BootstrapOperation | null>(null);
   const generation = useRef(0);
 
   const refresh = useCallback(() => {
@@ -124,6 +147,7 @@ export function useBootstrap(
     if (!adapter || !enabled) {
       generation.current += 1;
       setPhase("idle");
+      setOperation(null);
       return;
     }
     refresh();
@@ -132,110 +156,90 @@ export function useBootstrap(
     };
   }, [adapter, enabled, refresh]);
 
-  const install = useCallback(() => {
-    if (
-      !adapter ||
-      !enabled ||
-      phase === "checking" ||
-      phase === "installing" ||
-      phase === "starting" ||
-      phase === "completing"
-    ) {
-      return;
-    }
-    const request = ++generation.current;
-    setPhase("installing");
-    setError(null);
-    void adapter
-      .install()
-      .then((response) => {
-        if (request !== generation.current) return;
-        if (response.ok) {
-          setStatus(response.status);
-          setPhase("ready");
-        } else {
-          setError(response.error);
-          setPhase("error");
-        }
-      })
-      .catch((reason: unknown) => {
-        if (request !== generation.current) return;
-        setError(describe(reason));
-        setPhase("error");
+  const runOperation = useCallback(
+    (
+      action: BootstrapOperationAction,
+      operationPhase: "installing" | "starting" | "completing",
+      execute: () => Promise<BootstrapResponse>,
+    ) => {
+      if (!enabled || bootstrapBusy(phase)) return;
+      const request = ++generation.current;
+      const startedAtMs = Date.now();
+      const packageVersion = status?.package_version ?? "";
+      setPhase(operationPhase);
+      setError(null);
+      setOperation({
+        action,
+        state: "running",
+        packageVersion,
+        startedAtMs,
       });
-  }, [adapter, enabled, phase]);
+      void execute()
+        .then((response) => {
+          if (request !== generation.current) return;
+          if (response.ok) {
+            setStatus(response.status);
+            setOperation({
+              action,
+              state: "succeeded",
+              packageVersion: response.status.package_version,
+              startedAtMs,
+              finishedAtMs: Date.now(),
+            });
+            setPhase("ready");
+          } else {
+            setError(response.error);
+            setOperation({
+              action,
+              state: "failed",
+              packageVersion,
+              startedAtMs,
+              finishedAtMs: Date.now(),
+            });
+            setPhase("error");
+          }
+        })
+        .catch((reason: unknown) => {
+          if (request !== generation.current) return;
+          setError(describe(reason));
+          setOperation({
+            action,
+            state: "failed",
+            packageVersion,
+            startedAtMs,
+            finishedAtMs: Date.now(),
+          });
+          setPhase("error");
+        });
+    },
+    [enabled, phase, status],
+  );
+
+  const install = useCallback(() => {
+    if (!adapter) return;
+    runOperation(
+      status ? bootstrapInstallAction(status) : "install",
+      "installing",
+      adapter.install,
+    );
+  }, [adapter, runOperation, status]);
 
   const start = useCallback(() => {
-    if (
-      !adapter ||
-      !enabled ||
-      phase === "checking" ||
-      phase === "installing" ||
-      phase === "starting" ||
-      phase === "completing"
-    ) {
-      return;
-    }
-    const request = ++generation.current;
-    setPhase("starting");
-    setError(null);
-    void adapter
-      .start()
-      .then((response) => {
-        if (request !== generation.current) return;
-        if (response.ok) {
-          setStatus(response.status);
-          setPhase("ready");
-        } else {
-          setError(response.error);
-          setPhase("error");
-        }
-      })
-      .catch((reason: unknown) => {
-        if (request !== generation.current) return;
-        setError(describe(reason));
-        setPhase("error");
-      });
-  }, [adapter, enabled, phase]);
+    if (!adapter) return;
+    runOperation("start", "starting", adapter.start);
+  }, [adapter, runOperation]);
 
   const completeSetup = useCallback(() => {
-    if (
-      !adapter ||
-      !enabled ||
-      phase === "checking" ||
-      phase === "installing" ||
-      phase === "starting" ||
-      phase === "completing"
-    ) {
-      return;
-    }
-    const request = ++generation.current;
-    setPhase("completing");
-    setError(null);
-    void adapter
-      .completeSetup()
-      .then((response) => {
-        if (request !== generation.current) return;
-        if (response.ok) {
-          setStatus(response.status);
-          setPhase("ready");
-        } else {
-          setError(response.error);
-          setPhase("error");
-        }
-      })
-      .catch((reason: unknown) => {
-        if (request !== generation.current) return;
-        setError(describe(reason));
-        setPhase("error");
-      });
-  }, [adapter, enabled, phase]);
+    if (!adapter) return;
+    runOperation("completeSetup", "completing", adapter.completeSetup);
+  }, [adapter, runOperation]);
 
   if (!adapter) return undefined;
   return {
     phase,
     status,
     error,
+    operation,
     refresh: () => void refresh(),
     install,
     start,
@@ -247,6 +251,31 @@ function shortRelease(value: string | null): string {
   return value ? value.slice(0, 12) : "—";
 }
 
+export function bootstrapOperationMessage(operation: BootstrapOperation): string {
+  return t(`bootstrap.progress.${operation.action}`, {
+    version: operation.packageVersion || "—",
+  });
+}
+
+export function bootstrapCompletionMessage(operation: BootstrapOperation): string {
+  return t(`bootstrap.completed.${operation.action}`, {
+    version: operation.packageVersion || "—",
+  });
+}
+
+export function retryBootstrapOperation(bootstrap: BootstrapController): void {
+  const action = bootstrap.operation?.action;
+  if (action === "start") {
+    bootstrap.start();
+  } else if (action === "completeSetup") {
+    bootstrap.completeSetup();
+  } else if (action) {
+    bootstrap.install();
+  } else {
+    bootstrap.refresh();
+  }
+}
+
 export function BootstrapNotice({
   bootstrap,
   tokens = defaultTokens,
@@ -255,13 +284,18 @@ export function BootstrapNotice({
   tokens?: Tokens;
 }) {
   const [confirming, setConfirming] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const status = bootstrap.status;
+  const operation = bootstrap.operation;
   const busy =
-    bootstrap.phase === "checking" ||
-    bootstrap.phase === "installing" ||
-    bootstrap.phase === "starting" ||
-    bootstrap.phase === "completing";
+    bootstrapBusy(bootstrap.phase);
   const action = status ? bootstrapInstallAction(status) : "install";
+
+  useEffect(() => {
+    if (operation?.state !== "running") return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [operation?.state, operation?.startedAtMs]);
 
   useEffect(() => {
     if (
@@ -302,8 +336,13 @@ export function BootstrapNotice({
         <>
           <span>{t("bootstrap.error")}</span>
           {bootstrap.error ? <code style={{ overflowWrap: "anywhere" }}>{bootstrap.error}</code> : null}
-          <ActionButton testId="bootstrap-retry" onClick={bootstrap.refresh}>
-            {t("bootstrap.retry")}
+          <ActionButton
+            testId="bootstrap-retry"
+            onClick={() => retryBootstrapOperation(bootstrap)}
+          >
+            {operation?.state === "failed"
+              ? t("bootstrap.retryOperation")
+              : t("bootstrap.retry")}
           </ActionButton>
         </>
       ) : null}
@@ -314,14 +353,26 @@ export function BootstrapNotice({
             {!status.installed && status.current_release !== null
               ? t("bootstrap.damaged", { release: shortRelease(status.current_release) })
               : status.installed
-              ? t("bootstrap.installed", { release: shortRelease(status.current_release) })
+              ? t("bootstrap.installed")
               : t("bootstrap.missing")}
           </span>
           <span>{t("bootstrap.package", { version: status.package_version })}</span>
 
+          {operation?.state === "running" ? (
+            <span data-testid="bootstrap-progress">
+              {bootstrapOperationMessage(operation)} · {t("system.job.elapsed", {
+                seconds: Math.max(0, Math.floor((now - operation.startedAtMs) / 1000)),
+              })}
+            </span>
+          ) : null}
+
           {status.installed && !status.update_available ? (
             status.daemon_running ? (
-              <span>{t("bootstrap.serviceReady")}</span>
+              <span data-testid="bootstrap-ready">
+                {operation?.state === "succeeded"
+                  ? bootstrapCompletionMessage(operation)
+                  : t("bootstrap.ready", { version: status.package_version })}
+              </span>
             ) : (
               <>
                 <span>{t("bootstrap.recovery")}</span>
@@ -330,8 +381,8 @@ export function BootstrapNotice({
                   disabled={busy}
                   onClick={bootstrap.start}
                 >
-                  {bootstrap.phase === "starting"
-                    ? t("bootstrap.workingStart")
+                  {bootstrap.phase === "starting" && operation
+                    ? bootstrapOperationMessage(operation)
                     : t("bootstrap.action.start")}
                 </ActionButton>
               </>
@@ -364,7 +415,12 @@ export function BootstrapNotice({
                   onClick={bootstrap.install}
                 >
                   {bootstrap.phase === "installing"
-                    ? t(action === "repair" ? "bootstrap.workingRepair" : "bootstrap.working")
+                    ? bootstrapOperationMessage(operation ?? {
+                        action,
+                        state: "running",
+                        packageVersion: status.package_version,
+                        startedAtMs: now,
+                      })
                     : t(`bootstrap.action.confirm.${action}`)}
                 </ActionButton>
                 <ActionButton
