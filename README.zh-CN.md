@@ -65,11 +65,11 @@ logind、`sudo` 或环境变量猜桌面用户。`--no-auto`、`--mic`、`--no-m
 
 ## 开发
 
-SteamOS 宿主不可变。请在 `dev` distrobox 中构建和测试：
+SteamOS 开发宿主不可变。请在仓库根目录中执行下列命令，所有构建和
+测试都在 `dev` distrobox 内进行：
 
 ```sh
 distrobox enter dev -- bash -lc '
-  cd /home/deck/Code/Steam/ds5bridge-runtime &&
   cargo fmt --all -- --check &&
   cargo test --workspace --all-targets --locked &&
   cargo clippy --workspace --all-targets --locked -- -D warnings &&

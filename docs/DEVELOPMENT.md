@@ -4,13 +4,12 @@
 
 ## Environment Rule
 
-SteamOS is the runtime host and is immutable. Do not install compilers, kernel
-headers, package tooling or analysis utilities into the host for this project.
-Build and test in the `dev` distrobox:
+The SteamOS development host is immutable. Do not install compilers, kernel
+headers, package tooling or analysis utilities into it for this project. From
+the repository root, build and test in the `dev` distrobox:
 
 ```sh
 distrobox enter dev -- bash -lc '
-  cd /home/deck/Code/Steam/ds5bridge-runtime &&
   cargo fmt --all -- --check &&
   cargo test --workspace --all-targets --locked &&
   cargo clippy --workspace --all-targets --locked -- -D warnings &&
@@ -18,10 +17,12 @@ distrobox enter dev -- bash -lc '
 '
 ```
 
-Host commands are limited to read-only inspection or an explicitly authorized
-hardware qualification. Ordinary tests never pair/disconnect a controller,
-load modules, restart BlueZ, mount FunctionFS, suspend, reboot or power off the
-machine.
+Source inspection and Git operations may run on the host because they do not
+modify the immutable operating system. Compilation, dependency installation
+and analysis tooling stay inside `dev`. Ordinary tests never pair/disconnect a
+controller, load modules, restart BlueZ, mount FunctionFS, suspend, reboot or
+power off the machine. Hardware qualification remains an explicit operation
+that requires user authorization.
 
 ## Workspace Rules
 

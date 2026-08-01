@@ -3,7 +3,7 @@ name: Runtime CI
 on:
   pull_request:
   push:
-    branches: [main, refactor/runtime]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

@@ -4,12 +4,12 @@
 
 ## 环境规则
 
-SteamOS 是不可变运行宿主。不要为了本项目向宿主安装编译器、内核头文件、打包
-工具或分析工具。所有构建与测试都在 `dev` distrobox 中进行：
+SteamOS 开发宿主不可变。不要为了本项目向宿主安装编译器、内核头文件、
+打包工具或分析工具。在仓库根目录执行下列命令，构建与测试均在 `dev`
+distrobox 中进行：
 
 ```sh
 distrobox enter dev -- bash -lc '
-  cd /home/deck/Code/Steam/ds5bridge-runtime &&
   cargo fmt --all -- --check &&
   cargo test --workspace --all-targets --locked &&
   cargo clippy --workspace --all-targets --locked -- -D warnings &&
@@ -17,8 +17,10 @@ distrobox enter dev -- bash -lc '
 '
 ```
 
-宿主命令只用于只读检查或经过明确授权的硬件资格测试。普通测试不会配对/断开
-手柄、加载模块、重启 BlueZ、挂载 FunctionFS、睡眠、重启或关机。
+源码检查和 Git 操作可以在宿主执行，因为它们不会修改不可变操作系统。编译、依赖
+安装和分析工具始终留在 `dev` 内。普通测试不会配对/断开手柄、加载模块、重启
+BlueZ、挂载 FunctionFS、睡眠、重启或关机。硬件资格测试仍是需要用户明确授权的
+独立操作。
 
 ## Workspace 规则
 

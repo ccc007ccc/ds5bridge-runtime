@@ -71,11 +71,11 @@ Machine-readable contracts live in [`contracts/`](contracts/):
 
 ## Development
 
-The SteamOS host is immutable. Build and test in the provided `dev` distrobox:
+The SteamOS development host is immutable. From the repository root, build and
+test in the provided `dev` distrobox:
 
 ```sh
 distrobox enter dev -- bash -lc '
-  cd /home/deck/Code/Steam/ds5bridge-runtime &&
   cargo fmt --all -- --check &&
   cargo test --workspace --all-targets --locked &&
   cargo clippy --workspace --all-targets --locked -- -D warnings &&

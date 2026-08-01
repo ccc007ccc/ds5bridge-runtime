@@ -32,7 +32,8 @@ systemd unit, kernel manager, kernel source, `.ko` artifact or installer.
 | Decky/desktop UI and frontend contracts | deleted | downstream product |
 | systemd/udev/WirePlumber installers | deleted | downstream product |
 | deb/rpm/Arch packaging | deleted | downstream product |
-| release asset/signing orchestration | deleted | downstream product/kernel repository |
+| kernel/module index, signing, promotion and revocation workflows | deleted | kernel repository |
+| runtime source CI and archive release | retained, simplified | this repository |
 
 ## Runtime Boundary
 
