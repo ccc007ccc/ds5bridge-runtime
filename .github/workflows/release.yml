@@ -31,6 +31,7 @@ jobs:
           test "${GITHUB_REF_TYPE}" = tag
           test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "refs/tags/${GITHUB_REF_NAME}")"
           version="$(python3 scripts/verify-release-tag.py "${GITHUB_REF_NAME}")"
+          test -s ".github/release-notes/${GITHUB_REF_NAME}.md"
           test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**' \
             'scripts/kernel/**' 'tools/kernel-builder/**')"
           test -z "$(find . -path ./.git -prune -o -type f \
