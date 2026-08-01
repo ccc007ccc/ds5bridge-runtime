@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "ds5bridge-audio"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "alsa",
  "ds5bridge-core",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "ds5bridge-bluez-hook"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "ds5bridge-core",
  "libc",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "ds5bridge-core"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "sha2",
  "thiserror",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "ds5bridge-linux-io"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "anyhow",
  "ds5bridge-core",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "ds5bridge-runtime"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "ds5bridge-audio",
  "ds5bridge-core",
