@@ -321,7 +321,7 @@
       "local_build_source_unpublished": "The project has not published the local-build plan or source assets required by this release. This is not a Podman, headers, or compiler configuration error on this machine.",
       "local_build_requires_podman": "One-click local builds require rootless Podman; the toolchain is prepared inside a temporary container.",
       "local_build_missing_headers": "Headers for the running kernel are missing. Refresh detection on SteamOS; on other Linux systems install headers that exactly match uname -r.",
-      "local_build_missing_executor_tools": "Trusted local-build executors (setpriv or rm) are missing. Install or repair the system base tools, then detect again; the build does not modify the host toolchain.",
+      "local_build_missing_executor_tools": "Trusted local-build executors (setpriv or find) are missing. Install or repair the system base tools, then detect again; the build does not modify the host toolchain.",
       "local_build_architecture_unsupported": "No local builder is available for this CPU architecture.",
       "local_build_headers_unsafe": "The running-kernel headers path or contents are not trusted and will not be mounted.",
       "local_build_user_unavailable": "No authorized desktop user is available for the rootless build.",

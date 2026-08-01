@@ -16,6 +16,8 @@ pub mod local_build;
 pub mod platform;
 pub mod transaction;
 
+mod rootless_path;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};

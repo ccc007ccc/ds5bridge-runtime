@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current `v0.1.6` release is a Stage 7 test candidate. Its off-by-default
+The current `v0.1.7` release is a Stage 7 test candidate. Its off-by-default
 developer mode lets that candidate use the normal install, local-build,
 validation, and load path. Production mode still accepts only Stage 8 or later.
 

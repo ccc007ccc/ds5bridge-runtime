@@ -276,7 +276,7 @@ pub fn probe(paths: &ProbePaths, raw_architecture: &str) -> Result<HostPlatform>
             })
     });
     let executor_tools_ready = trusted_uid.is_some_and(|trusted_uid| {
-        ["setpriv", "rm"]
+        ["setpriv", "find"]
             .into_iter()
             .all(|name| find_trusted_executable(&paths.command_dirs, name, trusted_uid))
     });
@@ -901,7 +901,7 @@ mod tests {
         );
         fixture.executable("usr/bin/podman");
         fixture.executable("usr/bin/setpriv");
-        fixture.executable("usr/bin/rm");
+        fixture.executable("usr/bin/find");
         fs::create_dir_all(&fixture.paths.systemd_runtime).unwrap();
 
         let platform = probe(&fixture.paths, "amd64").unwrap();
@@ -971,7 +971,7 @@ mod tests {
         );
         fs::create_dir_all(fixture.paths.modules_root.join("6.16.12-test-exact/build")).unwrap();
         fixture.executable("usr/bin/setpriv");
-        fixture.executable("usr/bin/rm");
+        fixture.executable("usr/bin/find");
         let platform = probe(&fixture.paths, "x86_64").unwrap();
         assert_eq!(platform.provider, Provider::Debian);
         assert!(matches!(

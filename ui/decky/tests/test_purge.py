@@ -4,10 +4,12 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 DECKY_ROOT = Path(__file__).resolve().parents[1]
@@ -127,7 +129,8 @@ class PurgeTests(unittest.TestCase):
         write_file(downloads / "ds5bridge_vhci.ko.zst", b"download")
 
         builds = self.root / "kernel/builds"
-        private_directory(builds)
+        private_directory(builds, 0o711)
+        (self.root / "kernel").chmod(0o711)
         workspace = builds / ".build-3-4"
         private_directory(workspace, 0o711)
         write_json(
@@ -175,6 +178,7 @@ class PurgeTests(unittest.TestCase):
         self.assertEqual(len(plan.opaque_trees), 1)
 
         def remove_opaque(tree: purge.OpaqueTree) -> None:
+            self.assertEqual(tree.manager_uid, self.owner)
             self.assertEqual(tree.uid, self.owner)
             self.assertEqual(tree.gid, os.getegid())
             (tree.node.path / "storage/private").unlink()
@@ -283,6 +287,238 @@ class PurgeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(purge.PurgeError, "workspace"):
             purge.inspect_state(self.root, self.owner)
+
+    def test_receipted_workspace_is_recoverable_before_optional_children_exist(self) -> None:
+        builds = self.root / "kernel/builds"
+        private_directory(builds)
+        workspace = builds / ".build-1-3"
+        private_directory(workspace)
+        write_json(
+            workspace / "workspace.json",
+            {
+                "schema": 1,
+                "kind": "ds5bridge_local_build",
+                "build_uid": self.owner,
+                "build_gid": os.getegid(),
+            },
+        )
+
+        plan = purge.inspect_state(self.root, self.owner)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertIn("kernel_builds", plan.categories)
+        purge.execute_plan(plan)
+        self.assertFalse(self.root.exists())
+
+    def test_empty_manager_owned_oci_initialization_is_recoverable_but_content_is_not(self) -> None:
+        builds = self.root / "kernel/builds"
+        private_directory(builds)
+        workspace = builds / ".build-1-2"
+        private_directory(workspace)
+        write_json(
+            workspace / "workspace.json",
+            {
+                "schema": 1,
+                "kind": "ds5bridge_local_build",
+                "build_uid": self.owner + 1,
+                "build_gid": os.getegid(),
+            },
+        )
+        for name in ("download", "source", "output-a", "output-b", "oci-user"):
+            private_directory(workspace / name)
+
+        plan = purge.inspect_state(self.root, self.owner)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan.opaque_trees, ())
+
+        write_file(workspace / "oci-user/unexpected", b"content")
+        with self.assertRaisesRegex(purge.PurgeError, "not empty"):
+            purge.inspect_state(self.root, self.owner)
+
+    def traversal_fixture(self) -> tuple[Path, Path, Path]:
+        kernel = self.root / "kernel"
+        builds = kernel / "builds"
+        workspace = builds / ".build-8-13"
+        private_directory(workspace)
+        for path in (kernel, builds, workspace):
+            path.chmod(0o700)
+        return kernel, builds, workspace
+
+    def test_build_traversal_guard_exposes_and_restores_every_private_parent(self) -> None:
+        kernel, builds, workspace = self.traversal_fixture()
+        guard = purge._BuildTraversalGuard.open(workspace, self.owner)
+
+        with guard:
+            for path in (kernel, builds, workspace):
+                self.assertEqual(path.stat().st_mode & 0o7777, 0o711)
+
+        for path in (kernel, builds, workspace):
+            self.assertEqual(path.stat().st_mode & 0o7777, 0o700)
+
+    def test_build_traversal_guard_restores_on_error_and_normalizes_crash_modes(self) -> None:
+        kernel, builds, workspace = self.traversal_fixture()
+        for path in (kernel, builds, workspace):
+            path.chmod(0o711)
+        guard = purge._BuildTraversalGuard.open(workspace, self.owner)
+        for path in (kernel, builds, workspace):
+            self.assertEqual(path.stat().st_mode & 0o7777, 0o700)
+
+        with self.assertRaisesRegex(purge.PurgeError, "fixture failure"):
+            with guard:
+                raise purge.PurgeError("fixture failure")
+
+        for path in (kernel, builds, workspace):
+            self.assertEqual(path.stat().st_mode & 0o7777, 0o700)
+
+    def test_build_traversal_guard_rejects_unsafe_metadata_and_replacement(self) -> None:
+        _kernel, builds, workspace = self.traversal_fixture()
+        builds.chmod(0o770)
+        with self.assertRaisesRegex(purge.PurgeError, "unsafe"):
+            purge._BuildTraversalGuard.open(workspace, self.owner)
+        builds.chmod(0o700)
+        with self.assertRaisesRegex(purge.PurgeError, "unsafe"):
+            purge._BuildTraversalGuard.open(workspace, self.owner + 1)
+
+        linked = builds / ".build-8-14"
+        linked.symlink_to(workspace, target_is_directory=True)
+        with self.assertRaises(purge.PurgeError):
+            purge._BuildTraversalGuard.open(linked, self.owner)
+
+        displaced = builds / ".build-8-15"
+        guard = purge._BuildTraversalGuard.open(workspace, self.owner)
+        guard.expose()
+        workspace.rename(displaced)
+        private_directory(workspace)
+        with self.assertRaisesRegex(purge.PurgeError, "replaced"):
+            guard.close()
+        self.assertEqual(displaced.stat().st_mode & 0o7777, 0o700)
+
+    def test_user_cleanup_empties_opaque_storage_before_root_removes_the_top(self) -> None:
+        kernel, builds, workspace = self.traversal_fixture()
+        oci = workspace / "oci-user"
+        private_directory(oci)
+        private_directory(oci / "storage")
+        write_file(oci / "storage/private", b"opaque")
+        private_directory(oci / "home")
+        write_file(oci / "home/residue", b"ordinary")
+        metadata = oci.lstat()
+        tree = purge.OpaqueTree(
+            purge._node(oci, metadata, "opaque"),
+            self.owner,
+            self.owner,
+            os.getegid(),
+        )
+
+        calls = 0
+
+        def fake_run(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[bytes]:
+            nonlocal calls
+            calls += 1
+            self.assertEqual(kwargs["env"]["HOME"], str(oci / "home"))
+            self.assertEqual(kwargs["env"]["XDG_RUNTIME_DIR"], str(oci / "runtime"))
+            self.assertEqual(kwargs["env"]["TMPDIR"], str(oci / "tmp"))
+            prefix = [
+                "/usr/bin/setpriv",
+                "--reuid",
+                str(self.owner),
+                "--regid",
+                str(os.getegid()),
+                "--clear-groups",
+                "--",
+            ]
+            if calls == 1:
+                for name in ("home", "runtime", "tmp", "storage", "runroot"):
+                    self.assertTrue((oci / name).is_dir())
+                    self.assertEqual((oci / name).stat().st_mode & 0o7777, 0o700)
+                self.assertEqual(
+                    arguments,
+                    prefix
+                    + [
+                        "/usr/bin/podman",
+                        "--root",
+                        str(oci / "storage"),
+                        "--runroot",
+                        str(oci / "runroot"),
+                        "--tmpdir",
+                        str(oci / "tmp"),
+                        "system",
+                        "reset",
+                        "--force",
+                    ],
+                )
+                (oci / "storage/private").unlink()
+                (oci / "storage").rmdir()
+            else:
+                self.assertEqual(
+                    arguments,
+                    prefix
+                    + [
+                        "/usr/bin/find",
+                        str(oci),
+                        "-xdev",
+                        "-mindepth",
+                        "1",
+                        "-delete",
+                    ],
+                )
+                (oci / "home/residue").unlink()
+                for name in ("home", "runtime", "tmp", "runroot"):
+                    (oci / name).rmdir()
+            return subprocess.CompletedProcess(arguments, 0, b"", b"")
+
+        with (
+            mock.patch.object(
+                purge,
+                "_secure_executable",
+                side_effect=lambda name: Path("/usr/bin") / name,
+            ),
+            mock.patch.object(purge.subprocess, "run", side_effect=fake_run),
+        ):
+            purge._remove_opaque_as_user(tree)
+
+        self.assertEqual(calls, 2)
+        self.assertFalse(oci.exists())
+        for path in (kernel, builds, workspace):
+            self.assertEqual(path.stat().st_mode & 0o7777, 0o700)
+
+    def test_user_cleanup_stops_before_find_when_podman_reset_fails(self) -> None:
+        _kernel, _builds, workspace = self.traversal_fixture()
+        oci = workspace / "oci-user"
+        private_directory(oci)
+        metadata = oci.lstat()
+        tree = purge.OpaqueTree(
+            purge._node(oci, metadata, "opaque"),
+            self.owner,
+            self.owner,
+            os.getegid(),
+        )
+
+        with (
+            mock.patch.object(
+                purge,
+                "_secure_executable",
+                side_effect=lambda name: Path("/usr/bin") / name,
+            ),
+            mock.patch.object(
+                purge.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [
+                        "/usr/bin/setpriv",
+                        "--reuid",
+                    ],
+                    125,
+                    b"",
+                    b"reset failed",
+                ),
+            ) as run,
+        ):
+            with self.assertRaisesRegex(purge.PurgeError, "Podman reset failed"):
+                purge._remove_opaque_as_user(tree)
+
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(oci.exists())
 
 
 if __name__ == "__main__":

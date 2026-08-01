@@ -124,6 +124,68 @@ loaded + job(unload, running)      -> prepared + job(succeeded)
 - 每个 daemon 进程内的快照带单调递增 revision；同一连接世代内，旧响应或旧事件不能
   覆盖较新的状态。daemon 更新重启后，前端必须为新连接建立新的 revision 基线。
 
+### 4.1 本地构建执行链与身份边界
+
+本地构建不是在 root 身份下直接运行编译器，也不会给 SteamOS 宿主安装 GCC、Make
+或 headers。它固定为下面一条链路：
+
+```text
+读取平台、开发者模式和授权桌面用户
+-> 获取并校验 schema-2 源码计划
+-> 为完整 uname -r 解析 SteamOS headers / 普通 Linux build tree
+-> root 创建带 receipt 的私有工作区
+-> root 下载、校验并只读化源码
+-> root 创建固定结构的 deck 所有 OCI storage
+-> 临时只开放工作区父目录的穿越权限
+-> deck 通过 setpriv 运行 rootless Podman，联网准备临时工具链镜像
+-> deck 在断网容器中编译两次
+-> deck 用固定 root/runroot/tmpdir 执行 `podman system reset --force`
+-> deck 用 `find -xdev` 清理普通残留，root 验证空目录后只移除顶层
+-> root 恢复私有目录权限并比较两份产物
+-> root 校验 manifest、ABI、ELF、依赖和完整 vermagic
+-> root 发布内容寻址候选缓存并删除工作区
+```
+
+权限合同必须保持简单且可恢复：
+
+| 路径 | 平时 | rootless Podman 运行时 | 所有者 |
+| --- | --- | --- | --- |
+| `/var/lib/ds5bridge` | `0755` | 不变 | root |
+| `kernel`、`kernel/builds`、当前 `.build-*` | `0700` | `0711`，只能穿越，不能列目录或写入 | root |
+| `.build-*/source` | root 校验后只读 | `0555` 目录 / `0444` 文件 | root |
+| `.build-*/oci-user` 及固定五个子目录 | 不存在或 `0700` | `0700` | 授权桌面用户 |
+
+临时权限不能用裸 `chmod` 串联。Rust 构建器、Rust 中断清理和 Decky Python 卸载清理
+都必须执行等价守卫：用 `O_NOFOLLOW | O_DIRECTORY` 打开并固定 `kernel`、`builds`
+和 workspace 的 inode，验证固定布局、所有者和不可写模式，再改为 `0711`；命令成功、
+命令失败、清理失败和对象析构都通过已固定描述符恢复。daemon 崩溃可能留下安全的
+`0711`，下一次受验证操作必须接受并规范回 `0700`；链接、inode 替换、错误所有者或
+组/其他用户可写目录一律拒绝。
+
+`oci-user` 初始化也必须是事务：父级仍为 `0700` 且不可达时，先创建空顶层并立即交给
+receipt 记录的桌面 uid，再逐个创建和交付固定子目录；任一所有权切换失败只逐项移除
+已知空目录。进程若在顶层 `chown` 前被强杀，清理器只接受“root 所有、`0700`、完全
+为空”的初始化壳；顶层一旦归桌面 uid，内部就按 opaque storage 由该 uid 清空。由于
+进程也可能在五个固定子目录全部交付前被强杀，清理器会先在仍为 `0700` 的受管祖先下
+补齐或接管仅有的固定空目录，并拒绝链接、特殊文件、非空 root 目录和错误所有者；随后
+才把祖先开放为 `0711`。由于
+workspace 不向桌面 uid 开放写权限，最后的 `oci-user` 顶层只能由 root 在重新核对
+inode、owner、mode 和空目录后执行一次非递归 `rmdir`。root 永远不递归解释 Podman
+私有内容。正常构建收尾、模块删除和 Decky 卸载都必须先以 receipt 中的 uid/gid 和
+固定私有 `HOME`、`XDG_RUNTIME_DIR`、`TMPDIR` 调用 Podman 自身的 `system reset
+--force`，让 user namespace 回收 subordinate-UID overlay；随后才以同一 uid 执行
+`find -xdev -mindepth 1 -delete` 清理普通残留。
+
+失败后的产品语义如下：
+
+- 计划、目标、Podman 或 headers 预检失败：更新任务不得删除旧模块；
+- 已创建工作区但尚未发布候选时失败：保留失败阶段和安全日志，残留由同一 schema
+  清理器处理；
+- 构建失败同时 OCI 清理也失败：主构建错误与附加清理错误都进入任务诊断；
+- daemon/SteamOS 中断：重启后显示真实 `data_present`，允许重新构建或“删除模块”，
+  不能伪装成一次仍在运行的任务；
+- 候选只有通过双构建一致性及完整 consumer contract 后，状态才能变为 `prepared`。
+
 ## 5. Decky 页面合同
 
 模块页是整个模块生命周期的唯一操作页面。概览只显示当前阶段和进入模块页的下一步，

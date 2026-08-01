@@ -4,8 +4,8 @@
 The validator builds a complete post-order deletion plan before it mutates
 anything.  Unknown schemas, names, links, hard links, owners, modes and special
 files fail closed.  The one intentionally opaque subtree is rootless Podman's
-private storage inside a recorded local-build workspace; it is removed as the
-recorded desktop uid, never recursively by root.
+private storage inside a recorded local-build workspace; the recorded desktop
+uid empties it, then root revalidates and removes only the empty top directory.
 """
 
 from __future__ import annotations
@@ -126,6 +126,7 @@ class PlannedNode:
 @dataclass(frozen=True)
 class OpaqueTree:
     node: PlannedNode
+    manager_uid: int
     uid: int
     gid: int
 
@@ -138,6 +139,199 @@ class PurgePlan:
     directories: tuple[PlannedNode, ...]
     opaque_trees: tuple[OpaqueTree, ...]
     categories: tuple[str, ...]
+
+
+@dataclass
+class _PinnedTraversalDirectory:
+    path: Path
+    descriptor: int
+    device: int
+    inode: int
+    restore_mode: int
+
+
+class _BuildTraversalGuard:
+    """Expose only x permission on the fixed manager-owned build ancestry."""
+
+    def __init__(self, directories: list[_PinnedTraversalDirectory]) -> None:
+        self.directories = directories
+        self.exposed = False
+        self.closed = False
+
+    @classmethod
+    def open(cls, workspace: Path, owner: int) -> _BuildTraversalGuard:
+        builds = workspace.parent
+        kernel = builds.parent
+        if (
+            BUILD_RE.fullmatch(workspace.name) is None
+            or builds.name != "builds"
+            or kernel.name != "kernel"
+        ):
+            raise PurgeError(f"invalid local-build traversal layout at {workspace}")
+        specifications = (
+            (kernel, {0o700, 0o711, 0o755}),
+            (builds, {0o700, 0o711}),
+            (workspace, {0o700, 0o711}),
+        )
+        directories: list[_PinnedTraversalDirectory] = []
+        try:
+            for path, modes in specifications:
+                try:
+                    descriptor = os.open(
+                        path,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    )
+                except OSError as error:
+                    raise PurgeError(
+                        f"cannot pin local-build traversal directory {path}: {error}"
+                    ) from error
+                try:
+                    metadata = os.fstat(descriptor)
+                    path_metadata = path.lstat()
+                    mode = _mode(metadata)
+                    if (
+                        not stat.S_ISDIR(metadata.st_mode)
+                        or stat.S_ISLNK(metadata.st_mode)
+                        or metadata.st_uid != owner
+                        or metadata.st_mode & 0o6000
+                        or metadata.st_mode & 0o022
+                        or mode not in modes
+                        or path_metadata.st_dev != metadata.st_dev
+                        or path_metadata.st_ino != metadata.st_ino
+                        or not stat.S_ISDIR(path_metadata.st_mode)
+                        or stat.S_ISLNK(path_metadata.st_mode)
+                    ):
+                        raise PurgeError(
+                            f"unsafe local-build traversal directory at {path}"
+                        )
+                    directories.append(
+                        _PinnedTraversalDirectory(
+                            path,
+                            descriptor,
+                            metadata.st_dev,
+                            metadata.st_ino,
+                            0o700 if mode == 0o711 else mode,
+                        )
+                    )
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+            identities = {(item.device, item.inode) for item in directories}
+            if len(identities) != len(directories):
+                raise PurgeError(
+                    f"aliased local-build traversal directory at {workspace}"
+                )
+            for directory in reversed(directories):
+                try:
+                    os.fchmod(directory.descriptor, directory.restore_mode)
+                except OSError as error:
+                    raise PurgeError(
+                        f"cannot normalize local-build traversal directory "
+                        f"{directory.path}: {error}"
+                    ) from error
+            return cls(directories)
+        except BaseException:
+            for directory in directories:
+                os.close(directory.descriptor)
+            raise
+
+    def _verify_paths(self) -> None:
+        for directory in self.directories:
+            try:
+                metadata = directory.path.lstat()
+            except OSError as error:
+                raise PurgeError(
+                    f"cannot verify local-build traversal directory {directory.path}: {error}"
+                ) from error
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)
+                or metadata.st_dev != directory.device
+                or metadata.st_ino != directory.inode
+            ):
+                raise PurgeError(
+                    f"local-build traversal directory was replaced at {directory.path}"
+                )
+
+    def expose(self) -> None:
+        self._verify_paths()
+        try:
+            for directory in self.directories:
+                os.fchmod(directory.descriptor, 0o711)
+            self.exposed = True
+            self.verify_exposed()
+        except (OSError, PurgeError) as error:
+            try:
+                self.close()
+            except PurgeError as restore_error:
+                raise PurgeError(
+                    f"cannot expose local-build traversal: {error}; "
+                    f"restoration also failed: {restore_error}"
+                ) from error
+            if isinstance(error, PurgeError):
+                raise
+            raise PurgeError(f"cannot expose local-build traversal: {error}") from error
+
+    def verify_exposed(self) -> None:
+        self._verify_paths()
+        if not self.exposed:
+            raise PurgeError("local-build traversal guard is not active")
+        for directory in self.directories:
+            try:
+                mode = _mode(os.fstat(directory.descriptor))
+            except OSError as error:
+                raise PurgeError(
+                    f"cannot inspect exposed traversal directory {directory.path}: {error}"
+                ) from error
+            if mode != 0o711:
+                raise PurgeError(
+                    f"local-build traversal mode changed at {directory.path}"
+                )
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        first_error: PurgeError | None = None
+        try:
+            self._verify_paths()
+        except PurgeError as error:
+            first_error = error
+        for directory in reversed(self.directories):
+            try:
+                os.fchmod(directory.descriptor, directory.restore_mode)
+            except OSError as error:
+                if first_error is None:
+                    first_error = PurgeError(
+                        f"cannot restore traversal mode at {directory.path}: {error}"
+                    )
+        for directory in self.directories:
+            try:
+                os.close(directory.descriptor)
+            except OSError as error:
+                if first_error is None:
+                    first_error = PurgeError(
+                        f"cannot close traversal directory {directory.path}: {error}"
+                    )
+        self.closed = True
+        self.exposed = False
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> _BuildTraversalGuard:
+        self.expose()
+        return self
+
+    def __exit__(self, exception_type, exception, traceback) -> bool:
+        del exception_type, traceback
+        try:
+            self.close()
+        except PurgeError as restore_error:
+            if exception is not None:
+                raise PurgeError(
+                    f"{exception}; local-build traversal restoration failed: {restore_error}"
+                ) from exception
+            raise
+        return False
 
 
 def _node(path: Path, metadata: os.stat_result, kind: str) -> PlannedNode:
@@ -839,7 +1033,7 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
         "artifact-b.tar",
         "oci-user",
     }
-    required = {"workspace.json", "download", "source", "output-a", "output-b"}
+    required = {"workspace.json"}
     if not required.issubset(entries) or not set(entries).issubset(allowed):
         raise PurgeError(f"local-build workspace has missing or extra entries at {directory}")
     receipt_bytes, _ = planner.regular(
@@ -861,19 +1055,22 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
     ):
         raise PurgeError(f"unsupported local-build workspace receipt at {directory}")
 
-    download_metadata = planner.directory(entries["download"], modes={0o700})
-    download_entries = planner.entries(entries["download"])
-    if not set(download_entries).issubset({"ds5bridge-kernel-source.tar.zst"}):
-        raise PurgeError(f"local-build download has an unexpected file at {directory}")
-    for path in download_entries.values():
-        planner.regular(path, modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
-    planner.add_directory(entries["download"], download_metadata)
+    if "download" in entries:
+        download_metadata = planner.directory(entries["download"], modes={0o700})
+        download_entries = planner.entries(entries["download"])
+        if not set(download_entries).issubset({"ds5bridge-kernel-source.tar.zst"}):
+            raise PurgeError(f"local-build download has an unexpected file at {directory}")
+        for path in download_entries.values():
+            planner.regular(path, modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
+        planner.add_directory(entries["download"], download_metadata)
 
-    source_metadata = planner.directory(entries["source"], modes={0o700, 0o555})
-    _walk_root_owned_build_tree(planner, entries["source"])
-    planner.add_directory(entries["source"], source_metadata)
-    _validate_build_output(planner, entries["output-a"])
-    _validate_build_output(planner, entries["output-b"])
+    if "source" in entries:
+        source_metadata = planner.directory(entries["source"], modes={0o700, 0o555})
+        _walk_root_owned_build_tree(planner, entries["source"])
+        planner.add_directory(entries["source"], source_metadata)
+    for name in ("output-a", "output-b"):
+        if name in entries:
+            _validate_build_output(planner, entries[name])
     for name in ("artifact-a.tar", "artifact-b.tar"):
         if name in entries:
             planner.regular(entries[name], modes={0o600}, maximum=MAX_BUILD_ARCHIVE_SIZE)
@@ -881,15 +1078,38 @@ def _validate_build_workspace(planner: _Planner, directory: Path) -> None:
     if "oci-user" in entries:
         uid = int(receipt["build_uid"])
         gid = int(receipt["build_gid"])
-        oci_metadata = planner.directory(entries["oci-user"], owner=uid, modes={0o700})
-        if oci_metadata.st_gid != gid:
-            raise PurgeError(f"local-build OCI storage gid does not match its receipt at {directory}")
-        planner.opaque_trees.append(OpaqueTree(_node(entries["oci-user"], oci_metadata, "opaque"), uid, gid))
+        oci_path = entries["oci-user"]
+        oci_metadata = planner.lstat(oci_path)
+        if oci_metadata.st_uid == uid:
+            oci_metadata = planner.directory(oci_path, owner=uid, modes={0o700})
+            if oci_metadata.st_gid != gid:
+                raise PurgeError(
+                    f"local-build OCI storage gid does not match its receipt at {directory}"
+                )
+            planner.opaque_trees.append(
+                OpaqueTree(
+                    _node(oci_path, oci_metadata, "opaque"),
+                    planner.owner,
+                    uid,
+                    gid,
+                )
+            )
+        elif oci_metadata.st_uid == planner.owner:
+            oci_metadata = planner.directory(
+                oci_path, owner=planner.owner, modes={0o700}
+            )
+            if planner.entries(oci_path):
+                raise PurgeError(
+                    f"manager-owned local-build OCI initialization is not empty at {directory}"
+                )
+            planner.add_directory(oci_path, oci_metadata)
+        else:
+            raise PurgeError(f"local-build OCI storage owner is invalid at {directory}")
     planner.add_directory(directory, metadata)
 
 
 def _validate_kernel(planner: _Planner, directory: Path) -> None:
-    metadata = planner.directory(directory, modes={0o700, 0o755})
+    metadata = planner.directory(directory, modes={0o700, 0o711, 0o755})
     entries = planner.entries(directory)
     if not set(entries).issubset({"state", "cache", "downloads", "builds"}):
         raise PurgeError(f"kernel state has an unexpected entry at {directory}")
@@ -926,7 +1146,7 @@ def _validate_kernel(planner: _Planner, directory: Path) -> None:
         planner.categories.add("kernel_downloads")
 
     if "builds" in entries:
-        builds_metadata = planner.directory(entries["builds"], modes={0o700})
+        builds_metadata = planner.directory(entries["builds"], modes={0o700, 0o711})
         for name, workspace in sorted(planner.entries(entries["builds"]).items()):
             if BUILD_RE.fullmatch(name) is None:
                 raise PurgeError(f"unexpected local-build workspace {workspace}")
@@ -1067,7 +1287,7 @@ def inspect_loaded_attempt(
         kernel.lstat()
     except FileNotFoundError:
         return None
-    planner.directory(kernel, modes={0o700, 0o755})
+    planner.directory(kernel, modes={0o700, 0o711, 0o755})
     state_directory = kernel / "state"
     try:
         state_directory.lstat()
@@ -1130,45 +1350,173 @@ def _remove_opaque_as_user(tree: OpaqueTree) -> None:
     metadata = _same_node(tree.node)
     if metadata.st_uid != tree.uid or metadata.st_gid != tree.gid or _mode(metadata) != 0o700:
         raise PurgeError(f"local-build OCI storage changed at {tree.node.path}")
-    setpriv = _secure_executable("setpriv")
-    remove = _secure_executable("rm")
+    guard = _BuildTraversalGuard.open(tree.node.path.parent, tree.manager_uid)
     try:
-        completed = subprocess.run(
-            [
-                str(setpriv),
-                "--reuid",
-                str(tree.uid),
-                "--regid",
-                str(tree.gid),
-                "--clear-groups",
-                "--",
-                str(remove),
-                "--recursive",
-                "--force",
-                "--one-file-system",
-                "--",
-                str(tree.node.path),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd="/",
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            timeout=120,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise PurgeError(f"cannot remove local-build OCI storage: {error}") from error
-    if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", "replace").strip()
-        raise PurgeError(
-            f"local-build OCI storage cleanup failed ({completed.returncode}): {detail}"
-        )
-    try:
-        tree.node.path.lstat()
-    except FileNotFoundError:
-        return
-    raise PurgeError(f"local-build OCI storage remains at {tree.node.path}")
+        _prepare_opaque_runtime(tree)
+    except BaseException as error:
+        try:
+            guard.close()
+        except PurgeError as close_error:
+            raise PurgeError(
+                f"{error}; local-build traversal restoration failed: {close_error}"
+            ) from error
+        raise
+    with guard:
+        metadata = _same_node(tree.node)
+        if (
+            metadata.st_uid != tree.uid
+            or metadata.st_gid != tree.gid
+            or _mode(metadata) != 0o700
+        ):
+            raise PurgeError(f"local-build OCI storage changed at {tree.node.path}")
+        setpriv = _secure_executable("setpriv")
+        podman = _secure_executable("podman")
+        find = _secure_executable("find")
+        environment = {
+            "HOME": str(tree.node.path / "home"),
+            "XDG_RUNTIME_DIR": str(tree.node.path / "runtime"),
+            "TMPDIR": str(tree.node.path / "tmp"),
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+        }
+        identity = [
+            str(setpriv),
+            "--reuid",
+            str(tree.uid),
+            "--regid",
+            str(tree.gid),
+            "--clear-groups",
+            "--",
+        ]
+        try:
+            reset = subprocess.run(
+                identity
+                + [
+                    str(podman),
+                    "--root",
+                    str(tree.node.path / "storage"),
+                    "--runroot",
+                    str(tree.node.path / "runroot"),
+                    "--tmpdir",
+                    str(tree.node.path / "tmp"),
+                    "system",
+                    "reset",
+                    "--force",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd="/",
+                env=environment,
+                timeout=120,
+                check=False,
+            )
+            if reset.returncode != 0:
+                detail = reset.stderr.decode("utf-8", "replace").strip()
+                raise PurgeError(
+                    "local-build rootless Podman reset failed "
+                    f"({reset.returncode}): {detail}"
+                )
+            completed = subprocess.run(
+                identity
+                + [
+                    str(find),
+                    str(tree.node.path),
+                    "-xdev",
+                    "-mindepth",
+                    "1",
+                    "-delete",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd="/",
+                env=environment,
+                timeout=120,
+                check=False,
+            )
+        except PurgeError:
+            raise
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PurgeError(f"cannot remove local-build OCI storage: {error}") from error
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace").strip()
+            raise PurgeError(
+                f"local-build OCI storage cleanup failed ({completed.returncode}): {detail}"
+            )
+        metadata = _same_node(tree.node)
+        if (
+            metadata.st_uid != tree.uid
+            or metadata.st_gid != tree.gid
+            or _mode(metadata) != 0o700
+        ):
+            raise PurgeError(f"local-build OCI storage changed at {tree.node.path}")
+        try:
+            if next(tree.node.path.iterdir(), None) is not None:
+                raise PurgeError(
+                    f"local-build OCI storage is not empty at {tree.node.path}"
+                )
+            tree.node.path.rmdir()
+        except OSError as error:
+            raise PurgeError(
+                f"cannot remove empty local-build OCI storage {tree.node.path}: {error}"
+            ) from error
+
+
+def _prepare_opaque_runtime(tree: OpaqueTree) -> None:
+    _same_node(tree.node)
+    manager_gid = os.getegid()
+    for name in ("home", "runtime", "tmp", "storage", "runroot"):
+        path = tree.node.path / name
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            try:
+                path.mkdir(mode=0o700)
+                path.chmod(0o700)
+                os.chown(path, tree.uid, tree.gid)
+                metadata = path.lstat()
+            except OSError as error:
+                raise PurgeError(
+                    f"cannot prepare local-build OCI directory {path}: {error}"
+                ) from error
+        except OSError as error:
+            raise PurgeError(
+                f"cannot inspect local-build OCI directory {path}: {error}"
+            ) from error
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)
+            or _mode(metadata) != 0o700
+            or metadata.st_mode & 0o6000
+        ):
+            raise PurgeError(f"unsafe local-build OCI directory at {path}")
+        if metadata.st_uid == tree.uid and metadata.st_gid == tree.gid:
+            continue
+        if (
+            metadata.st_uid != tree.manager_uid
+            or metadata.st_gid != manager_gid
+            or next(path.iterdir(), None) is not None
+        ):
+            raise PurgeError(f"unsafe local-build OCI directory at {path}")
+        device = metadata.st_dev
+        inode = metadata.st_ino
+        try:
+            os.chown(path, tree.uid, tree.gid)
+            metadata = path.lstat()
+        except OSError as error:
+            raise PurgeError(
+                f"cannot finish local-build OCI directory {path}: {error}"
+            ) from error
+        if (
+            metadata.st_dev != device
+            or metadata.st_ino != inode
+            or metadata.st_uid != tree.uid
+            or metadata.st_gid != tree.gid
+            or _mode(metadata) != 0o700
+        ):
+            raise PurgeError(f"local-build OCI directory changed at {path}")
+    _same_node(tree.node)
 
 
 def execute_plan(

@@ -41,8 +41,12 @@ on Debian/Ubuntu, Fedora/RPM or Arch hosts.
 7. Bridge control appears only after userspace, modules and both service
    integrations are actually ready. These remain distinct actions.
 
-`v0.1.6` is a Stage 7 qualification candidate, not a stable bridge release.
-Developer mode remains visibly marked and never relabels the kernel as Stage 8.
+`v0.1.7` is a Stage 7 qualification candidate, not a stable bridge release. It
+fixes the rootless Podman build failing during container preparation because a
+desktop worker could not traverse the root daemon's private `kernel/builds`
+ancestry, and unifies permission restoration across build failures,
+interrupted residue and Decky uninstall cleanup. Developer mode remains visibly
+marked and never relabels the kernel as Stage 8.
 
 ## Ordinary Linux installation
 

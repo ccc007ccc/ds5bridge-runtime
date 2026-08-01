@@ -168,7 +168,7 @@ function bootstrapReady(installed = true): BootstrapController {
     phase: "ready",
     status: {
       schema: 2,
-      package_version: "0.1.6",
+      package_version: "0.1.7",
       package_release: "a".repeat(64),
       architecture: "x86_64",
       installed,

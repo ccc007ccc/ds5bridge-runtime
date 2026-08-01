@@ -24,6 +24,7 @@ use crate::acquisition::{self, AcquisitionError, AcquisitionPaths};
 use crate::artifact::{self, CachedBundle};
 use crate::fetch::{DownloadedArtifact, FetchError, ReleaseFetcher};
 use crate::platform::{ContainerEngine, HeadersSource, HostPlatform, Provider};
+use crate::rootless_path::{normalize_build_root, BuildTraversalGuard, TraversalError};
 use crate::{ArtifactManifest, ArtifactOrigin, Contract, Target, ValidatedBundle};
 
 pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 2;
@@ -975,8 +976,88 @@ impl Drop for BuildWorkspace {
 pub struct OciBuildExecutor {
     setpriv: PathBuf,
     podman: PathBuf,
-    remove: PathBuf,
+    find: PathBuf,
     user: BuildUser,
+}
+
+struct UserStorageInitialization {
+    root: PathBuf,
+    children: Vec<PathBuf>,
+    active: bool,
+}
+
+impl UserStorageInitialization {
+    fn create(
+        root: &Path,
+        user: &BuildUser,
+        mut change_owner: impl FnMut(&Path, u32, u32) -> io::Result<()>,
+    ) -> LocalBuildResult<Self> {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(root)
+            .map_err(|source| io_error(root, source))?;
+        let mut initialization = Self {
+            root: root.to_owned(),
+            children: Vec::new(),
+            active: true,
+        };
+        // The workspace ancestry is still manager-private here, so assigning
+        // the empty root to the desktop user does not make it reachable.  If
+        // the daemon is killed after this point, schema-aware cleanup can
+        // always treat the user-owned root as opaque; a kill before this
+        // chown leaves the one separately accepted manager-owned empty shell.
+        change_owner(root, user.uid, user.gid).map_err(|source| io_error(root, source))?;
+        for name in ["home", "runtime", "tmp", "storage", "runroot"] {
+            let path = root.join(name);
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|source| io_error(&path, source))?;
+            initialization.children.push(path.clone());
+            change_owner(&path, user.uid, user.gid).map_err(|source| io_error(&path, source))?;
+        }
+        Ok(initialization)
+    }
+
+    fn commit(mut self) -> PathBuf {
+        self.active = false;
+        self.root.clone()
+    }
+}
+
+impl Drop for UserStorageInitialization {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        for path in self.children.iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+        let _ = fs::remove_dir(&self.root);
+    }
+}
+
+struct PreparedUserStorage {
+    root: PathBuf,
+    traversal: Option<BuildTraversalGuard>,
+}
+
+impl PreparedUserStorage {
+    fn verify(&self) -> LocalBuildResult<()> {
+        self.traversal
+            .as_ref()
+            .ok_or_else(|| LocalBuildError::UnsafeDirectory(self.root.clone()))?
+            .verify_exposed()
+            .map_err(local_build_traversal_error)
+    }
+
+    fn restore(mut self) -> LocalBuildResult<()> {
+        self.traversal
+            .take()
+            .ok_or_else(|| LocalBuildError::UnsafeDirectory(self.root.clone()))?
+            .restore()
+            .map_err(local_build_traversal_error)
+    }
 }
 
 impl OciBuildExecutor {
@@ -987,7 +1068,7 @@ impl OciBuildExecutor {
         Ok(Self {
             setpriv: secure_executable("setpriv")?,
             podman: secure_executable("podman")?,
-            remove: secure_executable("rm")?,
+            find: secure_executable("find")?,
             user,
         })
     }
@@ -1020,6 +1101,39 @@ impl OciBuildExecutor {
             .arg(&temporary)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit());
+        command
+    }
+
+    fn cleanup_command(&self, oci_root: &Path) -> Command {
+        let mut command = Command::new(&self.setpriv);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--reuid")
+            .arg(self.user.uid.to_string())
+            .arg("--regid")
+            .arg(self.user.gid.to_string())
+            .arg("--clear-groups")
+            .arg("--")
+            .arg(&self.find)
+            .arg(oci_root)
+            .arg("-xdev")
+            .arg("-mindepth")
+            .arg("1")
+            .arg("-delete")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        command
+    }
+
+    fn reset_command(&self, oci_root: &Path) -> Command {
+        let mut command = self.command(oci_root);
+        command
+            .arg("system")
+            .arg("reset")
+            .arg("--force")
+            .stdout(Stdio::null());
         command
     }
 
@@ -1191,7 +1305,10 @@ impl OciBuildExecutor {
         extract_artifact_stream(stream_path, output_directory)
     }
 
-    fn prepare_user_storage(&self, request: &BuildRequest<'_>) -> LocalBuildResult<PathBuf> {
+    fn prepare_user_storage(
+        &self,
+        request: &BuildRequest<'_>,
+    ) -> LocalBuildResult<PreparedUserStorage> {
         make_source_read_only(request.source_root)?;
         let source_parent = request
             .source_root
@@ -1208,64 +1325,70 @@ impl OciBuildExecutor {
         }
         fs::set_permissions(source_parent, fs::Permissions::from_mode(0o555))
             .map_err(|source| io_error(source_parent, source))?;
-        fs::set_permissions(request.workspace_root, fs::Permissions::from_mode(0o711))
-            .map_err(|source| io_error(request.workspace_root, source))?;
+        let owner = rustix::process::geteuid().as_raw();
+        let mut traversal = BuildTraversalGuard::open(request.workspace_root, owner)
+            .map_err(local_build_traversal_error)?;
         let root = request.workspace_root.join("oci-user");
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .map_err(|source| io_error(&root, source))?;
-        for name in ["home", "runtime", "tmp", "storage", "runroot"] {
-            let path = root.join(name);
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .map_err(|source| io_error(&path, source))?;
-            std::os::unix::fs::chown(&path, Some(self.user.uid), Some(self.user.gid))
-                .map_err(|source| io_error(&path, source))?;
-        }
-        std::os::unix::fs::chown(&root, Some(self.user.uid), Some(self.user.gid))
-            .map_err(|source| io_error(&root, source))?;
-        Ok(root)
+        let initialization =
+            UserStorageInitialization::create(&root, &self.user, |path, uid, gid| {
+                std::os::unix::fs::chown(path, Some(uid), Some(gid))
+            })?;
+        traversal.expose().map_err(local_build_traversal_error)?;
+        Ok(PreparedUserStorage {
+            root: initialization.commit(),
+            traversal: Some(traversal),
+        })
     }
 
-    fn cleanup_user_storage(&self, workspace_root: &Path, oci_root: &Path) -> LocalBuildResult<()> {
+    fn cleanup_user_storage(
+        &self,
+        workspace_root: &Path,
+        storage: PreparedUserStorage,
+    ) -> LocalBuildResult<()> {
+        storage.verify()?;
+        let oci_root = storage.root.clone();
         let metadata =
-            fs::symlink_metadata(oci_root).map_err(|source| io_error(oci_root, source))?;
+            fs::symlink_metadata(&oci_root).map_err(|source| io_error(&oci_root, source))?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
             || metadata.uid() != self.user.uid
             || metadata.mode() & 0o077 != 0
             || oci_root.parent() != Some(workspace_root)
         {
-            return Err(LocalBuildError::UnsafeDirectory(oci_root.to_owned()));
+            return Err(LocalBuildError::UnsafeDirectory(oci_root));
         }
-        let mut command = Command::new(&self.setpriv);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .arg("--reuid")
-            .arg(self.user.uid.to_string())
-            .arg("--regid")
-            .arg(self.user.gid.to_string())
-            .arg("--clear-groups")
-            .arg("--")
-            .arg(&self.remove)
-            .arg("--recursive")
-            .arg("--force")
-            .arg("--one-file-system")
-            .arg("--")
-            .arg(oci_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        run_bounded(&mut command, "builder-cleanup", Duration::from_secs(120))?;
-        if fs::symlink_metadata(oci_root).is_ok() {
-            return Err(LocalBuildError::UnsafeDirectory(oci_root.to_owned()));
+        let oci_device = metadata.dev();
+        let oci_inode = metadata.ino();
+        let mut reset = self.reset_command(&oci_root);
+        let reset = run_bounded(&mut reset, "builder-reset", Duration::from_secs(120));
+        let mut cleanup = self.cleanup_command(&oci_root);
+        let removal = reset
+            .and_then(|()| run_bounded(&mut cleanup, "builder-cleanup", Duration::from_secs(120)))
+            .and_then(|()| {
+                let current = fs::symlink_metadata(&oci_root)
+                    .map_err(|_| LocalBuildError::UnsafeDirectory(oci_root.clone()))?;
+                if !current.is_dir()
+                    || current.file_type().is_symlink()
+                    || current.dev() != oci_device
+                    || current.ino() != oci_inode
+                    || current.uid() != self.user.uid
+                    || current.gid() != self.user.gid
+                    || current.mode() & 0o7777 != 0o700
+                    || fs::read_dir(&oci_root)
+                        .map_err(|source| io_error(&oci_root, source))?
+                        .next()
+                        .is_some()
+                {
+                    return Err(LocalBuildError::UnsafeDirectory(oci_root.clone()));
+                }
+                fs::remove_dir(&oci_root).map_err(|source| io_error(&oci_root, source))
+            });
+        let restoration = storage.restore();
+        match (removal, restoration) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (_, Err(error)) => Err(error),
         }
-        fs::set_permissions(workspace_root, fs::Permissions::from_mode(0o700))
-            .map_err(|source| io_error(workspace_root, source))?;
-        Ok(())
     }
 }
 
@@ -1281,14 +1404,14 @@ impl BuildExecutor for OciBuildExecutor {
         diagnostic: &mut dyn FnMut(String),
     ) -> LocalBuildResult<()> {
         progress(LocalBuildProgress::PreparingContainer);
-        let oci_root = self.prepare_user_storage(request)?;
+        let storage = self.prepare_user_storage(request)?;
         let result = (|| {
             progress(LocalBuildProgress::BuildingImage);
-            let image = self.build_image(request, &oci_root, diagnostic)?;
+            let image = self.build_image(request, &storage.root, diagnostic)?;
             progress(LocalBuildProgress::CompilingFirst);
             self.compile_once(
                 request,
-                &oci_root,
+                &storage.root,
                 &image,
                 &request.workspace_root.join("artifact-a.tar"),
                 request.output_a,
@@ -1297,7 +1420,7 @@ impl BuildExecutor for OciBuildExecutor {
             progress(LocalBuildProgress::CompilingSecond);
             self.compile_once(
                 request,
-                &oci_root,
+                &storage.root,
                 &image,
                 &request.workspace_root.join("artifact-b.tar"),
                 request.output_b,
@@ -1305,9 +1428,15 @@ impl BuildExecutor for OciBuildExecutor {
             )
         })();
         progress(LocalBuildProgress::CleaningContainer);
-        let cleanup = self.cleanup_user_storage(request.workspace_root, &oci_root);
+        let cleanup = self.cleanup_user_storage(request.workspace_root, storage);
         match (result, cleanup) {
-            (Err(error), _) => Err(error),
+            (Err(error), Err(cleanup_error)) => {
+                diagnostic(format!(
+                    "local-build cleanup also failed after the build error: {cleanup_error}"
+                ));
+                Err(error)
+            }
+            (Err(error), Ok(())) => Err(error),
             (Ok(()), Err(error)) => Err(error),
             (Ok(()), Ok(())) => Ok(()),
         }
@@ -1588,6 +1717,16 @@ fn ensure_private_directory(path: &Path) -> LocalBuildResult<()> {
         .mode(0o700)
         .create(path)
         .map_err(|source| io_error(path, source))?;
+    if path.file_name().and_then(|value| value.to_str()) == Some("builds")
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|value| value.to_str())
+            == Some("kernel")
+    {
+        normalize_build_root(path, rustix::process::geteuid().as_raw())
+            .map_err(local_build_traversal_error)?;
+    }
     let metadata = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
@@ -2495,6 +2634,14 @@ fn io_error(path: &Path, source: io::Error) -> LocalBuildError {
     }
 }
 
+fn local_build_traversal_error(error: TraversalError) -> LocalBuildError {
+    let (path, source) = error.into_parts();
+    match source {
+        Some(source) => LocalBuildError::Io { path, source },
+        None => LocalBuildError::UnsafeDirectory(path),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2948,7 +3095,7 @@ mod tests {
         let executor = OciBuildExecutor {
             setpriv: "/usr/bin/setpriv".into(),
             podman: "/usr/bin/podman".into(),
-            remove: "/usr/bin/rm".into(),
+            find: "/usr/bin/find".into(),
             user: BuildUser {
                 uid: 1000,
                 gid: 1000,
@@ -2974,6 +3121,108 @@ mod tests {
             ]
         );
         assert!(!arguments.iter().any(|argument| argument == "--keep-groups"));
+
+        let cleanup = executor.cleanup_command(Path::new("/private/build/oci-user"));
+        let cleanup_arguments = cleanup
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cleanup_arguments,
+            [
+                "--reuid",
+                "1000",
+                "--regid",
+                "1000",
+                "--clear-groups",
+                "--",
+                "/usr/bin/find",
+                "/private/build/oci-user",
+                "-xdev",
+                "-mindepth",
+                "1",
+                "-delete",
+            ]
+        );
+
+        let reset = executor.reset_command(Path::new("/private/build/oci-user"));
+        let reset_arguments = reset
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(reset_arguments
+            .windows(2)
+            .any(|arguments| { arguments == ["--root", "/private/build/oci-user/storage"] }));
+        assert!(reset_arguments
+            .windows(2)
+            .any(|arguments| { arguments == ["--runroot", "/private/build/oci-user/runroot"] }));
+        assert_eq!(
+            &reset_arguments[reset_arguments.len() - 3..],
+            ["system", "reset", "--force"]
+        );
+    }
+
+    #[test]
+    fn partial_user_storage_ownership_is_rolled_back_before_exposure() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("oci-user");
+        let user = BuildUser {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+            name: "fixture".into(),
+        };
+        let mut calls = 0usize;
+        let error = UserStorageInitialization::create(&storage, &user, |_, _, _| {
+            calls += 1;
+            if calls == 3 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fixture chown failure",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .err()
+        .expect("the injected ownership transition must fail");
+
+        assert!(matches!(error, LocalBuildError::Io { .. }));
+        assert!(!storage.exists());
+    }
+
+    #[test]
+    fn completed_user_storage_has_only_the_fixed_private_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("oci-user");
+        let user = BuildUser {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+            name: "fixture".into(),
+        };
+        let initialization =
+            UserStorageInitialization::create(&storage, &user, |_, _, _| Ok(())).unwrap();
+        let committed = initialization.commit();
+
+        assert_eq!(committed, storage);
+        let names = fs::read_dir(&committed)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "home".to_owned(),
+                "runtime".to_owned(),
+                "runroot".to_owned(),
+                "storage".to_owned(),
+                "tmp".to_owned(),
+            ])
+        );
+        for name in names {
+            let metadata = fs::symlink_metadata(committed.join(name)).unwrap();
+            assert!(metadata.is_dir());
+            assert_eq!(metadata.mode() & 0o7777, 0o700);
+        }
     }
 
     #[test]
@@ -3246,6 +3495,41 @@ mod tests {
             missing_executor.code(),
             "local_build_missing_executor_tools"
         );
+    }
+
+    #[test]
+    fn a_new_workspace_normalizes_safe_parent_modes_left_by_a_crash() {
+        let root = tempfile::tempdir().unwrap();
+        let work_root = root.path().join("kernel/builds");
+        fs::create_dir_all(&work_root).unwrap();
+        fs::set_permissions(
+            work_root.parent().unwrap(),
+            fs::Permissions::from_mode(0o711),
+        )
+        .unwrap();
+        fs::set_permissions(&work_root, fs::Permissions::from_mode(0o711)).unwrap();
+
+        let workspace = BuildWorkspace::create(
+            &work_root,
+            (
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(work_root.parent().unwrap())
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&work_root).unwrap().mode() & 0o7777,
+            0o700
+        );
+        workspace.cleanup().unwrap();
     }
 
     #[test]

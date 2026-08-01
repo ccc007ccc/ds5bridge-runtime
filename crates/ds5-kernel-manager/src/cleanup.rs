@@ -3,13 +3,13 @@
 //! Removal first validates the complete kernel subtree and records every inode
 //! it intends to unlink. Unknown schemas, names, links, owners, modes and
 //! special files stop the transaction before mutation. Rootless Podman storage
-//! is the sole opaque subtree and is removed as the uid recorded by the build
-//! workspace, never recursively by root.
+//! is the sole opaque subtree: the recorded build uid empties it, then root
+//! revalidates and removes only the empty top directory, never its contents.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -17,6 +17,7 @@ use rustix::fs::{open, Mode, OFlags};
 use serde::Deserialize;
 
 use crate::artifact::{self, MAX_COMPRESSED_MODULE_SIZE, MAX_UNCOMPRESSED_MODULE_SIZE};
+use crate::rootless_path::{BuildTraversalGuard, TraversalError};
 use crate::{load_state, Contract, Error as ManagerError, StateLock};
 
 const MAX_JSON_SIZE: u64 = 1024 * 1024;
@@ -25,6 +26,7 @@ const MAX_BUILD_ENTRY_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_BUILD_TREE_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_BUILD_ENTRIES: usize = 16 * 1024;
 const BUILD_WORKSPACE_SCHEMA: u32 = 1;
+const OCI_PRIVATE_DIRECTORIES: [&str; 5] = ["home", "runtime", "tmp", "storage", "runroot"];
 
 const BUILD_OUTPUT_FILES: [&str; 6] = [
     "SHA256SUMS",
@@ -159,6 +161,7 @@ struct PlannedNode {
 #[derive(Debug, Clone)]
 struct OpaqueTree {
     node: PlannedNode,
+    manager_uid: u32,
     uid: u32,
     gid: u32,
 }
@@ -397,7 +400,7 @@ impl<'a> Planner<'a> {
     }
 
     fn validate_builds(&mut self, root: &Path) -> CleanupResult<()> {
-        let metadata = self.directory(root, self.owner, &[0o700])?;
+        let metadata = self.directory(root, self.owner, &[0o700, 0o711])?;
         for (name, path) in self.entries(root)? {
             if !staging_name(&name, ".build-") {
                 return Err(CleanupError::UnsafePath(path));
@@ -454,15 +457,27 @@ impl<'a> Planner<'a> {
         }
         if names.contains("oci-user") {
             let path = root.join("oci-user");
-            let opaque_metadata = self.directory(&path, receipt.build_uid, &[0o700])?;
-            if opaque_metadata.gid() != receipt.build_gid {
+            let oci_metadata = self.metadata(&path)?;
+            if oci_metadata.uid() == receipt.build_uid {
+                let opaque_metadata = self.directory(&path, receipt.build_uid, &[0o700])?;
+                if opaque_metadata.gid() != receipt.build_gid {
+                    return Err(CleanupError::UnsafePath(path));
+                }
+                self.plan.opaque.push(OpaqueTree {
+                    node: node(&path, &opaque_metadata, NodeKind::OpaqueDirectory),
+                    manager_uid: self.owner,
+                    uid: receipt.build_uid,
+                    gid: receipt.build_gid,
+                });
+            } else if oci_metadata.uid() == self.owner {
+                let initializing = self.directory(&path, self.owner, &[0o700])?;
+                if !self.entries(&path)?.is_empty() {
+                    return Err(CleanupError::UnsafePath(path));
+                }
+                self.record_directory(&path, &initializing);
+            } else {
                 return Err(CleanupError::UnsafePath(path));
             }
-            self.plan.opaque.push(OpaqueTree {
-                node: node(&path, &opaque_metadata, NodeKind::OpaqueDirectory),
-                uid: receipt.build_uid,
-                gid: receipt.build_gid,
-            });
         }
         self.record_directory(root, &metadata);
         Ok(())
@@ -554,7 +569,7 @@ pub fn remove_managed_kernel_state(
     }
 
     let owner = rustix::process::geteuid().as_raw();
-    let root_metadata = require_directory(root, owner, &[0o700, 0o755])?;
+    let root_metadata = require_directory(root, owner, &[0o700, 0o711, 0o755])?;
     let mut planner = Planner::new(contract);
 
     let entries = planner.entries(root)?;
@@ -627,17 +642,41 @@ pub fn remove_managed_kernel_state(
 }
 
 fn remove_opaque_as_user(tree: &OpaqueTree) -> CleanupResult<()> {
-    let metadata = require_same_node(&tree.node)?;
-    if metadata.uid() != tree.uid
-        || metadata.gid() != tree.gid
-        || metadata.permissions().mode() & 0o7777 != 0o700
-    {
-        return Err(CleanupError::UnsafePath(tree.node.path.clone()));
-    }
-    let setpriv = secure_executable("setpriv")?;
-    let remove = secure_executable("rm")?;
-    let completed = Command::new(setpriv)
+    remove_opaque_with(tree, |tree| {
+        let setpriv = secure_executable("setpriv")?;
+        let podman = secure_executable("podman")?;
+        let find = secure_executable("find")?;
+        let mut reset = opaque_user_command(tree, &setpriv, &podman);
+        reset
+            .arg("--root")
+            .arg(tree.node.path.join("storage"))
+            .arg("--runroot")
+            .arg(tree.node.path.join("runroot"))
+            .arg("--tmpdir")
+            .arg(tree.node.path.join("tmp"))
+            .arg("system")
+            .arg("reset")
+            .arg("--force");
+        run_opaque_command(&mut reset, "rootless Podman reset")?;
+
+        let mut cleanup = opaque_user_command(tree, &setpriv, &find);
+        cleanup
+            .arg(&tree.node.path)
+            .arg("-xdev")
+            .arg("-mindepth")
+            .arg("1")
+            .arg("-delete");
+        run_opaque_command(&mut cleanup, "rootless storage residue cleanup")
+    })
+}
+
+fn opaque_user_command(tree: &OpaqueTree, setpriv: &Path, executable: &Path) -> Command {
+    let mut command = Command::new(setpriv);
+    command
         .env_clear()
+        .env("HOME", tree.node.path.join("home"))
+        .env("XDG_RUNTIME_DIR", tree.node.path.join("runtime"))
+        .env("TMPDIR", tree.node.path.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
         .arg("--reuid")
@@ -646,28 +685,129 @@ fn remove_opaque_as_user(tree: &OpaqueTree) -> CleanupResult<()> {
         .arg(tree.gid.to_string())
         .arg("--clear-groups")
         .arg("--")
-        .arg(remove)
-        .arg("--recursive")
-        .arg("--force")
-        .arg("--one-file-system")
-        .arg("--")
-        .arg(&tree.node.path)
+        .arg(executable)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run_opaque_command(command: &mut Command, phase: &str) -> CleanupResult<()> {
+    let completed = command
         .output()
-        .map_err(|error| CleanupError::OpaqueCleanup(error.to_string()))?;
-    if !completed.status.success() {
-        return Err(CleanupError::OpaqueCleanup(
-            String::from_utf8_lossy(&completed.stderr).trim().to_owned(),
-        ));
+        .map_err(|error| CleanupError::OpaqueCleanup(format!("{phase}: {error}")))?;
+    if completed.status.success() {
+        return Ok(());
     }
-    if fs::symlink_metadata(&tree.node.path).is_ok() {
-        return Err(CleanupError::OpaqueCleanup(format!(
-            "{} remains after cleanup",
-            tree.node.path.display()
-        )));
+    let detail = String::from_utf8_lossy(&completed.stderr).trim().to_owned();
+    Err(CleanupError::OpaqueCleanup(if detail.is_empty() {
+        format!("{phase} exited with {}", completed.status)
+    } else {
+        format!("{phase}: {detail}")
+    }))
+}
+
+fn remove_opaque_with(
+    tree: &OpaqueTree,
+    remover: impl FnOnce(&OpaqueTree) -> CleanupResult<()>,
+) -> CleanupResult<()> {
+    let metadata = require_same_node(&tree.node)?;
+    if metadata.uid() != tree.uid
+        || metadata.gid() != tree.gid
+        || metadata.permissions().mode() & 0o7777 != 0o700
+    {
+        return Err(CleanupError::UnsafePath(tree.node.path.clone()));
     }
+    let workspace = tree.node.path.parent().ok_or(CleanupError::InvalidLayout)?;
+    let mut traversal =
+        BuildTraversalGuard::open(workspace, tree.manager_uid).map_err(cleanup_traversal_error)?;
+    prepare_opaque_runtime(tree)?;
+    traversal.expose().map_err(cleanup_traversal_error)?;
+    let removal = (|| {
+        let metadata = require_same_node(&tree.node)?;
+        if metadata.uid() != tree.uid
+            || metadata.gid() != tree.gid
+            || metadata.permissions().mode() & 0o7777 != 0o700
+        {
+            return Err(CleanupError::UnsafePath(tree.node.path.clone()));
+        }
+        remover(tree)?;
+        let metadata = require_same_node(&tree.node)?;
+        if metadata.uid() != tree.uid
+            || metadata.gid() != tree.gid
+            || metadata.permissions().mode() & 0o7777 != 0o700
+            || fs::read_dir(&tree.node.path)
+                .map_err(|source| io_error(&tree.node.path, source))?
+                .next()
+                .is_some()
+        {
+            return Err(CleanupError::UnsafePath(tree.node.path.clone()));
+        }
+        fs::remove_dir(&tree.node.path).map_err(|source| io_error(&tree.node.path, source))
+    })();
+    let restoration = traversal.restore().map_err(cleanup_traversal_error);
+    match (removal, restoration) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (_, Err(error)) => Err(error),
+    }
+}
+
+fn prepare_opaque_runtime(tree: &OpaqueTree) -> CleanupResult<()> {
+    require_same_node(&tree.node)?;
+    let manager_gid = rustix::process::getegid().as_raw();
+    for name in OCI_PRIVATE_DIRECTORIES {
+        let path = tree.node.path.join(name);
+        let mut metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .map_err(|source| io_error(&path, source))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    .map_err(|source| io_error(&path, source))?;
+                std::os::unix::fs::chown(&path, Some(tree.uid), Some(tree.gid))
+                    .map_err(|source| io_error(&path, source))?;
+                fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?
+            }
+            Err(source) => return Err(io_error(&path, source)),
+        };
+        let mode = metadata.permissions().mode() & 0o7777;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || mode != 0o700
+            || metadata.mode() & 0o6000 != 0
+        {
+            return Err(CleanupError::UnsafePath(path));
+        }
+        if metadata.uid() == tree.uid && metadata.gid() == tree.gid {
+            continue;
+        }
+        if metadata.uid() != tree.manager_uid
+            || metadata.gid() != manager_gid
+            || fs::read_dir(&path)
+                .map_err(|source| io_error(&path, source))?
+                .next()
+                .is_some()
+        {
+            return Err(CleanupError::UnsafePath(path));
+        }
+        let device = metadata.dev();
+        let inode = metadata.ino();
+        std::os::unix::fs::chown(&path, Some(tree.uid), Some(tree.gid))
+            .map_err(|source| io_error(&path, source))?;
+        metadata = fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
+        if metadata.dev() != device
+            || metadata.ino() != inode
+            || metadata.uid() != tree.uid
+            || metadata.gid() != tree.gid
+            || metadata.permissions().mode() & 0o7777 != 0o700
+        {
+            return Err(CleanupError::UnsafePath(path));
+        }
+    }
+    require_same_node(&tree.node)?;
     Ok(())
 }
 
@@ -793,6 +933,14 @@ fn io_error(path: &Path, source: io::Error) -> CleanupError {
     }
 }
 
+fn cleanup_traversal_error(error: TraversalError) -> CleanupError {
+    let (path, source) = error.into_parts();
+    match source {
+        Some(source) => CleanupError::Io { path, source },
+        None => CleanupError::UnsafePath(path),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,6 +1057,180 @@ mod tests {
         assert!(!root.path().join("kernel").exists());
     }
 
+    fn opaque_fixture() -> (tempfile::TempDir, PathBuf, OpaqueTree) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("kernel/builds/.build-44-2");
+        let oci = workspace.join("oci-user");
+        create_directory(&oci.join("storage"), 0o700);
+        fs::write(oci.join("storage/private"), b"opaque").unwrap();
+        for path in [
+            workspace.parent().unwrap().parent().unwrap(),
+            workspace.parent().unwrap(),
+            workspace.as_path(),
+            oci.as_path(),
+            oci.join("storage").as_path(),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let metadata = fs::symlink_metadata(&oci).unwrap();
+        let tree = OpaqueTree {
+            node: node(&oci, &metadata, NodeKind::OpaqueDirectory),
+            manager_uid: rustix::process::geteuid().as_raw(),
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        (root, workspace, tree)
+    }
+
+    #[test]
+    fn opaque_cleanup_exposes_all_parents_only_for_the_user_removal() {
+        let (_root, workspace, tree) = opaque_fixture();
+        let kernel = workspace.parent().unwrap().parent().unwrap();
+        let builds = workspace.parent().unwrap();
+
+        remove_opaque_with(&tree, |tree| {
+            for path in [kernel, builds, workspace.as_path()] {
+                assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o7777, 0o711);
+            }
+            fs::remove_file(tree.node.path.join("storage/private"))
+                .map_err(|source| io_error(&tree.node.path, source))?;
+            for name in OCI_PRIVATE_DIRECTORIES {
+                fs::remove_dir(tree.node.path.join(name))
+                    .map_err(|source| io_error(&tree.node.path, source))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        for path in [kernel, builds, workspace.as_path()] {
+            assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o7777, 0o700);
+        }
+    }
+
+    #[test]
+    fn opaque_cleanup_failure_still_restores_all_parent_modes() {
+        let (_root, workspace, tree) = opaque_fixture();
+        let error = remove_opaque_with(&tree, |_| {
+            Err(CleanupError::OpaqueCleanup("fixture failure".into()))
+        })
+        .unwrap_err();
+
+        assert!(matches!(error, CleanupError::OpaqueCleanup(_)));
+        assert!(tree.node.path.exists());
+        for path in [
+            workspace.parent().unwrap().parent().unwrap(),
+            workspace.parent().unwrap(),
+            workspace.as_path(),
+        ] {
+            assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o7777, 0o700);
+        }
+    }
+
+    #[test]
+    fn opaque_cleanup_commands_use_receipted_identity_and_private_storage() {
+        let (_root, _workspace, tree) = opaque_fixture();
+        let setpriv = Path::new("/usr/bin/setpriv");
+        let podman = Path::new("/usr/bin/podman");
+        let find = Path::new("/usr/bin/find");
+
+        let mut reset = opaque_user_command(&tree, setpriv, podman);
+        reset
+            .arg("--root")
+            .arg(tree.node.path.join("storage"))
+            .arg("--runroot")
+            .arg(tree.node.path.join("runroot"))
+            .arg("--tmpdir")
+            .arg(tree.node.path.join("tmp"))
+            .arg("system")
+            .arg("reset")
+            .arg("--force");
+        let arguments = reset
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let expected_prefix = vec![
+            "--reuid".to_owned(),
+            tree.uid.to_string(),
+            "--regid".to_owned(),
+            tree.gid.to_string(),
+            "--clear-groups".to_owned(),
+            "--".to_owned(),
+            "/usr/bin/podman".to_owned(),
+        ];
+        assert_eq!(&arguments[..7], expected_prefix);
+        assert!(arguments.windows(2).any(|pair| {
+            pair[0] == "--root" && pair[1] == tree.node.path.join("storage").to_string_lossy()
+        }));
+        assert!(arguments.windows(2).any(|pair| {
+            pair[0] == "--runroot" && pair[1] == tree.node.path.join("runroot").to_string_lossy()
+        }));
+        assert_eq!(
+            &arguments[arguments.len() - 3..],
+            ["system", "reset", "--force"]
+        );
+        let environment = reset
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let expected_home = tree.node.path.join("home").to_string_lossy().into_owned();
+        let expected_runtime = tree
+            .node
+            .path
+            .join("runtime")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            environment.get("HOME").and_then(Option::as_deref),
+            Some(expected_home.as_str())
+        );
+        assert_eq!(
+            environment
+                .get("XDG_RUNTIME_DIR")
+                .and_then(Option::as_deref),
+            Some(expected_runtime.as_str())
+        );
+
+        let mut cleanup = opaque_user_command(&tree, setpriv, find);
+        cleanup
+            .arg(&tree.node.path)
+            .arg("-xdev")
+            .arg("-mindepth")
+            .arg("1")
+            .arg("-delete");
+        assert_eq!(
+            cleanup
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .last()
+                .map(String::as_str),
+            Some("-delete")
+        );
+    }
+
+    #[test]
+    fn opaque_runtime_preparation_recovers_every_initialization_boundary() {
+        let (_root, _workspace, tree) = opaque_fixture();
+        fs::remove_file(tree.node.path.join("storage/private")).unwrap();
+        fs::remove_dir(tree.node.path.join("storage")).unwrap();
+
+        prepare_opaque_runtime(&tree).unwrap();
+
+        for name in OCI_PRIVATE_DIRECTORIES {
+            let metadata = fs::symlink_metadata(tree.node.path.join(name)).unwrap();
+            assert!(metadata.is_dir());
+            assert!(!metadata.file_type().is_symlink());
+            assert_eq!(metadata.uid(), tree.uid);
+            assert_eq!(metadata.gid(), tree.gid);
+            assert_eq!(metadata.mode() & 0o7777, 0o700);
+        }
+    }
+
     #[test]
     fn interrupted_receipted_build_workspace_is_removed() {
         let root = tempfile::tempdir().unwrap();
@@ -916,15 +1238,17 @@ mod tests {
         create_directory(&paths.build_root, 0o700);
         let workspace = paths.build_root.join(".build-123-1");
         create_directory(&workspace, 0o700);
+        let manager_uid = rustix::process::geteuid().as_raw();
         let receipt = serde_json::json!({
             "schema": BUILD_WORKSPACE_SCHEMA,
             "kind": "ds5bridge_local_build",
-            "build_uid": rustix::process::geteuid().as_raw(),
+            "build_uid": manager_uid.checked_add(1).unwrap_or(manager_uid - 1),
             "build_gid": rustix::process::getegid().as_raw(),
         });
         let receipt_path = workspace.join("workspace.json");
         fs::write(&receipt_path, format!("{receipt}\n")).unwrap();
         fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+        create_directory(&workspace.join("oci-user"), 0o700);
 
         let report = remove_managed_kernel_state(
             &paths,

@@ -321,7 +321,7 @@
       "local_build_source_unpublished": "项目尚未发布此版本所需的本地构建计划或源码附件；这不是本机 Podman、headers 或编译器配置错误。",
       "local_build_requires_podman": "一键本地构建需要 rootless Podman；编译链会在临时容器内准备。",
       "local_build_missing_headers": "缺少当前内核的 headers。SteamOS 请刷新系统探测；其他 Linux 请先安装与 uname -r 完全对应的内核 headers。",
-      "local_build_missing_executor_tools": "缺少受信任的本地构建执行器（setpriv 或 rm）。请安装/修复系统基础工具后重新探测；构建不会修改宿主工具链。",
+      "local_build_missing_executor_tools": "缺少受信任的本地构建执行器（setpriv 或 find）。请安装/修复系统基础工具后重新探测；构建不会修改宿主工具链。",
       "local_build_architecture_unsupported": "当前 CPU 架构没有可用的本地构建器。",
       "local_build_headers_unsafe": "当前内核 headers 路径或内容不可信，已拒绝挂载。",
       "local_build_user_unavailable": "没有可用于 rootless 构建的已授权桌面用户。",
