@@ -1,98 +1,35 @@
-name: Main repository release
+name: Runtime Release
 
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v*"
 
 permissions:
-  contents: read
+  attestations: write
+  contents: write
+  id-token: write
 
 concurrency:
-  group: main-release-${{ github.ref }}
+  group: runtime-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  validate:
+  release:
     runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
 
-      - name: Verify tag, versions and repository boundary
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "${GITHUB_REF_TYPE}" = tag
-          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "refs/tags/${GITHUB_REF_NAME}")"
-          version="$(python3 scripts/verify-release-tag.py "${GITHUB_REF_NAME}")"
-          test -s ".github/release-notes/${GITHUB_REF_NAME}.md"
-          test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**' \
-            'scripts/kernel/**' 'tools/kernel-builder/**')"
-          test -z "$(find . -path ./.git -prune -o -type f \
-            \( -name '*.ko' -o -name '*.ko.zst' \) -print)"
-          jq --exit-status . config/kernel-contract.json >/dev/null
-          jq --exit-status . config/kernel-contract.schema.json >/dev/null
-          printf 'version=%s\n' "${version}" >>"${GITHUB_OUTPUT}"
-
-      - name: Verify referenced kernel delivery assets exist
-        shell: bash
-        run: |
-          set -euo pipefail
-          contract=config/kernel-contract.json
-          repository=$(jq -r '.release.repository' "$contract")
-          stable_index=$(jq -r '.release.stable_index_asset' "$contract")
-          stable_signature=$(jq -r '.release.stable_index_signature_asset' "$contract")
-          local_tag=$(jq -r '.local_build.release_tag' "$contract")
-          local_plan=$(jq -r '.local_build.plan_asset' "$contract")
-          local_signature=$(jq -r '.local_build.plan_signature_asset' "$contract")
-          local_source=$(jq -r '.local_build.source_asset' "$contract")
-          signature_policy=$(jq -r '.trust.metadata_signatures' "$contract")
-          [[ $repository =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
-          [[ $local_tag =~ ^[A-Za-z0-9._-]+$ ]]
-          for asset in \
-            "$stable_index" "$stable_signature" \
-            "$local_plan" "$local_signature" "$local_source"; do
-            [[ $asset =~ ^[A-Za-z0-9._-]+$ ]]
-          done
-          case "$signature_policy" in
-            disabled|required) ;;
-            *) exit 2 ;;
-          esac
-          urls=(
-            "https://github.com/$repository/releases/latest/download/$stable_index"
-            "https://github.com/$repository/releases/download/$local_tag/$local_plan"
-            "https://github.com/$repository/releases/download/$local_tag/$local_source"
-          )
-          if [[ $signature_policy == required ]]; then
-            urls+=(
-              "https://github.com/$repository/releases/latest/download/$stable_signature"
-              "https://github.com/$repository/releases/download/$local_tag/$local_signature"
-            )
-          fi
-          for url in "${urls[@]}"; do
-            curl --fail --silent --show-error --location --head \
-              --retry 3 --retry-all-errors "$url" >/dev/null
-          done
-
-  rust:
-    needs: validate
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install userspace build dependencies
+      - name: Install build dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
+            jq \
             libasound2-dev \
             libclang-dev \
             libopus-dev \
@@ -104,270 +41,85 @@ jobs:
           toolchain: 1.85.0
           components: rustfmt, clippy
 
-      - name: Test, lint and build release userspace
+      - name: Verify tag and repository boundary
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as source:
+              print(tomllib.load(source)["workspace"]["package"]["version"])
+          PY
+          )
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "refs/tags/$GITHUB_REF_NAME")"
+          test ! -e ui
+          test ! -e packaging
+          test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**')"
+          for contract in contracts/*.json; do
+            jq --exit-status . "$contract" >/dev/null
+          done
+          printf 'version=%s\n' "$version" >>"$GITHUB_OUTPUT"
+
+      - name: Test, lint and build
         shell: bash
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          cargo test --workspace --locked
-          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo build --workspace --locked --release
 
-      - name: Upload release userspace
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: release-userspace-x86_64
-          path: |
-            target/release/ds5bridged
-            target/release/libds5_uhid_hook.so
-          if-no-files-found: error
-          retention-days: 1
-
-  ui:
-    needs: validate
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
-        with:
-          version: 11.17.0
-
-      - name: Install Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - name: Install locked UI dependencies
-        working-directory: ui
-        run: pnpm install --frozen-lockfile
-
-      - name: Build, type-check and test UI
-        working-directory: ui
-        run: pnpm verify
-
-      - name: Upload desktop frontend
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: release-desktop-frontend
-          path: ui/desktop/dist
-          if-no-files-found: error
-          retention-days: 1
-
-  decky:
-    needs: [validate, rust, ui]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
-        with:
-          version: 11.17.0
-
-      - name: Install Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - name: Install locked UI dependencies
-        working-directory: ui
-        run: pnpm install --frozen-lockfile
-
-      - name: Download release userspace
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: release-userspace-x86_64
-          path: target/release
-
-      - name: Build Decky ZIP
+      - name: Assemble runtime archive
         env:
-          VERSION: ${{ needs.validate.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          pnpm --dir ui package
-          mkdir -p dist/release
-          cp ui/decky/ds5bridge.zip "dist/release/ds5bridge-decky-${VERSION}.zip"
-          test -z "$(unzip -Z1 "dist/release/ds5bridge-decky-${VERSION}.zip" \
-            | grep -E '(^|/)kernel/|\.ko(\.|$)' || true)"
-
-      - name: Upload Decky ZIP
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: release-decky-x86_64
-          path: dist/release/*.zip
-          if-no-files-found: error
-          retention-days: 1
-
-  ordinary-packages:
-    needs: [validate, rust, ui]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install desktop and package build dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential \
-            libarchive-tools \
-            libayatana-appindicator3-dev \
-            libgtk-3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            pkg-config \
-            rpm \
-            rpm2cpio \
-            zstd
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
-        with:
-          toolchain: 1.88.0
-
-      - name: Download release userspace
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: release-userspace-x86_64
-          path: target/release
-
-      - name: Download desktop frontend
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: release-desktop-frontend
-          path: ui/desktop/dist
-
-      - name: Build desktop executable
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build \
-            --manifest-path ui/desktop/src-tauri/Cargo.toml \
-            --locked \
-            --release
-
-      - name: Build reproducible ordinary Linux packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m unittest discover \
-            -s packaging/linux/tests \
-            -p 'test_*.py'
-          package_epoch="$(git show -s --format=%ct HEAD)"
-          python3 packaging/linux/build-packages.py \
-            --source-date-epoch "${package_epoch}"
-          python3 packaging/linux/build-packages.py \
-            --output-dir dist/packages-repro \
-            --source-date-epoch "${package_epoch}"
-          diff --no-dereference --recursive \
-            dist/packages \
-            dist/packages-repro
-          python3 packaging/linux/verify-packages.py dist/packages
-
-      - name: Upload ordinary Linux packages
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: release-linux-x86_64
-          path: |
-            dist/packages/*.deb
-            dist/packages/*.rpm
-            dist/packages/*.pkg.tar.zst
-            dist/packages/packages.json
-            dist/packages/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    needs: [validate, decky, ordinary-packages]
-    runs-on: ubuntu-24.04
-    permissions:
-      attestations: write
-      contents: write
-      id-token: write
-    steps:
-      - name: Check out release notes
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Download Decky ZIP
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: release-decky-x86_64
-          path: dist/release
-
-      - name: Download ordinary Linux packages
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: release-linux-x86_64
-          path: dist/release
-
-      - name: Assemble and audit release assets
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd dist/release
-          expected=(
-            "ds5bridge-${VERSION}-1-x86_64.pkg.tar.zst"
-            "ds5bridge-${VERSION}-1.x86_64.rpm"
-            "ds5bridge_${VERSION}-1_amd64.deb"
-            "ds5bridge-decky-${VERSION}.zip"
-            packages.json
-            SHA256SUMS
+          name="ds5bridge-runtime-${VERSION}-x86_64-unknown-linux-gnu"
+          root="dist/stage/${name}"
+          mkdir -p "$root/bin" "$root/lib" "$root/contracts" "$root/docs" dist/release
+          install -m 0755 target/release/ds5bridge-runtime "$root/bin/"
+          install -m 0755 target/release/libds5bridge_bluez_hook.so "$root/lib/"
+          install -m 0644 contracts/*.json "$root/contracts/"
+          install -m 0644 LICENSE README.md "$root/"
+          install -m 0644 \
+            docs/CONTROL_API.md \
+            docs/KERNEL_INTERFACE.md \
+            docs/DOWNSTREAM_INTEGRATION.md \
+            "$root/docs/"
+          epoch=$(git show -s --format=%ct HEAD)
+          tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+            -C dist/stage -cf - "$name" \
+            | gzip -n >"dist/release/${name}.tar.gz"
+          install -m 0644 contracts/*.json dist/release/
+          (
+            cd dist/release
+            sha256sum "${name}.tar.gz" *.json >SHA256SUMS
+            sha256sum --check SHA256SUMS
           )
-          diff \
-            <(printf '%s\n' "${expected[@]}" | sort) \
-            <(find . -maxdepth 1 -type f -printf '%f\n' | sort)
-          test -z "$(find . -type f \( -name '*.ko' -o -name '*.ko.zst' \) -print)"
-          sha256sum --check SHA256SUMS
-          rm SHA256SUMS
-          sha256sum \
-            "ds5bridge-decky-${VERSION}.zip" \
-            "ds5bridge_${VERSION}-1_amd64.deb" \
-            "ds5bridge-${VERSION}-1.x86_64.rpm" \
-            "ds5bridge-${VERSION}-1-x86_64.pkg.tar.zst" \
-            packages.json >SHA256SUMS
 
       - name: Attest release assets
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
           subject-path: dist/release/*
 
-      - name: Write bilingual preview notes
-        shell: bash
-        run: |
-          set -euo pipefail
-          notes=".github/release-notes/${GITHUB_REF_NAME}.md"
-          test -f "${notes}"
-          cp "${notes}" dist/RELEASE_NOTES.md
-
-      - name: Publish immutable GitHub prerelease
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.validate.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
+          release_flags=()
+          if [[ $VERSION == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            --prerelease \
-            --title "DS5Bridge ${GITHUB_REF_NAME} Preview" \
-            --notes-file dist/RELEASE_NOTES.md \
+            --title "DS5Bridge Runtime $GITHUB_REF_NAME" \
+            --generate-notes \
+            "${release_flags[@]}" \
             dist/release/*
-          test "$(gh api \
-            "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
-            --jq .immutable)" = true

@@ -1,9 +1,9 @@
-name: Main repository CI
+name: Runtime CI
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, refactor/runtime]
   workflow_dispatch:
 
 permissions:
@@ -16,16 +16,18 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Install userspace build dependencies
+      - name: Install build dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
+            jq \
             libasound2-dev \
             libclang-dev \
             libopus-dev \
-            pkg-config
+            pkg-config \
+            shellcheck
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
@@ -33,196 +35,33 @@ jobs:
           toolchain: 1.85.0
           components: rustfmt, clippy
 
-      - name: Verify repository boundary and contract JSON
+      - name: Verify repository and contracts
         shell: bash
         run: |
           set -euo pipefail
-          test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**' \
-            'scripts/kernel/**' 'tools/kernel-builder/**')"
-          jq --exit-status . config/kernel-contract.json >/dev/null
-          jq --exit-status . config/kernel-contract.schema.json >/dev/null
+          test ! -e ui
+          test ! -e packaging
+          test -z "$(git ls-files '*.ko' '*.ko.zst' 'kernel/**')"
+          test "$(find contracts -maxdepth 1 -type f -name '*.json' | wc -l)" -eq 3
+          for contract in contracts/*.json; do
+            jq --exit-status '(.version | type == "number") and (.contract | type == "string")' \
+              "$contract" >/dev/null
+          done
           bash -n scripts/*.sh
+          shellcheck scripts/*.sh
 
-      - name: Test userspace workspace
+      - name: Format and test
         shell: bash
-        env:
-          RUSTFLAGS: -D warnings
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          cargo test --workspace --locked
+          cargo test --workspace --all-targets --locked
 
-      - name: Lint and build release workspace
+      - name: Lint and build release
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo build --workspace --locked --release
-
-      - name: Upload userspace payload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ds5bridge-userspace-x86_64
-          path: |
-            target/release/ds5bridged
-            target/release/libds5_uhid_hook.so
-          if-no-files-found: error
-          retention-days: 1
-
-  ui:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
-        with:
-          version: 11.17.0
-
-      - name: Install Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - name: Install locked UI dependencies
-        working-directory: ui
-        run: pnpm install --frozen-lockfile
-
-      - name: Build, type-check and test UI
-        working-directory: ui
-        run: pnpm verify
-
-      - name: Upload desktop frontend
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ds5bridge-desktop-frontend
-          path: ui/desktop/dist
-          if-no-files-found: error
-          retention-days: 1
-
-  decky:
-    needs: [rust, ui]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
-        with:
-          version: 11.17.0
-
-      - name: Install Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - name: Install locked UI dependencies
-        working-directory: ui
-        run: pnpm install --frozen-lockfile
-
-      - name: Download Decky userspace payload
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: ds5bridge-userspace-x86_64
-          path: target/release
-
-      - name: Build Decky package
-        working-directory: ui
-        run: pnpm package
-
-      - name: Upload Decky package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ds5bridge-decky
-          path: ui/decky/ds5bridge.zip
-          if-no-files-found: error
-          retention-days: 14
-
-  ordinary-packages:
-    needs: [rust, ui]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-
-      - name: Install desktop and package build dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential \
-            libarchive-tools \
-            libayatana-appindicator3-dev \
-            libgtk-3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            pkg-config \
-            rpm \
-            rpm2cpio \
-            zstd
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
-        with:
-          toolchain: 1.88.0
-
-      - name: Download userspace payload
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: ds5bridge-userspace-x86_64
-          path: target/release
-
-      - name: Download desktop frontend
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: ds5bridge-desktop-frontend
-          path: ui/desktop/dist
-
-      - name: Build desktop executable
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build \
-            --manifest-path ui/desktop/src-tauri/Cargo.toml \
-            --locked \
-            --release
-
-      - name: Build and verify ordinary Linux packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m unittest discover \
-            -s packaging/linux/tests \
-            -p 'test_*.py'
-          package_epoch="$(git show -s --format=%ct HEAD)"
-          python3 packaging/linux/build-packages.py \
-            --source-date-epoch "${package_epoch}"
-          python3 packaging/linux/build-packages.py \
-            --output-dir dist/packages-repro \
-            --source-date-epoch "${package_epoch}"
-          diff --no-dereference --recursive \
-            dist/packages \
-            dist/packages-repro
-          python3 packaging/linux/verify-packages.py dist/packages
-
-      - name: Upload ordinary Linux packages
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ds5bridge-linux-x86_64
-          path: |
-            dist/packages/*.deb
-            dist/packages/*.rpm
-            dist/packages/*.pkg.tar.zst
-            dist/packages/packages.json
-            dist/packages/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 14
+          test -x target/release/ds5bridge-runtime
+          test -f target/release/libds5bridge_bluez_hook.so
