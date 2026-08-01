@@ -497,6 +497,7 @@ class PurgeTests(unittest.TestCase):
                     prefix
                     + [
                         "/usr/bin/podman",
+                        "--cgroup-manager=cgroupfs",
                         "--root",
                         str(oci / "storage"),
                         "--runroot",

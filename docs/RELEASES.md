@@ -41,14 +41,12 @@ on Debian/Ubuntu, Fedora/RPM or Arch hosts.
 7. Bridge control appears only after userspace, modules and both service
    integrations are actually ready. These remain distinct actions.
 
-`v0.1.9` is a Stage 7 qualification UI hotfix, not a stable bridge release. It
-retains v0.1.8's transactional `/var/tmp` local build and prepare-before-stop
-module update. It fixes the silent userspace switch after a Decky overlay
-update: submission now immediately shows the operation and elapsed time,
-success retains the actual ready version, and failure retries the same action.
-Reopening the panel still reports the result from the installed version and
-runtime-service state. Developer mode remains visibly marked and never
-relabels the kernel as Stage 8.
+`v0.1.10` is a Stage 7 local-build hotfix, not a stable bridge release. It
+retains v0.1.9's visible userspace-update state and fixes the root systemd
+daemon's rootless Podman worker asking Buildah/crun for a user-systemd cgroup.
+Image build, both compile passes, and cleanup now share an explicit `cgroupfs`
+contract. Developer mode and every kernel, ABI, hash, ELF, dependency,
+vermagic, and double-build check remain unchanged.
 
 ## Ordinary Linux installation
 

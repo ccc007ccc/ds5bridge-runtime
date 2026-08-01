@@ -25,6 +25,7 @@ use crate::artifact::{self, CachedBundle};
 use crate::fetch::{DownloadedArtifact, FetchError, ReleaseFetcher};
 use crate::platform::{ContainerEngine, HeadersSource, HostPlatform, Provider};
 use crate::rootless_path::{normalize_build_root, BuildTraversalGuard, TraversalError};
+use crate::rootless_podman;
 use crate::{ArtifactManifest, ArtifactOrigin, Contract, Target, ValidatedBundle};
 
 pub const LOCAL_BUILD_PLAN_SCHEMA: u32 = 2;
@@ -1135,14 +1136,9 @@ impl OciBuildExecutor {
             .arg("--clear-groups")
             .arg("--")
             .arg(&self.podman)
-            .arg("--root")
-            .arg(oci_root.join("storage"))
-            .arg("--runroot")
-            .arg(oci_root.join("runroot"))
-            .arg("--tmpdir")
-            .arg(&temporary)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit());
+        rootless_podman::configure_isolated(&mut command, oci_root);
         command
     }
 
@@ -3182,7 +3178,7 @@ mod tests {
     }
 
     #[test]
-    fn podman_is_always_started_after_clearing_inherited_root_groups() {
+    fn podman_uses_fixed_rootless_contract_without_a_user_systemd_session() {
         let executor = OciBuildExecutor {
             setpriv: "/usr/bin/setpriv".into(),
             podman: "/usr/bin/podman".into(),
@@ -3212,6 +3208,11 @@ mod tests {
             ]
         );
         assert!(!arguments.iter().any(|argument| argument == "--keep-groups"));
+        assert_eq!(
+            arguments[7],
+            rootless_podman::CGROUP_MANAGER_ARGUMENT,
+            "cgroupfs must be a Podman global option before every subcommand"
+        );
 
         let cleanup = executor.cleanup_command(Path::new("/private/build/oci-user"));
         let cleanup_arguments = cleanup
@@ -3247,6 +3248,7 @@ mod tests {
         assert!(reset_arguments
             .windows(2)
             .any(|arguments| { arguments == ["--runroot", "/private/build/oci-user/runroot"] }));
+        assert_eq!(reset_arguments[7], rootless_podman::CGROUP_MANAGER_ARGUMENT);
         assert_eq!(
             &reset_arguments[reset_arguments.len() - 3..],
             ["system", "reset", "--force"]

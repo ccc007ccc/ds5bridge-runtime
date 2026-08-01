@@ -141,9 +141,9 @@ loaded + job(unload, running)      -> prepared + job(succeeded)
 -> root 下载、校验并只读化源码
 -> root 创建固定结构的 deck 所有 OCI storage
 -> 临时只开放工作区父目录的穿越权限
--> deck 通过 setpriv 运行 rootless Podman，联网准备临时工具链镜像
+-> deck 通过 setpriv 运行 rootless Podman，并显式使用 cgroupfs（不依赖用户 systemd 会话），联网准备临时工具链镜像
 -> deck 在断网容器中编译两次
--> deck 用固定 root/runroot/tmpdir 执行 `podman system reset --force`
+-> deck 用固定 cgroupfs/root/runroot/tmpdir 执行 `podman system reset --force`
 -> deck 用 `find -xdev` 清理普通残留，root 验证空目录后只移除顶层
 -> root 恢复私有目录权限并比较两份产物
 -> root 校验 manifest、ABI、ELF、依赖和完整 vermagic

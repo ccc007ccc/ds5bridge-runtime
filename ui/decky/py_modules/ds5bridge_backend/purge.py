@@ -1425,6 +1425,7 @@ def _remove_opaque_as_user(tree: OpaqueTree) -> None:
                 identity
                 + [
                     str(podman),
+                    "--cgroup-manager=cgroupfs",
                     "--root",
                     str(tree.node.path / "storage"),
                     "--runroot",

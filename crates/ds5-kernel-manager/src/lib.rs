@@ -17,6 +17,7 @@ pub mod platform;
 pub mod transaction;
 
 mod rootless_path;
+mod rootless_podman;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};

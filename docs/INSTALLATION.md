@@ -9,7 +9,7 @@ platform. Debian/Ubuntu, Fedora/RPM and Arch packages have passed reproducible
 build, structure and maintainer-script tests only; they have not been installed
 or run on those distributions and do not constitute a support claim.
 
-The current `v0.1.9` release is a Stage 7 test candidate. Its off-by-default
+The current `v0.1.10` release is a Stage 7 test candidate. Its off-by-default
 developer mode lets that candidate use the normal install, local-build,
 validation, and load path. Production mode still accepts only Stage 8 or later.
 
@@ -155,7 +155,9 @@ The system daemon may start before the graphical login exists. If no rootless
 build account is available at that instant, it waits for the first seated
 non-root desktop user and enables local build automatically; restarting the
 service after login is not required, and the selected identity never changes
-within that daemon process.
+within that daemon process. Podman is always launched with `cgroupfs` after the
+privilege drop, so the build does not depend on that user's systemd/DBus
+session or require lingering.
 
 Secure Boot kernel-module signing is separate from optional Minisign metadata
 authentication. Local `.ko` output is unsigned by default. A host that enforces

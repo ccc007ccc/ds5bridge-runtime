@@ -8,7 +8,7 @@
 Debian/Ubuntu、Fedora/RPM 和 Arch 包只通过了可复现构建、结构与 maintainer
 script 测试；没有在这些发行版上安装或运行，不能据此宣称支持。
 
-当前 `v0.1.9` 是 Stage 7 测试候选版，提供默认关闭的开发者模式，
+当前 `v0.1.10` 是 Stage 7 测试候选版，提供默认关闭的开发者模式，
 用于在普通安装、本地构建、校验和加载路径中测试产品 Stage 7 候选内核。正式
 模式仍只接受 Stage 8 或更高版本。
 
@@ -118,7 +118,9 @@ consumer contract。
 
 系统 daemon 可能早于图形桌面会话启动。如果那一刻还没有可用的 rootless 构建
 账户，它会等待第一个实际登录的非 root 桌面用户并自动开放本地构建；登录后不需要
-手动重启服务，而且本次 daemon 进程一旦选定身份就不会再切换。
+手动重启服务，而且本次 daemon 进程一旦选定身份就不会再切换。daemon 降权启动
+Podman 时固定使用 `cgroupfs`，不依赖该用户的 systemd/DBus 会话，也不要求用户
+启用 linger。
 
 Secure Boot 的内核模块签名与可选 Minisign metadata 认证是两层问题。本地 `.ko`
 默认不签名；强制签名的宿主需要已 enrollment 的本地/发行版 key 和正确签名的

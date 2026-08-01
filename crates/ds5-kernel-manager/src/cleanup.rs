@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use crate::artifact::{self, MAX_COMPRESSED_MODULE_SIZE, MAX_UNCOMPRESSED_MODULE_SIZE};
 use crate::rootless_path::{BuildTraversalGuard, TraversalError};
+use crate::rootless_podman;
 use crate::{load_state, Contract, Error as ManagerError, StateLock};
 
 const MAX_JSON_SIZE: u64 = 1024 * 1024;
@@ -776,16 +777,8 @@ fn remove_opaque_as_user(tree: &OpaqueTree) -> CleanupResult<()> {
         let podman = secure_executable("podman")?;
         let find = secure_executable("find")?;
         let mut reset = opaque_user_command(tree, &setpriv, &podman);
-        reset
-            .arg("--root")
-            .arg(tree.node.path.join("storage"))
-            .arg("--runroot")
-            .arg(tree.node.path.join("runroot"))
-            .arg("--tmpdir")
-            .arg(tree.node.path.join("tmp"))
-            .arg("system")
-            .arg("reset")
-            .arg("--force");
+        rootless_podman::configure_isolated(&mut reset, &tree.node.path);
+        reset.arg("system").arg("reset").arg("--force");
         run_opaque_command(&mut reset, "rootless Podman reset")?;
 
         let mut cleanup = opaque_user_command(tree, &setpriv, &find);
@@ -1268,16 +1261,8 @@ mod tests {
         let find = Path::new("/usr/bin/find");
 
         let mut reset = opaque_user_command(&tree, setpriv, podman);
-        reset
-            .arg("--root")
-            .arg(tree.node.path.join("storage"))
-            .arg("--runroot")
-            .arg(tree.node.path.join("runroot"))
-            .arg("--tmpdir")
-            .arg(tree.node.path.join("tmp"))
-            .arg("system")
-            .arg("reset")
-            .arg("--force");
+        rootless_podman::configure_isolated(&mut reset, &tree.node.path);
+        reset.arg("system").arg("reset").arg("--force");
         let arguments = reset
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -1292,6 +1277,7 @@ mod tests {
             "/usr/bin/podman".to_owned(),
         ];
         assert_eq!(&arguments[..7], expected_prefix);
+        assert_eq!(arguments[7], rootless_podman::CGROUP_MANAGER_ARGUMENT);
         assert!(arguments.windows(2).any(|pair| {
             pair[0] == "--root" && pair[1] == tree.node.path.join("storage").to_string_lossy()
         }));
