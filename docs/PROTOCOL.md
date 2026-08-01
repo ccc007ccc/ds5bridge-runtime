@@ -129,7 +129,10 @@ neutral `0%`. Rumble changes only the two motor bytes. Trigger adjustment
 changes only documented strength fields in recognised official feedback,
 weapon and vibration modes; unknown or malformed modes remain byte-exact.
 HD-haptics intensity is a separate PCM gain and never changes set-state bytes.
-Controller speaker gain remains an independent automatic-zero override.
+The controller's raw speaker preamp remains an independent automatic-zero
+override. User-facing signed speaker gain is applied in the audio engine and is
+therefore expressed in real dB rather than exposing the undocumented 3-bit
+hardware value as though it were a volume scale.
 
 ## CRC
 

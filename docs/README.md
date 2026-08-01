@@ -6,7 +6,7 @@
 | --- | --- |
 | [Architecture](ARCHITECTURE.md) | Crate, process, data-path and ownership boundaries |
 | [Features](FEATURES.md) | Implemented runtime capabilities and exclusions |
-| [Control API](CONTROL_API.md) | Protocol 18 methods, events and errors |
+| [Control API](CONTROL_API.md) | Protocol 19 methods, events and errors |
 | [Kernel interface](KERNEL_INTERFACE.md) | Minimum kernel/runtime contract |
 | [Downstream integration](DOWNSTREAM_INTEGRATION.md) | How a system-specific product composes the runtime |
 | [Development](DEVELOPMENT.md) | Build, test and contribution rules |

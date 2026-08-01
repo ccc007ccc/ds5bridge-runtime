@@ -17,10 +17,11 @@ use ds5bridge_core::telemetry::{LinkQuality, Snapshot};
 /// be able to recognise a runtime it cannot talk to rather than rendering a
 /// panel full of blanks.
 ///
+/// 19: added the signed master speaker trim used by ordinary user interfaces.
 /// 18: dropped `Status.system`. The runtime no longer owns kernel-module
 /// delivery or system integration, so the lifecycle block a downstream product
 /// used to read here is gone; downstream now supervises that itself.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 // Keep the public method names in one small table. The server uses the
 // constants below for dispatch and downstream contract tests compare this
@@ -241,6 +242,7 @@ pub struct AudioStatus {
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct AudioTrimStatus {
+    pub speaker_mb: i16,
     pub speaker_left_mb: i16,
     pub speaker_right_mb: i16,
     pub haptics_left_mb: i16,
@@ -254,6 +256,7 @@ pub struct AudioTrimStatus {
 impl From<AudioTrim> for AudioTrimStatus {
     fn from(trim: AudioTrim) -> Self {
         Self {
+            speaker_mb: trim.speaker_mb,
             speaker_left_mb: trim.speaker_left_mb,
             speaker_right_mb: trim.speaker_right_mb,
             haptics_left_mb: trim.haptics_left_mb,
@@ -491,6 +494,7 @@ mod tests {
         assert_eq!(controller.rumble_intensity_adjustment, 25);
         assert_eq!(controller.haptics_intensity_adjustment, 15);
         assert_eq!(controller.trigger_intensity_adjustment, -30);
+        assert_eq!(status.trim.speaker_mb, 0);
         assert_eq!(status.trim.speaker_left_mb, 0);
         assert_eq!(status.trim.min_mb, crate::MIN_TRIM_MILLIBELS);
         assert_eq!(status.trim.max_mb, crate::MAX_TRIM_MILLIBELS);

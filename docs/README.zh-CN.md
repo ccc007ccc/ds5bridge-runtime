@@ -6,7 +6,7 @@
 | --- | --- |
 | [架构](ARCHITECTURE.zh-CN.md) | Crate、进程、数据通路和所有权边界 |
 | [功能](FEATURES.zh-CN.md) | 已实现 runtime 功能与排除项 |
-| [控制 API](CONTROL_API.md) | 协议 18 的方法、事件和错误 |
+| [控制 API](CONTROL_API.md) | 协议 19 的方法、事件和错误 |
 | [内核接口](KERNEL_INTERFACE.md) | 最小内核/runtime 合同 |
 | [下游接入](DOWNSTREAM_INTEGRATION.zh-CN.md) | 系统定制产品如何组合 runtime |
 | [开发](DEVELOPMENT.zh-CN.md) | 构建、测试和贡献规则 |

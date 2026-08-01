@@ -18,6 +18,8 @@ pub const TRIM_STEP_MILLIBELS: i16 = 50;
 /// round-tripping through JSON floats and slowly drifting away from unity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AudioTrim {
+    /// Master speaker gain, applied before the optional per-channel trims.
+    pub speaker_mb: i16,
     pub speaker_left_mb: i16,
     pub speaker_right_mb: i16,
     pub haptics_left_mb: i16,
@@ -27,6 +29,7 @@ pub struct AudioTrim {
 
 impl AudioTrim {
     pub const UNITY: Self = Self {
+        speaker_mb: 0,
         speaker_left_mb: 0,
         speaker_right_mb: 0,
         haptics_left_mb: 0,
@@ -38,6 +41,7 @@ impl AudioTrim {
     /// range. Audio sample processing never has to branch on validity.
     pub fn clamped(self) -> Self {
         Self {
+            speaker_mb: clamp(self.speaker_mb),
             speaker_left_mb: clamp(self.speaker_left_mb),
             speaker_right_mb: clamp(self.speaker_right_mb),
             haptics_left_mb: clamp(self.haptics_left_mb),
@@ -120,8 +124,12 @@ impl ChannelGains {
     pub(crate) fn new(trim: AudioTrim, haptics_gain_percent: u16) -> Self {
         let trim = trim.clamped();
         Self {
-            speaker_left: FixedGain::from_millibels(trim.speaker_left_mb),
-            speaker_right: FixedGain::from_millibels(trim.speaker_right_mb),
+            speaker_left: FixedGain::from_millibels(
+                trim.speaker_mb.saturating_add(trim.speaker_left_mb),
+            ),
+            speaker_right: FixedGain::from_millibels(
+                trim.speaker_mb.saturating_add(trim.speaker_right_mb),
+            ),
             haptics_left: FixedGain::from_millibels(trim.haptics_left_mb)
                 .scaled_percent(haptics_gain_percent),
             haptics_right: FixedGain::from_millibels(trim.haptics_right_mb)
@@ -191,6 +199,7 @@ mod tests {
     #[test]
     fn trims_are_independent_and_clamped() {
         let gains: ChannelGains = AudioTrim {
+            speaker_mb: 0,
             speaker_left_mb: MAX_TRIM_MILLIBELS + 1,
             speaker_right_mb: MIN_TRIM_MILLIBELS - 1,
             haptics_left_mb: 0,
@@ -202,6 +211,19 @@ mod tests {
         assert!(gains.speaker_right(1_000) < 1_000);
         assert_eq!(gains.haptics_left(1_000), 1_000);
         assert_eq!(gains.microphone(-1_000), -1_000);
+    }
+
+    #[test]
+    fn speaker_master_gain_is_applied_to_both_channels() {
+        let gains: ChannelGains = AudioTrim {
+            speaker_mb: -600,
+            ..AudioTrim::UNITY
+        }
+        .into();
+        assert!((499..=502).contains(&gains.speaker_left(1_000)));
+        assert!((499..=502).contains(&gains.speaker_right(1_000)));
+        assert_eq!(gains.haptics_left(1_000), 1_000);
+        assert_eq!(gains.microphone(1_000), 1_000);
     }
 
     #[test]

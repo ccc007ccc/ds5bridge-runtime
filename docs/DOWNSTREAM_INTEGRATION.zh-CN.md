@@ -23,7 +23,7 @@
      --control-uid 1000
    ```
 
-6. UI/CLI 连接 `control.sock`，检查协议版本 18，直接渲染 `status`/`telemetry`，
+6. UI/CLI 连接 `control.sock`，检查协议版本 19，直接渲染 `status`/`telemetry`，
    不要再维护第二套状态机。
 
 手柄断开后 runtime 会自动重试，除非被显式停止或因所有权安全清理失败进入

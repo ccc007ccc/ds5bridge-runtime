@@ -42,6 +42,7 @@ const fn legacy_settings_version() -> u32 {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PersistedTrim {
+    pub speaker_mb: i16,
     pub speaker_left_mb: i16,
     pub speaker_right_mb: i16,
     pub haptics_left_mb: i16,
@@ -75,6 +76,7 @@ impl Default for PersistedSettings {
 impl From<AudioTrim> for PersistedTrim {
     fn from(value: AudioTrim) -> Self {
         Self {
+            speaker_mb: value.speaker_mb,
             speaker_left_mb: value.speaker_left_mb,
             speaker_right_mb: value.speaker_right_mb,
             haptics_left_mb: value.haptics_left_mb,
@@ -87,6 +89,7 @@ impl From<AudioTrim> for PersistedTrim {
 impl From<PersistedTrim> for AudioTrim {
     fn from(value: PersistedTrim) -> Self {
         Self {
+            speaker_mb: value.speaker_mb,
             speaker_left_mb: value.speaker_left_mb,
             speaker_right_mb: value.speaker_right_mb,
             haptics_left_mb: value.haptics_left_mb,
@@ -139,6 +142,7 @@ impl PersistedSettings {
             .parse::<MicrophoneSource>()
             .map_err(|_| format!("invalid microphone_source {}", self.microphone_source))?;
         let trim_values = [
+            self.trim.speaker_mb,
             self.trim.speaker_left_mb,
             self.trim.speaker_right_mb,
             self.trim.haptics_left_mb,
@@ -321,6 +325,11 @@ mod tests {
         supervisor.set_idle_disconnect_minutes(17);
         supervisor.set_audio_buffer(123);
         supervisor.set_audio_interval(20_500);
+        supervisor.set_audio_trim(AudioTrim {
+            speaker_mb: -450,
+            microphone_mb: 300,
+            ..AudioTrim::UNITY
+        });
 
         let captured = PersistedSettings::capture(&supervisor);
         let restored = Supervisor::new(Arc::new(ds5bridge_core::telemetry::Metrics::new()));
@@ -389,6 +398,7 @@ mod tests {
             buffer_len: 123,
             interval_us: 20_500,
             trim: PersistedTrim {
+                speaker_mb: -600,
                 speaker_left_mb: 300,
                 microphone_mb: -600,
                 ..PersistedTrim::default()

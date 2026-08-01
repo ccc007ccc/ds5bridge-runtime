@@ -25,7 +25,7 @@ plugin, a service wrapper, or another supervisor.
      --control-uid 1000
    ```
 
-6. Connect the UI/CLI to `control.sock`, check protocol version 18, and render
+6. Connect the UI/CLI to `control.sock`, check protocol version 19, and render
    `status`/`telemetry` rather than maintaining a second state machine.
 
 The runtime retries a disconnected controller automatically unless it is

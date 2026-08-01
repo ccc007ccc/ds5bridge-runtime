@@ -1,7 +1,7 @@
 {
   "contract": "ds5bridge.control-api",
   "version": 1,
-  "protocol_version": 18,
+  "protocol_version": 19,
   "transport": {
     "type": "unix_stream",
     "encoding": "newline_delimited_json",
@@ -18,7 +18,7 @@
   },
   "response": {
     "fields": {
-      "version": 18,
+      "version": 19,
       "id": "unsigned integer",
       "result": "present on success",
       "error": "present on failure"
@@ -37,7 +37,7 @@
     {"name": "controller.idle_disconnect", "params": {"minutes": "0..60"}, "result": "Status"},
     {"name": "audio.buffer", "params": {"len": "16..255?"}, "result": {"len": "integer"}},
     {"name": "audio.pace", "params": {"interval_us": "15000..30000?"}, "result": {"interval_us": "integer"}},
-    {"name": "audio.trim", "params": {"reset": "boolean?", "speaker_left_mb": "integer?", "speaker_right_mb": "integer?", "haptics_left_mb": "integer?", "haptics_right_mb": "integer?", "microphone_mb": "integer?"}, "result": "Status"},
+    {"name": "audio.trim", "params": {"reset": "boolean?", "speaker_mb": "integer?", "speaker_left_mb": "integer?", "speaker_right_mb": "integer?", "haptics_left_mb": "integer?", "haptics_right_mb": "integer?", "microphone_mb": "integer?"}, "result": "Status"},
     {"name": "audio.test", "params": {"tone": "boolean?", "tone_ms": "0..30000?", "rumble": "boolean?", "rumble_ms": "0..30000?", "strength": "0..255?"}, "result": "test durations"},
     {"name": "subscribe", "params": {"hz": "1..60?"}, "result": {"hz": "integer", "capped": "boolean", "max_hz": 60}},
     {"name": "unsubscribe", "params": {}, "result": {"hz": 0}},

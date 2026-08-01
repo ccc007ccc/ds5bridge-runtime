@@ -749,6 +749,7 @@ fn handle(line: &str, supervisor: &Arc<Supervisor>, subscription: &AtomicU32) ->
                     None => invalid = Some(key),
                 }
             };
+            read("speaker_mb", &mut trim.speaker_mb);
             read("speaker_left_mb", &mut trim.speaker_left_mb);
             read("speaker_right_mb", &mut trim.speaker_right_mb);
             read("haptics_left_mb", &mut trim.haptics_left_mb);
@@ -1359,12 +1360,13 @@ mod tests {
         let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
         (&stream)
             .write_all(
-                b"{\"id\":31,\"method\":\"audio.trim\",\"params\":{\"speaker_left_mb\":300,\"haptics_right_mb\":9999}}\n",
+                b"{\"id\":31,\"method\":\"audio.trim\",\"params\":{\"speaker_mb\":-600,\"speaker_left_mb\":300,\"haptics_right_mb\":9999}}\n",
             )
             .unwrap();
         let response = read_until(&mut reader, |value| value["id"] == 31);
         assert!(response["result"].is_object());
         let trim = harness.supervisor.audio_trim();
+        assert_eq!(trim.speaker_mb, -600);
         assert_eq!(trim.speaker_left_mb, 300);
         assert_eq!(trim.haptics_right_mb, crate::MAX_TRIM_MILLIBELS);
         assert_eq!(

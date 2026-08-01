@@ -18,7 +18,7 @@ one of `result` or `error`. Events contain `version`, `event` and `data`, but no
 
 ```json
 {"id":1,"method":"status","params":{}}
-{"version":18,"id":1,"result":{"state":"no_controller"}}
+{"version":19,"id":1,"result":{"state":"no_controller"}}
 ```
 
 Clients must reject a version they do not understand. The runtime never
@@ -32,11 +32,11 @@ accepts shell fragments, paths or commands through this socket.
 | `settings.reset` | `scope`: `input` or `audio` | Full `Status` |
 | `input.poll` | `mode`: `250`, `500`, `realtime` | Full `Status` |
 | `audio.set` | Optional route, haptics/mic booleans and microphone source | Full `Status` |
-| `controller.tuning` | Optional speaker gain and three signed adjustments | Full `Status` |
+| `controller.tuning` | Optional raw speaker preamp override and three signed adjustments | Full `Status` |
 | `controller.idle_disconnect` | `minutes` 0–60 | Full `Status` |
 | `audio.buffer` | Optional `len` 16–255 | `{ "len": n }` |
 | `audio.pace` | Optional `interval_us` 15000–30000 | `{ "interval_us": n }` |
-| `audio.trim` | Optional integer millibel fields or `reset` | Full `Status` |
+| `audio.trim` | Optional master/per-channel integer millibel fields or `reset` | Full `Status` |
 | `audio.test` | Optional bounded tone/rumble durations and strength | Test durations |
 | `subscribe` | Optional `hz` 1–60 | Applied rate and cap information |
 | `unsubscribe` | none | `{ "hz": 0 }` |
@@ -74,7 +74,7 @@ The four status states are:
 | Code | Meaning |
 | --- | --- |
 | `bad_request` | Invalid JSON shape, parameter type or range |
-| `unknown_method` | Method is not in protocol 18 |
+| `unknown_method` | Method is not in protocol 19 |
 | `no_controller` | No matching hooked controller |
 | `not_bridged` | An operation needs an active native session |
 | `busy` | A start/stop transition is already in progress |

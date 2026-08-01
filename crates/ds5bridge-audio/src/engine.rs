@@ -1047,6 +1047,7 @@ mod tests {
             }
         }
         let gains: ChannelGains = AudioTrim {
+            speaker_mb: 0,
             speaker_left_mb: 600,
             speaker_right_mb: 0,
             haptics_left_mb: 0,

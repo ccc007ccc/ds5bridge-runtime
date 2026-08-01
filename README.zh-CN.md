@@ -58,7 +58,7 @@ logind、`sudo` 或环境变量猜桌面用户。`--no-auto`、`--mic`、`--no-m
 
 - [`features.v1.json`](contracts/features.v1.json)：真实已实现功能，并明确本仓库
   不负责的部分。
-- [`control-api.v1.json`](contracts/control-api.v1.json)：协议 18、方法、事件和
+- [`control-api.v1.json`](contracts/control-api.v1.json)：协议 19、方法、事件和
   稳定错误类别。
 - [`kernel-requirements.v1.json`](contracts/kernel-requirements.v1.json)：最小内核
   对象和下游前置条件。

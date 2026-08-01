@@ -64,7 +64,7 @@ Machine-readable contracts live in [`contracts/`](contracts/):
 
 - [`features.v1.json`](contracts/features.v1.json) lists implemented runtime
   capabilities and explicitly states what is outside this repository.
-- [`control-api.v1.json`](contracts/control-api.v1.json) describes protocol 18,
+- [`control-api.v1.json`](contracts/control-api.v1.json) describes protocol 19,
   methods, events and stable error classes.
 - [`kernel-requirements.v1.json`](contracts/kernel-requirements.v1.json) states
   the minimum kernel objects and downstream preconditions.

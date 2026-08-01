@@ -31,10 +31,11 @@ machine-readable source is
 - Enable or disable the haptic audio channels independently.
 - Permit microphone streaming and choose `auto`, `builtin`, `headset` or `off`
   as the controller microphone source.
-- Tune controller speaker hardware gain from 0 to 7.
+- Apply a signed master speaker gain from -24 dB to +12 dB; the raw controller
+  preamp override remains a low-level automatic-zero control.
 - Tune the bounded controller audio queue from 16 to 255 reports and the send
   interval from 15,000 to 30,000 microseconds.
-- Apply bridge-owned speaker-left, speaker-right, haptics-left,
+- Apply bridge-owned speaker master, speaker-left, speaker-right, haptics-left,
   haptics-right and microphone calibration from -24 dB to +12 dB in 0.5 dB
   steps. All-zero is exact unity.
 - Run a bounded audible tone and optional rumble self-test while bridged.
