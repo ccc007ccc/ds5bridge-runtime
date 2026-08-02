@@ -207,16 +207,50 @@ fn stop_transmitter(outbox: &SyncSender<Message>, transmitter_waker: &Doorbell) 
     transmitter_waker.wake();
 }
 
-/// Whole report pairs needed to cover the requested wall-clock duration.
-///
-/// Each encoded frame consumes a 512-sample host epoch, and one Bluetooth
-/// audio report carries two frames. Rounding by reports keeps the final half
-/// pair from being left pending in the engine.
-fn tone_frames(millis: u32) -> u32 {
-    let sample_frames = u64::from(millis) * codec::SAMPLE_RATE as u64;
-    let sample_frames_per_report = 1_000 * engine::EPOCH_FRAMES as u64 * 2;
-    let reports = sample_frames.div_ceil(sample_frames_per_report);
-    (reports * 2) as u32
+/// Which isolated audio path the built-in looping test exercises.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum AudioTestMode {
+    #[default]
+    Off = 0,
+    Speaker = 1,
+    Haptics = 2,
+}
+
+impl AudioTestMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Speaker => "speaker",
+            Self::Haptics => "haptics",
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Off),
+            1 => Some(Self::Speaker),
+            2 => Some(Self::Haptics),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for AudioTestMode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "stop" => Ok(Self::Off),
+            "speaker" => Ok(Self::Speaker),
+            "haptics" => Ok(Self::Haptics),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -516,20 +550,9 @@ impl Audio {
         self.command(Command::Trim(trim));
     }
 
-    /// Play a self-test tone for `millis`, generated inside the daemon.
-    pub fn play_test_tone(&self, millis: u32) {
-        self.command(Command::Tone {
-            frames: tone_frames(millis),
-        });
-    }
-
-    /// Drive the motors for `millis`, so the player can feel the path.
-    pub fn rumble_test(&self, millis: u32, strength: u8) {
-        send_transmitter(
-            &self.outbox,
-            &self.transmitter_waker,
-            Message::RumbleTest { millis, strength },
-        );
+    /// Start, switch or stop the looping isolated audio-path test.
+    pub fn set_test_mode(&self, mode: AudioTestMode) {
+        self.command(Command::Test(mode));
     }
 
     /// How much the controller is asked to buffer. Takes effect on the next
@@ -687,18 +710,8 @@ impl AudioHandle {
         self.command(Command::Trim(trim));
     }
 
-    pub fn play_test_tone(&self, millis: u32) {
-        self.command(Command::Tone {
-            frames: tone_frames(millis),
-        });
-    }
-
-    pub fn rumble_test(&self, millis: u32, strength: u8) {
-        send_transmitter(
-            &self.outbox,
-            &self.transmitter_waker,
-            Message::RumbleTest { millis, strength },
-        );
+    pub fn set_test_mode(&self, mode: AudioTestMode) {
+        self.command(Command::Test(mode));
     }
 
     pub fn set_buffer_len(&self, len: u8) {
@@ -742,16 +755,7 @@ mod tests {
 
     use ds5bridge_linux_io::transport::{Doorbell, Message};
 
-    use super::{
-        tone_frames, AudioHandle, AudioOutputRoute, Command, TRANSMITTER_CONTROL_CAPACITY,
-    };
-
-    #[test]
-    fn a_sixty_second_tone_is_not_capped_or_left_as_a_half_pair() {
-        assert_eq!(tone_frames(0), 0);
-        assert_eq!(tone_frames(60_000), 5_626);
-        assert_eq!(tone_frames(60_000) % 2, 0);
-    }
+    use super::{AudioHandle, AudioOutputRoute, Command, TRANSMITTER_CONTROL_CAPACITY};
 
     #[test]
     fn controller_control_inbox_has_a_hard_memory_bound() {

@@ -74,6 +74,11 @@ bounded and stale audio is discarded before interactive state.
 
 The USB audio surface is S16LE 48 kHz: four playback channels (speaker left,
 speaker right, haptics left, haptics right) and two microphone capture channels.
+For the built-in mono speaker, the standard DualSense UCM routes its logical
+channel to raw playback channel 1 (`Channel0 1`). The runtime selects that
+channel without averaging it with silent channel 0, then duplicates it only as
+input to the fixed stereo Opus encoder. A connected headset retains channels 0
+and 1 as true stereo.
 ALSA playback/capture, speaker Opus encoding, microphone Opus decoding and the
 controller transmitter execute independently. Each codec state belongs to one
 worker. PCM and microphone frames use fixed-capacity SPSC rings; encoded speaker

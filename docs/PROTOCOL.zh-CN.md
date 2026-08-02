@@ -102,7 +102,7 @@ set-state body；项目只使用 audio-status variant。
 这里没有 set-state。`547 + 1` HIDP + `4` L2CAP 正好是 552 字节 3-DH3
 payload 上限，多一个字节就会进入更长的 baseband packet。
 
-协议库在调用方传零时使用实测固件 fallback 48；产品当前传入可调值并默认 96，
+协议库在调用方传零时使用实测固件 fallback 48；产品当前传入可调值并默认 48，
 所以正常 wire report 使用显式运行值。
 
 ## Set-state 合并

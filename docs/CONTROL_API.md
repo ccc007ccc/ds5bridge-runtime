@@ -18,7 +18,7 @@ one of `result` or `error`. Events contain `version`, `event` and `data`, but no
 
 ```json
 {"id":1,"method":"status","params":{}}
-{"version":19,"id":1,"result":{"state":"no_controller"}}
+{"version":20,"id":1,"result":{"state":"no_controller"}}
 ```
 
 Clients must reject a version they do not understand. The runtime never
@@ -37,7 +37,7 @@ accepts shell fragments, paths or commands through this socket.
 | `audio.buffer` | Optional `len` 16–255 | `{ "len": n }` |
 | `audio.pace` | Optional `interval_us` 15000–30000 | `{ "interval_us": n }` |
 | `audio.trim` | Optional master/per-channel integer millibel fields or `reset` | Full `Status` |
-| `audio.test` | Optional bounded tone/rumble durations and strength | Test durations |
+| `audio.test` | `mode`: `speaker`, `haptics` or `stop` | Full `Status` |
 | `subscribe` | Optional `hz` 1–60 | Applied rate and cap information |
 | `unsubscribe` | none | `{ "hz": 0 }` |
 | `bridge.start` | none | Full `Status` |
@@ -63,9 +63,16 @@ The four status states are:
   suspended.
 
 `status` contains settings and, when known, the hidraw path and real/virtual
-  MAC addresses. `telemetry` contains link quality, report rate, gap and bridge
-  latency percentiles, stalls, report/error counters and audio/microphone
-  counters.
+  MAC addresses. `audio.test_mode` is `off`, `speaker` or `haptics`; it is
+  session-only and never persisted. `telemetry.rate_hz` is the arrival rate of
+  fresh Bluetooth input reports successfully forwarded to virtual USB, while
+  `input.poll_mode` controls how virtual USB answers host polls. Fixed poll
+  modes repeat the newest state and therefore do not cap `rate_hz`.
+
+`telemetry.stalls_per_second` counts successfully forwarded input intervals
+longer than 10 ms in the latest one-second window. It can be zero, but includes
+Bluetooth arrival gaps and virtual-USB delivery waits; bridge latency
+percentiles isolate processing time inside the runtime.
 
 ## Errors
 
@@ -74,7 +81,7 @@ The four status states are:
 | Code | Meaning |
 | --- | --- |
 | `bad_request` | Invalid JSON shape, parameter type or range |
-| `unknown_method` | Method is not in protocol 19 |
+| `unknown_method` | Method is not in protocol 20 |
 | `no_controller` | No matching hooked controller |
 | `not_bridged` | An operation needs an active native session |
 | `busy` | A start/stop transition is already in progress |

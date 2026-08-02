@@ -25,8 +25,8 @@ use crate::codec::{self, MicDecoder, SpeakerEncoder, FRAME_SAMPLES};
 use crate::gain::ChannelGains;
 use crate::ring::{ByteRing, MicRing, Waker};
 use crate::{
-    AudioOutputRoute, AudioTrim, DEFAULT_HAPTICS_GAIN_PERCENT, MAX_HAPTICS_GAIN_PERCENT,
-    MIN_HAPTICS_GAIN_PERCENT,
+    AudioOutputRoute, AudioTestMode, AudioTrim, DEFAULT_HAPTICS_GAIN_PERCENT,
+    MAX_HAPTICS_GAIN_PERCENT, MIN_HAPTICS_GAIN_PERCENT,
 };
 
 /// The sink's frame layout: four channels of S16 at 48 kHz.
@@ -88,23 +88,102 @@ const HAPTICS_DECIMATION: usize = EPOCH_FRAMES / (HAPTICS_BLOCK_LEN / 2);
 /// moved to a large quantum — a 76% drop rate, and audible.
 const MAX_BACKLOG_FRAMES: usize = 24;
 
-/// One pair of self-test tone frames per this long.
-///
-/// Each report is built from two 512-frame host epochs: 21.333 ms at 48 kHz.
-/// `DS5_TONE_INTERVAL_US` remains an explicit diagnostic override.
-fn tone_interval() -> Duration {
-    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *INTERVAL.get_or_init(|| {
-        std::env::var("DS5_TONE_INTERVAL_US")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_micros)
-            // Two 512-frame epochs of host time, which is what one report
-            // carries and what the controller spends playing it.
-            .unwrap_or(Duration::from_micros(u64::from(
-                crate::DEFAULT_AUDIO_INTERVAL_US,
-            )))
-    })
+/// One pair of generated test frames per controller playback interval.
+fn test_interval() -> Duration {
+    Duration::from_micros(u64::from(crate::DEFAULT_AUDIO_INTERVAL_US))
+}
+
+const MELODY_QUARTER_SAMPLES: u32 = codec::SAMPLE_RATE * 3 / 10;
+const MELODY_GAP_SAMPLES: u32 = codec::SAMPLE_RATE / 50;
+const MELODY_ENVELOPE_SAMPLES: u32 = codec::SAMPLE_RATE / 200;
+
+/// "Twinkle, Twinkle, Little Star", followed by one beat of silence before
+/// looping. Durations are quarter-note units.
+const MELODY: &[(f32, u8)] = &[
+    (261.63, 1),
+    (261.63, 1),
+    (392.00, 1),
+    (392.00, 1),
+    (440.00, 1),
+    (440.00, 1),
+    (392.00, 2),
+    (349.23, 1),
+    (349.23, 1),
+    (329.63, 1),
+    (329.63, 1),
+    (293.66, 1),
+    (293.66, 1),
+    (261.63, 2),
+    (392.00, 1),
+    (392.00, 1),
+    (349.23, 1),
+    (349.23, 1),
+    (329.63, 1),
+    (329.63, 1),
+    (293.66, 2),
+    (392.00, 1),
+    (392.00, 1),
+    (349.23, 1),
+    (349.23, 1),
+    (329.63, 1),
+    (329.63, 1),
+    (293.66, 2),
+    (261.63, 1),
+    (261.63, 1),
+    (392.00, 1),
+    (392.00, 1),
+    (440.00, 1),
+    (440.00, 1),
+    (392.00, 2),
+    (349.23, 1),
+    (349.23, 1),
+    (329.63, 1),
+    (329.63, 1),
+    (293.66, 1),
+    (293.66, 1),
+    (261.63, 2),
+    (0.0, 1),
+];
+
+#[derive(Default)]
+struct Melody {
+    note: usize,
+    sample: u32,
+    phase: f32,
+}
+
+impl Melody {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn next(&mut self, amplitude: f32) -> i16 {
+        use std::f32::consts::TAU;
+
+        let (frequency, beats) = MELODY[self.note];
+        let duration = MELODY_QUARTER_SAMPLES * u32::from(beats);
+        let sounding = frequency > 0.0 && self.sample < duration.saturating_sub(MELODY_GAP_SAMPLES);
+        let envelope = if sounding {
+            let remaining = duration - MELODY_GAP_SAMPLES - self.sample;
+            let attack = (self.sample as f32 / MELODY_ENVELOPE_SAMPLES as f32).min(1.0);
+            let release = (remaining as f32 / MELODY_ENVELOPE_SAMPLES as f32).min(1.0);
+            attack.min(release)
+        } else {
+            0.0
+        };
+        let value = (self.phase.sin() * amplitude * envelope) as i16;
+        if sounding {
+            self.phase = (self.phase + TAU * frequency / codec::SAMPLE_RATE as f32) % TAU;
+        }
+
+        self.sample += 1;
+        if self.sample >= duration {
+            self.note = (self.note + 1) % MELODY.len();
+            self.sample = 0;
+            self.phase = 0.0;
+        }
+        value
+    }
 }
 
 /// State the input hot path shares with the audio pipeline, all lock-free.
@@ -178,13 +257,8 @@ pub enum Command {
     HostPlayback(bool),
     /// Replace the optional DS5Bridge calibration. All-zero is exact unity.
     Trim(AudioTrim),
-    /// Synthesise this many 10 ms frames of test tone and send them as if an
-    /// application had played them.
-    ///
-    /// Generated *here*, after USB playback capture. Everything from the
-    /// encoder to the radio is exercised while the host playback path is not,
-    /// making it a diagnostic as much as a convenience.
-    Tone { frames: u32 },
+    /// Exercise exactly one generated audio path, or stop the test.
+    Test(AudioTestMode),
 }
 
 /// Encodes application audio into frame pairs.
@@ -207,18 +281,11 @@ pub struct Engine {
     trim: AudioTrim,
     haptics_gain_percent: u16,
     gains: ChannelGains,
-    /// Frames of self-test tone still to synthesise, and the phase to
-    /// continue from.
-    ///
-    /// A tone has no producer to pace it. Application audio arrives through
-    /// ALSA at the rate it is played, but a synthesised tone would be
-    /// generated as fast as the loop can run — three seconds of it in a few
-    /// milliseconds, which overruns the transmitter's queue and is discarded
-    /// down to the last quarter second. Measured on the first attempt: 14
-    /// reports a second instead of 50. So the tone paces itself.
-    tone_frames: u32,
-    tone_phase: f32,
-    tone_due: Option<std::time::Instant>,
+    /// Generated tests have no ALSA producer to pace them, so the engine owns
+    /// both their musical position and their next report deadline.
+    test_mode: AudioTestMode,
+    melody: Melody,
+    test_due: Option<std::time::Instant>,
     /// The first frame of a pair, waiting for its partner.
     pending: Option<([u8; SPEAKER_OPUS_LEN], [u8; HAPTICS_BLOCK_LEN])>,
 
@@ -400,9 +467,9 @@ impl Engine {
             trim: AudioTrim::UNITY,
             haptics_gain_percent: DEFAULT_HAPTICS_GAIN_PERCENT,
             gains: ChannelGains::default(),
-            tone_frames: 0,
-            tone_phase: 0.0,
-            tone_due: None,
+            test_mode: AudioTestMode::Off,
+            melody: Melody::default(),
+            test_due: None,
             pending: None,
             debug: std::env::var_os("DS5_CODEC_DEBUG").map(|_| CodecDebug::default()),
         })
@@ -463,11 +530,7 @@ impl Engine {
                         }
                     }
                     Command::Trim(trim) => self.set_trim(trim),
-                    Command::Tone { frames } => {
-                        self.tone_frames = frames;
-                        self.tone_phase = 0.0;
-                        self.tone_due = Some(std::time::Instant::now());
-                    }
+                    Command::Test(mode) => self.set_test_mode(mode),
                 }
             }
             let worked = self.pump_speaker();
@@ -479,10 +542,10 @@ impl Engine {
             if !worked {
                 // Nothing to do. The wait is bounded so a stop is noticed; it
                 // is not a poll interval, and an idle engine wakes five times
-                // a second rather than five hundred. A running self-test tone
+                // a second rather than five hundred. A running generated test
                 // is the one thing this side paces itself, so it gets a wait
                 // short enough to keep its cadence.
-                let bound = match self.tone_due {
+                let bound = match self.test_due {
                     Some(due) => due.saturating_duration_since(std::time::Instant::now()),
                     None => Duration::from_millis(200),
                 };
@@ -493,10 +556,10 @@ impl Engine {
 
     /// Encode whatever PCM is waiting. Returns whether anything was done.
     pub fn pump_speaker(&mut self) -> bool {
-        // A self-test tone displaces application audio rather than mixing with
-        // it: the point is to hear the path, not the mixture.
-        if self.tone_frames > 0 {
-            return self.pump_tone();
+        // A generated test displaces application audio rather than mixing
+        // with it: the point is to isolate one path, not hear the mixture.
+        if self.test_mode != AudioTestMode::Off {
+            return self.pump_test();
         }
         if self.encoder.is_none() {
             return false;
@@ -505,7 +568,7 @@ impl Engine {
             self.drain_stale_pcm();
             return false;
         }
-        if !self.host_playback_active && self.tone_frames == 0 {
+        if !self.host_playback_active {
             self.drain_stale_pcm();
             return false;
         }
@@ -544,6 +607,9 @@ impl Engine {
                 output_headset.is_some(),
                 self.haptics_enabled,
             );
+            if output_headset == Some(false) {
+                route_builtin_speaker(&mut epoch);
+            }
 
             // 512 host frames become the 480 an Opus frame holds. Without
             // this the controller is fed 6.67% more audio than it plays.
@@ -583,30 +649,35 @@ impl Engine {
         worked
     }
 
-    /// Synthesise and send test-tone frames, two per pass so the cadence
-    /// matches the pairing the transmitter expects.
-    fn pump_tone(&mut self) -> bool {
+    fn set_test_mode(&mut self, mode: AudioTestMode) {
+        if self.test_mode == mode {
+            return;
+        }
+        self.test_mode = mode;
+        self.melody.reset();
+        self.test_due = (mode != AudioTestMode::Off).then(std::time::Instant::now);
+        // Stop must not leave already-generated reports sounding, and normal
+        // playback captured while a test ran is too old to resume afterward.
+        self.audio.clear();
+        self.drain_stale_pcm();
+    }
+
+    /// Generate two melody epochs per pass, matching the report pairing used
+    /// by application audio. The two modes deliberately bypass the ordinary
+    /// route toggles so each button can prove its physical path in isolation.
+    fn pump_test(&mut self) -> bool {
         // One pair per two host epochs, the same cadence as application audio.
         let now = std::time::Instant::now();
-        let due = *self.tone_due.get_or_insert(now);
+        let due = *self.test_due.get_or_insert(now);
         if now < due {
             return false;
         }
-        self.tone_due = Some(due + tone_interval());
+        self.test_due = Some(due + test_interval());
 
-        let output_headset = self.output_headset();
-        let headset = output_headset.unwrap_or(false);
-        let mut worked = false;
         for _ in 0..2 {
-            if self.tone_frames == 0 {
-                break;
-            }
-            self.tone_frames -= 1;
-            worked = true;
-
             let mut epoch = [0i16; EPOCH_FRAMES * 2];
             let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
-            self.synthesise(&mut epoch, &mut haptics);
+            self.synthesise_test(&mut epoch, &mut haptics);
             for pair in epoch.chunks_exact_mut(2) {
                 pair[0] = self.gains.speaker_left(pair[0]);
                 pair[1] = self.gains.speaker_right(pair[1]);
@@ -615,12 +686,6 @@ impl Engine {
                 pair[0] = self.gains.haptics_left_i8(pair[0] as i8) as u8;
                 pair[1] = self.gains.haptics_right_i8(pair[1] as i8) as u8;
             }
-            gate_output_channels(
-                &mut epoch,
-                &mut haptics,
-                output_headset.is_some(),
-                self.haptics_enabled,
-            );
             let mut stereo = [0i16; FRAME_SAMPLES * 2];
             resample_epoch(&epoch, &mut stereo);
             if let Some(debug) = self.debug.as_mut() {
@@ -631,7 +696,8 @@ impl Engine {
             let started = self.debug.is_some().then(std::time::Instant::now);
             let encoded = match self.encoder.as_mut() {
                 Some(encoder) => {
-                    let _ = encoder.set_stereo(headset);
+                    // The speaker test always targets the built-in mono path.
+                    let _ = encoder.set_stereo(false);
                     encoder.encode(&stereo, &mut opus)
                 }
                 None => return false,
@@ -646,12 +712,9 @@ impl Engine {
             if let Some(debug) = self.debug.as_mut() {
                 debug.inspect_encoded(&opus);
             }
-            self.emit(opus, haptics, headset);
+            self.emit(opus, haptics, false);
         }
-        if self.tone_frames == 0 {
-            self.tone_due = None;
-        }
-        worked
+        true
     }
 
     /// Frames leave in pairs: one `0x39` carries two of them, for the same
@@ -678,47 +741,34 @@ impl Engine {
         }
     }
 
-    /// One 10 ms frame of test tone: 440 Hz on the speaker pair at -12 dBFS,
-    /// 60 Hz on the haptic pair so the motors can be felt at the same time.
-    /// The phase carries across frames, so the tone has no seams of its own to
-    /// be mistaken for the fault being looked for.
-    fn synthesise(
+    /// One 512-frame epoch of the selected path. Both modes advance the same
+    /// melody at the same 48 kHz timeline; the haptics path samples it at the
+    /// controller's native 3 kHz block rate.
+    fn synthesise_test(
         &mut self,
         stereo: &mut [i16; EPOCH_FRAMES * 2],
         haptics: &mut [u8; HAPTICS_BLOCK_LEN],
     ) {
-        use std::f32::consts::TAU;
-        let step = TAU * 440.0 / codec::SAMPLE_RATE as f32;
-        // The speaker pair can be silenced to leave only haptics in the same
-        // report. SAxense proves that haptics alone, in a `0x32`, are smooth
-        // on this link; sending them alone in a `0x39` asks whether the fault
-        // is the report or the Opus content it carries.
-        let amplitude = if std::env::var_os("DS5_TONE_SILENT_SPEAKER").is_some() {
-            0.0
-        } else {
-            8_000.0
-        };
         for index in 0..EPOCH_FRAMES {
-            let value = (self.tone_phase.sin() * amplitude) as i16;
-            stereo[index * 2] = value;
-            stereo[index * 2 + 1] = value;
-            self.tone_phase = (self.tone_phase + step) % TAU;
-        }
-        // The haptic pair is silenced when asked, because "the audio stutters"
-        // may be the voice coils rather than the speaker: they are driven from
-        // the same report. Two different faults would sound alike through a
-        // hand, so the diagnostic must be able to isolate either path.
-        if std::env::var_os("DS5_TONE_NO_HAPTICS").is_some() {
-            return;
-        }
-        // A continuous 60 Hz, phase-carried across frames, so the actuators get
-        // the same kind of signal SAxense feeds them and any chopping is the
-        // transport's rather than the waveform's.
-        for pair in 0..HAPTICS_BLOCK_LEN / 2 {
-            let t = self.tone_phase / TAU + pair as f32 / (HAPTICS_BLOCK_LEN / 2) as f32;
-            let value = ((t * TAU * 0.6).sin() * 70.0) as i8;
-            haptics[pair * 2] = value as u8;
-            haptics[pair * 2 + 1] = value as u8;
+            let amplitude = match self.test_mode {
+                AudioTestMode::Speaker => 8_000.0,
+                AudioTestMode::Haptics => 18_000.0,
+                AudioTestMode::Off => 0.0,
+            };
+            let value = self.melody.next(amplitude);
+            match self.test_mode {
+                AudioTestMode::Speaker => {
+                    stereo[index * 2] = value;
+                    stereo[index * 2 + 1] = value;
+                }
+                AudioTestMode::Haptics if index % HAPTICS_DECIMATION == 0 => {
+                    let pair = index / HAPTICS_DECIMATION * 2;
+                    let value = haptic_i8(value) as u8;
+                    haptics[pair] = value;
+                    haptics[pair + 1] = value;
+                }
+                AudioTestMode::Haptics | AudioTestMode::Off => {}
+            }
         }
     }
 
@@ -971,6 +1021,20 @@ fn gate_output_channels(
     }
 }
 
+/// Match the native DualSense UCM route for the built-in mono speaker.
+///
+/// Linux maps the mono stream to raw playback channel 1 (`Channel0 1`) and
+/// leaves channel 0 silent. Letting a stereo Opus encoder force those two
+/// channels to mono averages signal with silence and loses 6.02 dB. Duplicating
+/// the controller's actual speaker channel preserves its amplitude without
+/// applying gain. Headset playback never passes through this function.
+fn route_builtin_speaker(stereo: &mut [i16]) {
+    debug_assert_eq!(stereo.len() % 2, 0);
+    for frame in stereo.chunks_exact_mut(2) {
+        frame[0] = frame[1];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,6 +1229,19 @@ mod tests {
     }
 
     #[test]
+    fn builtin_speaker_selects_the_native_mono_channel_without_attenuation() {
+        let mut stereo = [0i16; EPOCH_FRAMES * 2];
+        for frame in stereo.chunks_exact_mut(2) {
+            frame[0] = 12_000;
+            frame[1] = 4_000;
+        }
+
+        route_builtin_speaker(&mut stereo);
+
+        assert!(stereo.chunks_exact(2).all(|frame| frame == [4_000, 4_000]));
+    }
+
+    #[test]
     fn an_epoch_of_host_audio_becomes_one_opus_frame() {
         // 512 host frames in, 480 samples out — the conversion both reference
         // implementations perform and this project removed. Getting the count
@@ -1289,6 +1366,60 @@ mod tests {
             mic_pcm.pop(&mut scratch),
             "a frame that will not decode must still yield audio"
         );
+    }
+
+    #[test]
+    fn speaker_and_haptics_tests_are_isolated() {
+        let (mut engine, _, _, _, _) = engine();
+        let mut speaker = [0i16; EPOCH_FRAMES * 2];
+        let mut haptics = [0u8; HAPTICS_BLOCK_LEN];
+
+        engine.set_test_mode(AudioTestMode::Speaker);
+        engine.synthesise_test(&mut speaker, &mut haptics);
+        assert!(speaker.iter().any(|sample| *sample != 0));
+        assert!(haptics.iter().all(|sample| *sample == 0));
+
+        speaker.fill(0);
+        haptics.fill(0);
+        engine.set_test_mode(AudioTestMode::Haptics);
+        engine.synthesise_test(&mut speaker, &mut haptics);
+        assert!(speaker.iter().all(|sample| *sample == 0));
+        assert!(haptics.iter().any(|sample| *sample != 0));
+    }
+
+    #[test]
+    fn little_star_returns_to_its_first_note() {
+        let mut melody = Melody::default();
+        let loop_samples = MELODY
+            .iter()
+            .map(|(_, beats)| MELODY_QUARTER_SAMPLES * u32::from(*beats))
+            .sum::<u32>();
+        for _ in 0..loop_samples {
+            melody.next(8_000.0);
+        }
+        assert_eq!(melody.note, 0);
+        assert_eq!(melody.sample, 0);
+        assert_eq!(melody.phase, 0.0);
+    }
+
+    #[test]
+    fn stopping_a_test_discards_generated_and_stale_audio() {
+        let (mut engine, outbox, _, speaker, _) = engine();
+        engine.set_test_mode(AudioTestMode::Speaker);
+        engine.pending = Some(([0x11; SPEAKER_OPUS_LEN], [0x22; HAPTICS_BLOCK_LEN]));
+        assert!(speaker.push(&tone_frame()));
+        outbox.push_latest(AudioPair {
+            opus: [[0x33; SPEAKER_OPUS_LEN]; 2],
+            haptics: [[0x44; HAPTICS_BLOCK_LEN]; 2],
+            headset: false,
+        });
+
+        engine.set_test_mode(AudioTestMode::Off);
+
+        assert!(engine.pending.is_none());
+        assert_eq!(speaker.len(), 0);
+        assert!(outbox.is_empty());
+        assert!(!engine.pump_speaker());
     }
 
     #[test]

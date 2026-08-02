@@ -31,6 +31,8 @@ machine-readable source is
 - Enable or disable the haptic audio channels independently.
 - Permit microphone streaming and choose `auto`, `builtin`, `headset` or `off`
   as the controller microphone source.
+- New and reset configurations permit the microphone and use a 48-report audio
+  buffer by default; persisted user choices are retained across upgrades.
 - Apply a signed master speaker gain from -24 dB to +12 dB; the raw controller
   preamp override remains a low-level automatic-zero control.
 - Tune the bounded controller audio queue from 16 to 255 reports and the send
@@ -38,7 +40,8 @@ machine-readable source is
 - Apply bridge-owned speaker master, speaker-left, speaker-right, haptics-left,
   haptics-right and microphone calibration from -24 dB to +12 dB in 0.5 dB
   steps. All-zero is exact unity.
-- Run a bounded audible tone and optional rumble self-test while bridged.
+- Loop a generated "Twinkle, Twinkle, Little Star" melody through either the
+  built-in speaker or HD-haptics audio path until explicitly stopped.
 
 ## State and Diagnostics
 

@@ -130,25 +130,12 @@ const TARGET_QUEUE: usize = 3;
 /// by the producer burst rather than added by the steady-state pacing.
 const MAX_QUEUE: usize = 12;
 
-/// How much the controller is asked to buffer, by default.
+/// How many reports the controller is asked to buffer by default.
 ///
-/// The firmware ships 48 and this project copied it, which was the usual
-/// mistake in a new place: the firmware is a USB dongle whose radio carries
-/// nothing but this link, while here the same link also carries ~650 input
-/// reports a second — enabling audio measurably costs 190 Hz of them. A depth
-/// sized for an uncontended link is not a depth for a contended one.
-///
-/// Established by listening, which is the only instrument that applies: with
-/// a continuous tone and everything else held fixed, 48 stuttered, 96 was
-/// better, 160 better again. Every counter on our side read identically at
-/// all three, so nothing but an ear could have found it.
-///
-/// 96 rather than 160 because depth is latency, and the listener judged 160
-/// too much of it. This is the knob with no correct setting — it trades a
-/// dropout the player hears against a delay the player feels — so it is a
-/// default, not a constant: `DS5_AUDIO_BUFFER_LEN` overrides it and it is
-/// what the interface exposes as the audio buffer control.
-pub const DEFAULT_AUDIO_BUFFER_LEN: u8 = 96;
+/// This is deliberately a user-visible default rather than a hidden tuning
+/// constant: lower values reduce latency and leave less tolerance for radio or
+/// scheduler jitter. Forty-eight matches the controller firmware baseline.
+pub const DEFAULT_AUDIO_BUFFER_LEN: u8 = 48;
 pub const MIN_AUDIO_BUFFER_LEN: u8 = 16;
 pub const MAX_AUDIO_BUFFER_LEN: u8 = u8::MAX;
 
@@ -206,6 +193,14 @@ impl AudioQueue {
         };
         pairs.push_back(pair);
         evicted
+    }
+
+    /// Drop reports that have not yet reached the controller.
+    pub fn clear(&self) {
+        self.pairs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub fn pop(&self) -> Option<AudioPair> {
@@ -339,12 +334,6 @@ pub enum Message {
     /// find a good value restarted the daemon between each candidate, and the
     /// gaps between the samples were louder than the difference being tested.
     SetBufferLen(u8),
-    /// Drive the motors for a fixed time, so the player can feel whether the
-    /// path works without needing a game that uses it.
-    RumbleTest {
-        millis: u32,
-        strength: u8,
-    },
     Stop,
 }
 
@@ -400,21 +389,14 @@ pub struct Transmitter<S: ReportSink> {
 
     /// How much the controller is told to buffer, in its own units.
     ///
-    /// The firmware ships 48 and we copied it, but the firmware is a USB
-    /// dongle with a radio of its own; here the same link is also carrying
-    /// ~650 input reports a second, and enabling audio measurably costs 190 Hz
-    /// of that. A buffer sized for an uncontended link may not survive a
-    /// contended one.
+    /// Forty-eight is the firmware baseline. The control plane can change it
+    /// live when a particular radio environment needs a different tradeoff.
     audio_buffer_len: u8,
 
     /// The gap between audio reports. `AUDIO_INTERVAL` unless told otherwise.
     audio_interval: Duration,
     /// Whether `0x32` is refreshed unconditionally; see `Message::SetKeepalive`.
     keepalive: bool,
-
-    /// When a rumble self-test should stop. A test that outlived the daemon
-    /// asking for it would leave the motors running.
-    rumble_until: Option<Instant>,
 
     consecutive_write_failures: u32,
     transport_failed: bool,
@@ -489,7 +471,6 @@ impl<S: ReportSink> Transmitter<S> {
             mic_recovery_sent: false,
             audio_interval: AUDIO_INTERVAL,
             keepalive: false,
-            rumble_until: None,
             consecutive_write_failures: 0,
             transport_failed: false,
             audio_buffer_len: std::env::var("DS5_AUDIO_BUFFER_LEN")
@@ -689,16 +670,6 @@ impl<S: ReportSink> Transmitter<S> {
                     micros.clamp(MIN_AUDIO_INTERVAL_US, MAX_AUDIO_INTERVAL_US) as u64,
                 );
             }
-            Message::RumbleTest { millis, strength } => {
-                // Straight into the state block, because rumble *is* state.
-                self.state[output::FLAGS0] |=
-                    output::ENABLE_RUMBLE_EMULATION | output::USE_RUMBLE_NOT_HAPTICS;
-                self.state[output::RUMBLE_LEFT] = strength;
-                self.state[output::RUMBLE_RIGHT] = strength;
-                self.state_dirty = true;
-                self.rumble_until =
-                    Some(Instant::now() + Duration::from_millis(millis.min(5_000) as u64));
-            }
             Message::SetMic(active) => {
                 ds5bridge_core::diagnostic::record(
                     "transport",
@@ -744,11 +715,7 @@ impl<S: ReportSink> Transmitter<S> {
         let audio = (!self.audio.is_empty()).then(|| self.audio_due.unwrap_or(now));
         let state = self.state_dirty.then(|| self.state_due.unwrap_or(now));
         let handshake = self.handshake_due;
-        let rumble = self.rumble_until;
-        [audio, state, handshake, rumble]
-            .into_iter()
-            .flatten()
-            .min()
+        [audio, state, handshake].into_iter().flatten().min()
     }
 
     /// Send at most one report, prioritising interactive state once eligible.
@@ -769,8 +736,6 @@ impl<S: ReportSink> Transmitter<S> {
         if self.handshake_due.is_none_or(|due| now < due) {
             self.observe_microphone(now);
         }
-        self.expire_rumble_test(now);
-
         let handshake_ready = self.handshake_due.is_some_and(|due| now >= due);
 
         // The handshake is rare and gates a whole stream, so it goes first.
@@ -796,24 +761,6 @@ impl<S: ReportSink> Transmitter<S> {
             return Some(Sent::Audio);
         }
         None
-    }
-
-    /// End a rumble self-test when its time is up.
-    ///
-    /// Checked here rather than trusted to a caller, because the motors keep
-    /// running until something says otherwise: a test whose requester went
-    /// away must still stop.
-    fn expire_rumble_test(&mut self, now: Instant) {
-        let Some(until) = self.rumble_until else {
-            return;
-        };
-        if now < until {
-            return;
-        }
-        self.rumble_until = None;
-        self.state[output::RUMBLE_LEFT] = 0;
-        self.state[output::RUMBLE_RIGHT] = 0;
-        self.state_dirty = true;
     }
 
     /// Watch for the controller answering, and re-arm the retry if it stops.

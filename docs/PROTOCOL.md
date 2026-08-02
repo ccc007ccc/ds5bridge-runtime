@@ -114,7 +114,7 @@ the 552-byte 3-DH3 payload limit; one more byte would spill into a longer
 baseband packet.
 
 The protocol library's zero/fallback value is the measured firmware value 48.
-The product currently supplies a runtime-tunable value and defaults to 96; the
+The product currently supplies a runtime-tunable value and defaults to 48; the
 wire builder uses the explicit runtime value whenever it is nonzero.
 
 ## Set-state merge

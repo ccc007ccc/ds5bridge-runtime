@@ -57,7 +57,7 @@ impl Default for PersistedSettings {
             poll_mode: crate::DEFAULT_HID_POLL_MODE.as_str().into(),
             output_route: AudioOutputRoute::Auto.as_str().into(),
             haptics: true,
-            microphone: false,
+            microphone: true,
             microphone_source: MicrophoneSource::Auto.as_str().into(),
             speaker_hardware_gain: 0,
             rumble_intensity_adjustment: 0,
@@ -238,7 +238,7 @@ pub fn reset_audio(supervisor: &Supervisor) {
     supervisor.set_audio(
         Some(AudioOutputRoute::Auto),
         Some(true),
-        Some(false),
+        Some(true),
         Some(MicrophoneSource::Auto),
     );
     supervisor.set_controller_tuning(
@@ -250,6 +250,7 @@ pub fn reset_audio(supervisor: &Supervisor) {
     supervisor.set_audio_buffer(crate::DEFAULT_AUDIO_BUFFER_LEN);
     supervisor.set_audio_interval(crate::DEFAULT_AUDIO_INTERVAL_US);
     supervisor.set_audio_trim(AudioTrim::UNITY);
+    supervisor.set_audio_test_mode(crate::AudioTestMode::Off);
 }
 
 pub fn load(path: &Path) -> Result<Option<PersistedSettings>, String> {
@@ -346,7 +347,7 @@ mod tests {
             ..PersistedSettings::default()
         };
         assert!(settings.apply(&supervisor).is_err());
-        assert!(!supervisor.audio_state().mic);
+        assert!(supervisor.audio_state().mic);
     }
 
     #[test]
@@ -361,7 +362,7 @@ mod tests {
             ..PersistedSettings::default()
         };
         assert!(settings.apply(&supervisor).is_err());
-        assert!(!supervisor.audio_state().mic);
+        assert!(supervisor.audio_state().mic);
     }
 
     #[test]
@@ -389,7 +390,7 @@ mod tests {
         let changed = PersistedSettings {
             output_route: "headset".into(),
             haptics: false,
-            microphone: true,
+            microphone: false,
             microphone_source: "builtin".into(),
             speaker_hardware_gain: 6,
             rumble_intensity_adjustment: 45,

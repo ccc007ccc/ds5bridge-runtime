@@ -11,7 +11,7 @@ use ds5bridge_audio::{Audio, AudioHandle, AudioOutputRoute, MicrophoneSource};
 use ds5bridge_core::telemetry::Metrics;
 use ds5bridge_core::usb::{HidControlState, HidReportType};
 use ds5bridge_linux_io::gadget::functionfs::{Error as FunctionFsError, Event};
-use ds5bridge_linux_io::hidraw::HidRaw;
+use ds5bridge_linux_io::hidraw::{Error as HidRawError, HidRaw};
 
 use super::gadget::{GadgetPaths, HidTransport, NativeGadget};
 use super::microphone::MicrophoneReceiver;
@@ -28,6 +28,8 @@ const WIRED_OUTPUT_ID: u8 = 0x02;
 const WIRED_JACK_OFFSET: usize = 54;
 const UAC_STATE_DEVICE: &str = "/dev/ds5bridge-uac-state";
 const INPUT_QUEUE_DEPTH: usize = 4;
+const INPUT_EIO_RETRY_LIMIT: u8 = 4;
+const INPUT_EIO_RETRY_DELAY: Duration = Duration::from_millis(2);
 const STICK_ACTIVITY_DEADZONE: u8 = 20;
 const TRIGGER_ACTIVITY_DEADZONE: u8 = 8;
 
@@ -113,7 +115,7 @@ impl Default for Options {
         Self {
             output_route: AudioOutputRoute::Auto,
             haptics: true,
-            microphone: false,
+            microphone: true,
             microphone_source: MicrophoneSource::Auto,
             speaker_hardware_gain: 0,
             rumble_intensity_adjustment: 0,
@@ -805,16 +807,11 @@ impl NativeSession {
         Ok(())
     }
 
-    pub fn self_test(&self, tone_ms: Option<u32>, rumble_ms: Option<u32>, strength: u8) {
+    pub fn set_audio_test_mode(&self, mode: ds5bridge_audio::AudioTestMode) {
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
-        if let Some(millis) = tone_ms {
-            audio.play_test_tone(millis);
-        }
-        if let Some(millis) = rumble_ms {
-            audio.rumble_test(millis, strength);
-        }
+        audio.set_test_mode(mode);
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -1062,11 +1059,29 @@ fn run_input_reader(
     let mut window_reports = 0u64;
     let mut window_malformed = 0u64;
     let mut window_dropped = 0u64;
+    let mut consecutive_eio = 0u8;
     let mut since = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let length = match controller.read_report_within(&mut report, POLL_SLICE) {
-            Ok(Some(length)) => length,
+            Ok(Some(length)) => {
+                if consecutive_eio != 0 {
+                    ds5bridge_core::diagnostic::record(
+                        "hid",
+                        format_args!("bluetooth_input_recovered eio_count={consecutive_eio}"),
+                    );
+                    consecutive_eio = 0;
+                }
+                length
+            }
             Ok(None) => continue,
+            Err(error) if retry_input_eio(&mut consecutive_eio, &error) => {
+                ds5bridge_core::diagnostic::record(
+                    "hid",
+                    format_args!("bluetooth_input_eio retry={consecutive_eio}"),
+                );
+                std::thread::sleep(INPUT_EIO_RETRY_DELAY);
+                continue;
+            }
             Err(error) => return Err(error.to_string()),
         };
         let arrival = started.elapsed().as_nanos() as u64;
@@ -1098,6 +1113,18 @@ fn run_input_reader(
         }
     }
     Ok(())
+}
+
+fn retry_input_eio(consecutive: &mut u8, error: &HidRawError) -> bool {
+    if !matches!(
+        error,
+        HidRawError::Io(source) if source.raw_os_error() == Some(libc::EIO)
+    ) || *consecutive >= INPUT_EIO_RETRY_LIMIT
+    {
+        return false;
+    }
+    *consecutive += 1;
+    true
 }
 
 fn run_input_writer(
@@ -1216,6 +1243,20 @@ fn run_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_input_retries_only_a_bounded_eio_burst() {
+        let eio = HidRawError::Io(std::io::Error::from_raw_os_error(libc::EIO));
+        let gone = HidRawError::Io(std::io::Error::from_raw_os_error(libc::ENODEV));
+        let mut consecutive = 0;
+
+        for expected in 1..=INPUT_EIO_RETRY_LIMIT {
+            assert!(retry_input_eio(&mut consecutive, &eio));
+            assert_eq!(consecutive, expected);
+        }
+        assert!(!retry_input_eio(&mut consecutive, &eio));
+        assert!(!retry_input_eio(&mut consecutive, &gone));
+    }
 
     #[test]
     fn native_audio_defaults_use_the_transport_epoch_cadence() {

@@ -17,11 +17,13 @@ use ds5bridge_core::telemetry::{LinkQuality, Snapshot};
 /// be able to recognise a runtime it cannot talk to rather than rendering a
 /// panel full of blanks.
 ///
+/// 20: replaced ambiguous timed tone/rumble tests with an explicit looping
+/// speaker/haptics/off audio-test mode and exposed that mode in status.
 /// 19: added the signed master speaker trim used by ordinary user interfaces.
 /// 18: dropped `Status.system`. The runtime no longer owns kernel-module
 /// delivery or system integration, so the lifecycle block a downstream product
 /// used to read here is gone; downstream now supervises that itself.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 // Keep the public method names in one small table. The server uses the
 // constants below for dispatch and downstream contract tests compare this
@@ -218,6 +220,8 @@ pub struct AudioStatus {
     pub output_route_choices: [&'static str; 4],
     pub haptics: bool,
     pub mic: bool,
+    /// `off` | `speaker` | `haptics`; tests never persist across a session.
+    pub test_mode: &'static str,
     pub microphone_source: &'static str,
     pub microphone_source_choices: [&'static str; 4],
     /// Zero leaves the latest game-owned value untouched.
@@ -276,6 +280,7 @@ impl AudioStatus {
             output_route_choices: ["auto", "builtin", "headset", "off"],
             haptics: state.haptics,
             mic: state.mic,
+            test_mode: state.test_mode.as_str(),
             microphone_source: state.microphone_source.as_str(),
             microphone_source_choices: ["auto", "builtin", "headset", "off"],
             speaker_hardware_gain: state.speaker_hardware_gain,
@@ -479,6 +484,7 @@ mod tests {
             output_route: crate::AudioOutputRoute::Headset,
             haptics: true,
             mic: true,
+            test_mode: crate::AudioTestMode::Haptics,
             microphone_source: crate::MicrophoneSource::BuiltIn,
             speaker_hardware_gain: 4,
             rumble_intensity_adjustment: 25,
@@ -489,6 +495,7 @@ mod tests {
         let status = AudioStatus::from_state(&state);
         let controller = ControllerStatus::from_state(&state, 0);
         assert!(status.mic);
+        assert_eq!(status.test_mode, "haptics");
         assert_eq!(status.output_route, "headset");
         assert_eq!(status.microphone_source, "builtin");
         assert_eq!(controller.rumble_intensity_adjustment, 25);
@@ -502,11 +509,12 @@ mod tests {
 
     fn audio_state() -> AudioState {
         AudioState {
-            buffer_len: 96,
+            buffer_len: crate::DEFAULT_AUDIO_BUFFER_LEN,
             interval_us: crate::DEFAULT_AUDIO_INTERVAL_US,
             output_route: crate::AudioOutputRoute::Auto,
             haptics: true,
-            mic: false,
+            mic: true,
+            test_mode: crate::AudioTestMode::Off,
             microphone_source: crate::MicrophoneSource::Auto,
             speaker_hardware_gain: 0,
             rumble_intensity_adjustment: 0,

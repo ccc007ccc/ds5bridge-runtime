@@ -11,7 +11,7 @@ use ds5bridge_linux_io::access::Claim;
 use crate::native::gadget::{GadgetPaths, NativeGadget};
 use crate::native::session::{NativeSession, Options as NativeOptions};
 use crate::native::{discover_hooked, sony_identity_token, SonyIdentityAuthorization};
-use crate::{AudioOutputRoute, AudioTrim, Error, MicrophoneSource, Result, State};
+use crate::{AudioOutputRoute, AudioTestMode, AudioTrim, Error, MicrophoneSource, Result, State};
 
 struct Running {
     session: NativeSession,
@@ -40,6 +40,7 @@ pub struct AudioState {
     pub output_route: AudioOutputRoute,
     pub haptics: bool,
     pub mic: bool,
+    pub test_mode: AudioTestMode,
     pub microphone_source: MicrophoneSource,
     pub speaker_hardware_gain: u8,
     pub rumble_intensity_adjustment: i8,
@@ -55,6 +56,7 @@ pub struct Supervisor {
     output_route: AtomicU8,
     haptics_wanted: AtomicBool,
     mic_wanted: AtomicBool,
+    test_mode: AtomicU8,
     microphone_source: AtomicU8,
     speaker_hardware_gain: AtomicU8,
     rumble_intensity_adjustment: AtomicI8,
@@ -72,6 +74,9 @@ pub struct Supervisor {
     /// means some exact USB or ALSA object may still exist, so automatic retry
     /// must stop until an ownership-checked cleanup succeeds.
     cleanup_failure: Mutex<Option<String>>,
+    /// The main loop consumes this once so an automatically recovered worker
+    /// failure is still visible to the embedding plugin.
+    session_failure: Mutex<Option<String>>,
     suspended: AtomicBool,
 }
 
@@ -88,7 +93,8 @@ impl Supervisor {
             metrics,
             output_route: AtomicU8::new(AudioOutputRoute::Auto.code()),
             haptics_wanted: AtomicBool::new(true),
-            mic_wanted: AtomicBool::new(false),
+            mic_wanted: AtomicBool::new(true),
+            test_mode: AtomicU8::new(AudioTestMode::Off.code()),
             microphone_source: AtomicU8::new(MicrophoneSource::Auto.code()),
             speaker_hardware_gain: AtomicU8::new(0),
             rumble_intensity_adjustment: AtomicI8::new(0),
@@ -101,8 +107,16 @@ impl Supervisor {
             audio_trim: Mutex::new(AudioTrim::UNITY),
             claim: Mutex::new(None),
             cleanup_failure: Mutex::new(None),
+            session_failure: Mutex::new(None),
             suspended: AtomicBool::new(false),
         }
+    }
+
+    pub fn take_session_failure(&self) -> Option<String> {
+        self.session_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     fn cleanup_failure(&self) -> Option<String> {
@@ -331,11 +345,17 @@ impl Supervisor {
         (running.session.idle_for() >= timeout).then(|| running.session.real_mac().to_owned())
     }
 
-    pub fn self_test(&self, tone_ms: Option<u32>, rumble_ms: Option<u32>, strength: u8) -> bool {
-        let Phase::Active(running) = &*self.lock() else {
+    pub fn set_audio_test_mode(&self, mode: AudioTestMode) -> bool {
+        let phase = self.lock();
+        let Phase::Active(running) = &*phase else {
+            if mode == AudioTestMode::Off {
+                self.test_mode.store(mode.code(), Ordering::Relaxed);
+                return true;
+            }
             return false;
         };
-        running.session.self_test(tone_ms, rumble_ms, strength);
+        running.session.set_audio_test_mode(mode);
+        self.test_mode.store(mode.code(), Ordering::Relaxed);
         true
     }
 
@@ -404,6 +424,8 @@ impl Supervisor {
             output_route: self.audio_output_route(),
             haptics: self.haptics_wanted.load(Ordering::Relaxed),
             mic: self.mic_wanted.load(Ordering::Relaxed),
+            test_mode: AudioTestMode::from_code(self.test_mode.load(Ordering::Relaxed))
+                .expect("the supervisor stores only valid audio test modes"),
             microphone_source: self.microphone_source(),
             speaker_hardware_gain: self.speaker_hardware_gain.load(Ordering::Relaxed),
             rumble_intensity_adjustment: self.rumble_intensity_adjustment.load(Ordering::Relaxed),
@@ -443,6 +465,8 @@ impl Supervisor {
                     // the abort flag; no later startup step is allowed to undo
                     // that user choice.
                     self.suspended.store(false, Ordering::Relaxed);
+                    self.test_mode
+                        .store(AudioTestMode::Off.code(), Ordering::Relaxed);
                     *phase = Phase::Starting { abort: false };
                 }
             }
@@ -622,6 +646,8 @@ impl Supervisor {
     pub fn stop(&self) -> Result<bool> {
         ds5bridge_core::diagnostic::record("supervisor", "stop_requested");
         self.suspended.store(true, Ordering::Relaxed);
+        self.test_mode
+            .store(AudioTestMode::Off.code(), Ordering::Relaxed);
         let mut phase = self.lock();
         match std::mem::replace(&mut *phase, Phase::Stopping) {
             Phase::Active(running) => {
@@ -680,18 +706,28 @@ impl Supervisor {
         if !dead {
             return false;
         }
+        self.test_mode
+            .store(AudioTestMode::Off.code(), Ordering::Relaxed);
         let Phase::Active(running) = std::mem::replace(&mut *phase, Phase::Stopping) else {
             unreachable!("the dead phase was active")
         };
         drop(phase);
-        let worker_failure = running.session.failure_reason();
+        let mut failure = running
+            .session
+            .failure_reason()
+            .unwrap_or_else(|| "native session became unhealthy without a worker reason".into());
         if let Err(error) = Self::teardown(running) {
-            let reason = match worker_failure {
-                Some(worker) => format!("{worker}; cleanup failed: {error}"),
-                None => error.to_string(),
-            };
-            self.block_on_cleanup(reason);
+            failure = format!("{failure}; cleanup failed: {error}");
+            self.block_on_cleanup(failure.clone());
         }
+        ds5bridge_core::diagnostic::record(
+            "supervisor",
+            format_args!("session_failure reason={failure}"),
+        );
+        *self
+            .session_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(failure);
         *self.lock() = Phase::Idle;
         true
     }
@@ -737,12 +773,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_defaults_use_the_transport_epoch_cadence() {
+    fn audio_defaults_use_the_requested_low_latency_profile() {
         let supervisor = Supervisor::new(Arc::new(Metrics::new()));
         assert_eq!(
             supervisor.audio_interval(),
             ds5bridge_audio::DEFAULT_AUDIO_INTERVAL_US
         );
+        let audio = supervisor.audio_state();
+        assert_eq!(audio.buffer_len, 48);
+        assert!(audio.mic);
+        assert_eq!(audio.test_mode, AudioTestMode::Off);
     }
 
     #[test]

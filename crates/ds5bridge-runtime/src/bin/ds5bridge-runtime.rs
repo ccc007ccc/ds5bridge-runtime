@@ -270,12 +270,18 @@ fn main() -> ExitCode {
         // Tear down a dead virtual session. The address-scoped claim stays in
         // place so a controller the user turns back on is hidden before Steam
         // can open its fresh nodes; explicit stop still releases it.
-        if supervisor.reap() && !options.quiet {
-            match supervisor.state() {
-                State::Blocked { reason } => {
-                    eprintln!("controller session cleanup blocked: {reason}")
+        let reaped = supervisor.reap();
+        if let Some(reason) = supervisor.take_session_failure() {
+            eprintln!("controller session failed: {reason}");
+        }
+        if reaped {
+            if !options.quiet {
+                match supervisor.state() {
+                    State::Blocked { reason } => {
+                        eprintln!("controller session cleanup blocked: {reason}")
+                    }
+                    _ => println!("controller session ended; waiting for active reconnect"),
                 }
-                _ => println!("controller session ended; waiting for active reconnect"),
             }
             announced.clear();
             ds5bridge_core::diagnostic::record(

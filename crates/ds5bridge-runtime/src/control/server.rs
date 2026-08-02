@@ -770,41 +770,29 @@ fn handle(line: &str, supervisor: &Arc<Supervisor>, subscription: &AtomicU32) ->
                     })
             }
         }
-        // A tone the player can hear and a rumble they can feel, both driven
-        // from inside the daemon. The tone bypasses host USB playback on
-        // purpose, so it separates that path from the codec and radio path.
+        // Generated after USB playback capture so each mode isolates the
+        // codec/radio path for either the built-in speaker or HD haptics.
         METHOD_AUDIO_TEST => {
-            let ms = |key: &str, default: u32| {
-                request
-                    .params
-                    .get(key)
-                    .and_then(|value| value.as_u64())
-                    .map(|value| value.min(30_000) as u32)
-                    .unwrap_or(default)
+            let Some(mode) = request
+                .params
+                .get("mode")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.parse::<crate::AudioTestMode>().ok())
+            else {
+                return id.map(|id| {
+                    encode(&Response::failed(
+                        id,
+                        "bad_request",
+                        "audio.test requires mode speaker, haptics or stop",
+                    ))
+                });
             };
-            let tone = request
-                .params
-                .get("tone")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-                .then(|| ms("tone_ms", 3_000));
-            let rumble = request
-                .params
-                .get("rumble")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                .then(|| ms("rumble_ms", 1_000));
-            let strength = request
-                .params
-                .get("strength")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(160)
-                .min(255) as u8;
-            if supervisor.self_test(tone, rumble, strength) {
-                Response::ok(
-                    id.unwrap_or(0),
-                    serde_json::json!({ "tone_ms": tone, "rumble_ms": rumble }),
-                )
+            if supervisor.set_audio_test_mode(mode) {
+                serde_json::to_value(status_of(supervisor))
+                    .map(|value| Response::ok(id.unwrap_or(0), value))
+                    .unwrap_or_else(|error| {
+                        Response::failed(id.unwrap_or(0), "internal", error.to_string())
+                    })
             } else {
                 Response::failed(
                     id.unwrap_or(0),
@@ -1323,6 +1311,31 @@ mod tests {
             harness.supervisor.hid_poll_mode(),
             crate::HidPollMode::Fixed500
         );
+    }
+
+    #[test]
+    fn audio_test_requires_one_explicit_isolated_mode() {
+        let supervisor = Arc::new(Supervisor::new(Arc::new(
+            ds5bridge_core::telemetry::Metrics::new(),
+        )));
+
+        let stopped = direct_request(
+            &supervisor,
+            r#"{"id":41,"method":"audio.test","params":{"mode":"stop"}}"#,
+        );
+        assert_eq!(stopped["result"]["audio"]["test_mode"], "off");
+
+        let unavailable = direct_request(
+            &supervisor,
+            r#"{"id":42,"method":"audio.test","params":{"mode":"speaker"}}"#,
+        );
+        assert_eq!(unavailable["error"]["code"], "not_bridged");
+
+        let ambiguous = direct_request(
+            &supervisor,
+            r#"{"id":43,"method":"audio.test","params":{"tone":true,"rumble":true}}"#,
+        );
+        assert_eq!(ambiguous["error"]["code"], "bad_request");
     }
 
     #[test]

@@ -50,7 +50,7 @@
     {
       "id": "audio.self_test",
       "state": "implemented",
-      "description": "Play a bounded tone and optional rumble while a bridge session is active.",
+      "description": "Loop the same generated melody through either the built-in speaker or HD-haptics audio path until explicitly stopped.",
       "controls": ["audio.test"]
     },
     {
