@@ -34,7 +34,8 @@ tag = base_id | 0xC0    两个连续 block
 所有输出报告共用且只由 transmitter 管理两个计数器：
 
 - `byte[1] = (sequence++ & 0x0f) << 4`；
-- `0x32`/`0x36` 先写 audio counter，再加 1；
+- 紧凑 `0x32` 状态握手不携带 audio counter，也不消耗 audio slot；
+- `0x36` 先写 audio counter，再加 1；
 - `0x39` 因包含两个 audio slot，先加 2 再写。
 
 只有已经取得发送 buffer 并准备发送时才能推进计数；分配或 queue admission 失败
@@ -64,14 +65,14 @@ tag = base_id | 0xC0    两个连续 block
 [0]        0x32
 [1]        sequence
 [2]        0x91
-[3]        7
-[4]        0xff 麦克风活动 / 0xfe 关闭
-[5..9]     buffer 长度，重复五次
-[10]       audio counter，+1
+[3]        1
+[4]        0x03 麦克风活动 / 0x02 关闭
+[5..137]   0
 [138..141] CRC
 ```
 
-固件在同一 ID 下还有无关的 set-state body；项目只使用 audio-status variant。
+这个紧凑状态报告只切换麦克风流，不携带音频 slot。固件在同一 ID 下还有无关的
+set-state body；项目只使用 audio-status variant。
 
 ### `0x36`：单音频 slot，398 字节
 

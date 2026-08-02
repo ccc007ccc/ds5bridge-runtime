@@ -695,25 +695,19 @@ pub mod output {
         crc::seal(out);
     }
 
-    /// Build the audio-status report, which is also the microphone handshake.
+    /// Build the compact audio-status report used as the microphone handshake.
     ///
-    /// The controller only starts sending audio-flagged input reports after it
-    /// has been told the microphone is active, so this is a prerequisite for
-    /// receiving anything, not a preference.
-    pub fn build_audio_status(
-        mic_active: bool,
-        packet_counter: u8,
-        sequence: u8,
-        out: &mut [u8; AUDIO_STATUS_LEN],
-    ) {
+    /// This report changes controller audio state but carries no audio slot.
+    /// In particular it has no audio packet counter: consuming one here makes
+    /// the first two-frame `0x39` start at three instead of two, and current
+    /// controller firmware silently rejects the stream.
+    pub fn build_audio_status(mic_active: bool, sequence: u8, out: &mut [u8; AUDIO_STATUS_LEN]) {
         out.fill(0);
         out[0] = AUDIO_STATUS_ID;
         out[1] = header(sequence);
         out[2] = Block::AudioHeader.tag(Count::One);
-        out[3] = 7;
-        out[4] = if mic_active { 0xFF } else { 0xFE };
-        out[5..10].fill(AUDIO_BUFFER_LEN);
-        out[10] = packet_counter;
+        out[3] = 1;
+        out[4] = if mic_active { 0x03 } else { 0x02 };
         crc::seal(out);
     }
 
@@ -986,6 +980,24 @@ mod tests {
         assert_eq!(out[342], 0x44, "second Opus frame");
         assert_eq!(out[542], 0, "reserved padding stays zero");
         assert!(crc::verify(&out));
+    }
+
+    #[test]
+    fn compact_audio_status_does_not_claim_an_audio_slot() {
+        let mut active = [0xFFu8; output::AUDIO_STATUS_LEN];
+        output::build_audio_status(true, 3, &mut active);
+        assert_eq!(active[0], 0x32);
+        assert_eq!(active[1], 0x30);
+        assert_eq!(active[2], 0x91);
+        assert_eq!(active[3], 1);
+        assert_eq!(active[4], 0x03);
+        assert!(active[5..138].iter().all(|byte| *byte == 0));
+        assert!(crc::verify(&active));
+
+        let mut inactive = [0u8; output::AUDIO_STATUS_LEN];
+        output::build_audio_status(false, 4, &mut inactive);
+        assert_eq!(inactive[4], 0x02);
+        assert!(crc::verify(&inactive));
     }
 
     #[test]

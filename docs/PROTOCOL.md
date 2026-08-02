@@ -37,7 +37,9 @@ tag bytes.
 One transmitter owns both counters for every output report.
 
 - `byte[1] = (sequence++ & 0x0f) << 4`.
-- `0x32` and `0x36` write the audio counter and then add one.
+- The compact `0x32` status handshake carries no audio counter and consumes no
+  audio slot.
+- `0x36` writes the audio counter and then adds one.
 - `0x39` adds two and writes the result because it carries two audio slots.
 
 Counters advance only after a transmit buffer exists and the report is being
@@ -70,15 +72,15 @@ streaming every changed interactive state is still sent separately as
 [0]        0x32
 [1]        sequence
 [2]        0x91
-[3]        7
-[4]        0xff active / 0xfe inactive microphone
-[5..9]     buffer length, five copies
-[10]       audio counter, +1
+[3]        1
+[4]        0x03 active / 0x02 inactive microphone
+[5..137]   zero
 [138..141] CRC
 ```
 
-Firmware also defines an unrelated set-state body under ID `0x32`; DS5Bridge
-uses only the audio-status variant.
+This compact status report changes microphone streaming state but carries no
+audio slot. Firmware also defines an unrelated set-state body under ID `0x32`;
+DS5Bridge uses only the audio-status variant.
 
 ### `0x36`: one audio slot, 398 bytes
 

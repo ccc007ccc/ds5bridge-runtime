@@ -971,15 +971,9 @@ impl<S: ReportSink> Transmitter<S> {
 
     fn send_handshake(&mut self) {
         let mut report = [0u8; AUDIO_STATUS_LEN];
-        output::build_audio_status(
-            self.mic_active,
-            self.packet_counter,
-            self.sequence,
-            &mut report,
-        );
+        output::build_audio_status(self.mic_active, self.sequence, &mut report);
         if self.sink.send_report(&report).is_ok() {
             self.note_write_success();
-            self.packet_counter = self.packet_counter.wrapping_add(1);
             self.sequence = self.sequence.wrapping_add(1);
             self.mic_known = true;
             let now = Instant::now();
@@ -1365,7 +1359,9 @@ mod tests {
         t.dispatch();
         let first = reports.try_recv().expect("0x32");
         assert_eq!(first[0], 0x32);
-        assert_eq!(first[4], 0xFF, "microphone active");
+        assert_eq!(first[3], 1, "compact audio-status block");
+        assert_eq!(first[4], 0x03, "microphone active");
+        assert!(first[5..138].iter().all(|byte| *byte == 0));
         assert!(crc::verify(&first));
 
         assert!(
@@ -1375,7 +1371,7 @@ mod tests {
         t.accept(Message::SetMic(false));
         t.dispatch();
         let off = reports.try_recv().expect("0x32 off");
-        assert_eq!(off[4], 0xFE);
+        assert_eq!(off[4], 0x02);
         assert!(
             t.handshake_due.is_none(),
             "an inactive microphone needs no keepalive"
@@ -1387,14 +1383,14 @@ mod tests {
         let (mut t, _tx, reports) = transmitter();
         t.accept(Message::SetMic(true));
         assert_eq!(t.dispatch(), Some(Sent::Handshake));
-        assert_eq!(reports.try_recv().unwrap()[4], 0xFF);
+        assert_eq!(reports.try_recv().unwrap()[4], 0x03);
 
         t.accept(Message::SetMicrophoneSource(MicrophoneSource::Off));
         assert_eq!(t.dispatch(), Some(Sent::State));
         let off_state = reports.try_recv().unwrap();
         assert_eq!(off_state[3 + 7] & 0x03, MicrophoneSource::Off as u8);
         assert_eq!(t.dispatch(), Some(Sent::Handshake));
-        assert_eq!(reports.try_recv().unwrap()[4], 0xFE);
+        assert_eq!(reports.try_recv().unwrap()[4], 0x02);
 
         t.accept(Message::SetMicrophoneSource(MicrophoneSource::Auto));
         assert_eq!(t.dispatch(), Some(Sent::State));
@@ -1405,7 +1401,7 @@ mod tests {
             "automatic reveals the game-owned state"
         );
         assert_eq!(t.dispatch(), Some(Sent::Handshake));
-        assert_eq!(reports.try_recv().unwrap()[4], 0xFF);
+        assert_eq!(reports.try_recv().unwrap()[4], 0x03);
     }
 
     #[test]
@@ -1433,7 +1429,7 @@ mod tests {
         assert_eq!(t.dispatch(), Some(Sent::Handshake));
         let on = reports.try_recv().expect("fresh 0x32 on");
         assert_eq!(on[0], 0x32);
-        assert_eq!(on[4], 0xFF);
+        assert_eq!(on[4], 0x03);
     }
 
     #[test]
@@ -1531,6 +1527,7 @@ mod tests {
         let report = reports.try_recv().expect("0x39");
         assert_eq!(report[0], 0x39);
         assert_eq!(report.len(), AUDIO_RT_LEN);
+        assert_eq!(report[9], 2, "the handshake consumes no audio slot");
         assert_eq!(report[4], 0x7F, "microphone active, 0x39 spelling");
         assert_eq!(report[140], 0xD6, "headset block, doubled");
         assert!(crc::verify(&report));
