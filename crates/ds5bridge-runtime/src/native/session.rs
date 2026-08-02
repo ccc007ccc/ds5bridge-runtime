@@ -22,6 +22,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_DISABLED_SLICE: Duration = Duration::from_millis(5);
 const WIRED_INPUT_LENGTH: usize = 64;
 const WIRED_OUTPUT_LENGTH: usize = 48;
+const WIRED_OUTPUT_COMPAT_LENGTH: usize = 64;
 const WIRED_INPUT_ID: u8 = 0x01;
 const WIRED_OUTPUT_ID: u8 = 0x02;
 const WIRED_JACK_OFFSET: usize = 54;
@@ -70,6 +71,25 @@ fn input_has_user_activity(report: &[u8]) -> bool {
     let touch_active = report[33] & 0x80 == 0 || report[37] & 0x80 == 0;
 
     stick_active || trigger_active || buttons_active || touch_active
+}
+
+/// Normalize userspace hidraw writes to the native DualSense output size.
+///
+/// The measured USB report descriptor declares report `0x02` as 48 bytes,
+/// and `hid-playstation` writes that exact size. Some applications instead
+/// write a full 64-byte interrupt packet. Physical DualSense firmware accepts
+/// the zero-padded form, so the virtual device must preserve that compatibility
+/// without exposing the padding to the transport merge.
+fn canonical_wired_output(report: &[u8]) -> Option<[u8; WIRED_OUTPUT_LENGTH]> {
+    if !(WIRED_OUTPUT_LENGTH..=WIRED_OUTPUT_COMPAT_LENGTH).contains(&report.len())
+        || report.first() != Some(&WIRED_OUTPUT_ID)
+    {
+        return None;
+    }
+
+    let mut canonical = [0u8; WIRED_OUTPUT_LENGTH];
+    canonical.copy_from_slice(&report[..WIRED_OUTPUT_LENGTH]);
+    Some(canonical)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -978,18 +998,19 @@ fn run_control(
                 if let Some(report) = result.received_report {
                     if report.report_type == HidReportType::Output
                         && report.report_id == WIRED_OUTPUT_ID
-                        && report.data.len() == WIRED_OUTPUT_LENGTH
-                        && report.data.first() == Some(&WIRED_OUTPUT_ID)
                     {
-                        ds5bridge_core::diagnostic::record(
-                            "functionfs",
-                            format_args!(
-                                "wired_output report_id={} length={}",
-                                report.report_id,
-                                report.data.len()
-                            ),
-                        );
-                        audio.forward_output(report.data);
+                        if let Some(canonical) = canonical_wired_output(&report.data) {
+                            ds5bridge_core::diagnostic::record(
+                                "functionfs",
+                                format_args!(
+                                    "wired_output report_id={} length={} canonical_length={}",
+                                    report.report_id,
+                                    report.data.len(),
+                                    canonical.len()
+                                ),
+                            );
+                            audio.forward_output(canonical.to_vec());
+                        }
                     } else if report.report_type == HidReportType::Feature
                         && report.report_id == 0x08
                         && report.data.len() == 48
@@ -1175,13 +1196,18 @@ fn run_output(
             }
             Err(error) => return Err(error.to_string()),
         };
-        if length == WIRED_OUTPUT_LENGTH && report[0] == WIRED_OUTPUT_ID {
+        if let Some(canonical) = canonical_wired_output(&report[..length]) {
             metrics.record_output_report();
             ds5bridge_core::diagnostic::record(
                 "hid",
-                format_args!("usb_output length={} report_id={}", length, report[0]),
+                format_args!(
+                    "usb_output length={} report_id={} canonical_length={}",
+                    length,
+                    canonical[0],
+                    canonical.len()
+                ),
             );
-            audio.forward_output(report[..length].to_vec());
+            audio.forward_output(canonical.to_vec());
         }
     }
     Ok(())
@@ -1265,6 +1291,43 @@ mod tests {
         report[4] = 128 + STICK_ACTIVITY_DEADZONE;
         report[5] = TRIGGER_ACTIVITY_DEADZONE;
         assert!(!input_has_user_activity(&report));
+    }
+
+    #[test]
+    fn wired_output_accepts_the_native_descriptor_length() {
+        let mut report = [0u8; WIRED_OUTPUT_LENGTH];
+        report[0] = WIRED_OUTPUT_ID;
+        report[1] = 0x0c;
+        report[11] = 0x25;
+
+        assert_eq!(canonical_wired_output(&report), Some(report));
+    }
+
+    #[test]
+    fn wired_output_trims_a_physical_controller_compatible_packet() {
+        let mut report = [0u8; WIRED_OUTPUT_COMPAT_LENGTH];
+        report[0] = WIRED_OUTPUT_ID;
+        report[1] = 0x0c;
+        report[11] = 0x25;
+        report[WIRED_OUTPUT_LENGTH..].fill(0xa5);
+
+        let canonical = canonical_wired_output(&report).unwrap();
+        assert_eq!(canonical[0], WIRED_OUTPUT_ID);
+        assert_eq!(canonical[1], 0x0c);
+        assert_eq!(canonical[11], 0x25);
+        assert_eq!(canonical.len(), WIRED_OUTPUT_LENGTH);
+    }
+
+    #[test]
+    fn wired_output_rejects_wrong_ids_and_lengths() {
+        let mut wrong_id = [0u8; WIRED_OUTPUT_LENGTH];
+        wrong_id[0] = 0x31;
+
+        assert!(canonical_wired_output(&wrong_id).is_none());
+        assert!(canonical_wired_output(&[WIRED_OUTPUT_ID; WIRED_OUTPUT_LENGTH - 1]).is_none());
+        assert!(
+            canonical_wired_output(&[WIRED_OUTPUT_ID; WIRED_OUTPUT_COMPAT_LENGTH + 1]).is_none()
+        );
     }
 
     #[test]
