@@ -1,20 +1,23 @@
 //! Controller-derived state for the native USB backend.
 //!
 //! BlueZ still owns the Bluetooth link.  The preload hook republishes that
-//! link as a wired-format UHID device, so this layer can read exact USB-format
-//! input and feature reports without implementing a second Bluetooth stack.
-//! Nothing here creates a USB gadget; discovery and feature priming are kept
-//! independently testable so the Sony identity gate can remain closed until
-//! all controller-specific data is ready.
+//! link as a private, raw-only UHID transport, so this layer can read exact
+//! wired-format input and Feature reports without exposing a second public
+//! controller or implementing another Bluetooth stack. Discovery and feature
+//! priming are kept independently testable so the final VHCI Sony identity
+//! gate remains closed until all controller-specific data is ready.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ds5bridge_core::protocol::{
+    INTERNAL_HID_BUS, INTERNAL_HID_PRODUCT, INTERNAL_HID_REPORT_DESCRIPTOR, INTERNAL_HID_VENDOR,
+};
 use ds5bridge_core::usb::{
     feature, HidControlState, BRIDGE_DESCRIPTOR_SHA256, NATIVE_FEATURE_REPORTS,
-    NATIVE_HID_REPORT_SHA256, WIRED_REPORT_DESCRIPTOR,
+    NATIVE_HID_REPORT_SHA256,
 };
 use ds5bridge_linux_io::hidraw::HidRaw;
 
@@ -23,7 +26,6 @@ mod microphone;
 pub mod session;
 
 const UHID_ROOT: &str = "/sys/devices/virtual/misc/uhid";
-const HOOKED_PREFIX: &str = "0003:054C:0CE6.";
 const SONY_TOKEN_REVISION: &str = "native-low-latency-v2";
 
 /// Explicit capability required by the only code path that exposes Sony's
@@ -83,12 +85,16 @@ fn exactly_one_hidraw(mut paths: Vec<PathBuf>) -> Option<PathBuf> {
 
 fn hooked_controller(entry: &Path) -> Option<HookedController> {
     let name = entry.file_name()?.to_str()?;
-    if !name.starts_with(HOOKED_PREFIX) {
+    let prefix =
+        format!("{INTERNAL_HID_BUS:04X}:{INTERNAL_HID_VENDOR:04X}:{INTERNAL_HID_PRODUCT:04X}.");
+    if !name.starts_with(&prefix) {
         return None;
     }
 
     let uevent = fs::read_to_string(entry.join("uevent")).ok()?;
-    if uevent_value(&uevent, "HID_ID")? != "0003:0000054C:00000CE6" {
+    let expected_id =
+        format!("{INTERNAL_HID_BUS:04X}:{INTERNAL_HID_VENDOR:08X}:{INTERNAL_HID_PRODUCT:08X}");
+    if uevent_value(&uevent, "HID_ID")? != expected_id {
         return None;
     }
     let address = uevent_value(&uevent, "HID_UNIQ")?
@@ -96,7 +102,7 @@ fn hooked_controller(entry: &Path) -> Option<HookedController> {
         .to_ascii_lowercase();
     ds5bridge_core::protocol::microphone_socket_name(&address)?;
     let descriptor = fs::read(entry.join("report_descriptor")).ok()?;
-    if descriptor != WIRED_REPORT_DESCRIPTOR {
+    if descriptor != INTERNAL_HID_REPORT_DESCRIPTOR {
         return None;
     }
 
@@ -136,9 +142,9 @@ fn discover_hooked_at(root: &Path) -> Vec<HookedController> {
 
 /// Hooked Bluetooth controllers, excluding every physical USB device.
 ///
-/// `BUS_USB` alone is not sufficient because a cabled controller uses it too.
-/// Requiring the UHID ancestry and the exact hooked report descriptor makes the
-/// transport identity unambiguous.
+/// Requiring UHID ancestry, the private virtual identity and the exact raw-only
+/// descriptor makes the transport unambiguous. A physical USB controller and
+/// the final VHCI Sony device can never enter this set.
 pub fn discover_hooked() -> Vec<HookedController> {
     discover_hooked_at(Path::new(UHID_ROOT))
 }
@@ -410,6 +416,46 @@ mod tests {
             Some("/dev/hidraw7".into())
         );
         assert!(exactly_one_hidraw(vec!["/dev/hidraw7".into(), "/dev/hidraw8".into()]).is_none());
+    }
+
+    #[test]
+    fn discovery_accepts_only_the_private_raw_transport_identity() {
+        let temporary = tempfile::tempdir().unwrap();
+        let internal = temporary.path().join(format!(
+            "{INTERNAL_HID_BUS:04X}:{INTERNAL_HID_VENDOR:04X}:{INTERNAL_HID_PRODUCT:04X}.0001"
+        ));
+        fs::create_dir_all(internal.join("hidraw/hidraw7")).unwrap();
+        fs::write(
+            internal.join("uevent"),
+            format!(
+                "HID_ID={INTERNAL_HID_BUS:04X}:{INTERNAL_HID_VENDOR:08X}:{INTERNAL_HID_PRODUCT:08X}\nHID_UNIQ=00:11:22:33:44:55\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            internal.join("report_descriptor"),
+            INTERNAL_HID_REPORT_DESCRIPTOR,
+        )
+        .unwrap();
+
+        let legacy_sony = temporary.path().join("0003:054C:0CE6.0002");
+        fs::create_dir_all(legacy_sony.join("hidraw/hidraw8")).unwrap();
+        fs::write(
+            legacy_sony.join("uevent"),
+            "HID_ID=0003:0000054C:00000CE6\nHID_UNIQ=00:11:22:33:44:55\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_sony.join("report_descriptor"),
+            ds5bridge_core::usb::WIRED_REPORT_DESCRIPTOR,
+        )
+        .unwrap();
+
+        let found = discover_hooked_at(temporary.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sysfs_path, internal);
+        assert_eq!(found[0].hidraw_path, PathBuf::from("/dev/hidraw7"));
+        assert_eq!(found[0].address, "00:11:22:33:44:55");
     }
 
     #[test]

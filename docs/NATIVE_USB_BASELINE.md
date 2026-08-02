@@ -156,15 +156,16 @@ short to carry a CRC pass through unchanged. Captured hooked replies `0x0B`,
 `0x22`, `0x81`, `0x83`, `0xF1` and `0xF2` all had valid Bluetooth `0xA3` CRC
 trailers; converting them changes no body bytes.
 
-## What the hook and native backend reproduce
+## What the private hook and native backend reproduce
 
 For the generation `0x04` controller, switching from native USB to Bluetooth
 through the hook preserves its own `0x00000414` hardware info,
-`0x0110002a` firmware and `0x0630` update version. The hooked device also has
-the native Sony name, `BUS_USB`, VID/PID, HID 1.11 identity, country 0, the exact
-289-byte descriptor, and the same four input devices, battery and LEDs. HID
-1.11 makes the resulting input version `0x8111`, matching native USB rather
-than the former hooked value `0x8100`.
+`0x0110002a` firmware and `0x0630` update version. Earlier qualification builds
+temporarily gave the hooked UHID source the complete Sony USB identity to prove
+the translated reports and Feature data against `hid-playstation`. Production
+does not expose that source: it now uses a project-private `BUS_VIRTUAL`
+identity and a 207-byte vendor-defined descriptor that registers hidraw only.
+It creates no input children, battery, LEDs or second Sony DualSense.
 
 UHID by itself cannot create a USB parent, USB Audio interfaces, isochronous
 endpoints or an `snd-usb-audio` card. The native composite closes that gap by
@@ -174,7 +175,8 @@ USB and HID hashes, `iSerial=0`, normal `hid-playstation` feature probing, the
 four input children, battery, six LEDs, one host USB audio card and the Sony UCM
 profile's two playback choices plus microphone. The hooked controller's
 `0x00000414` hardware, `0x0110002a` firmware and derived virtual MAC were visible
-through that USB parent.
+through that USB parent. This final VHCI composite is the only device allowed
+to publish Sony `054c:0ce6`.
 
 This is qualification evidence, not a release claim. Games, Proton and
 community tools, physical headset insertion and human listening/haptics checks

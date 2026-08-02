@@ -1,19 +1,14 @@
-//! Make BlueZ publish a Bluetooth DualSense as a *wired* one.
+//! Turn BlueZ's Bluetooth DualSense UHID into a private runtime transport.
 //!
-//! `hid-playstation` decides how to drive a DualSense by looking at
-//! `hdev->bus`. Over Bluetooth it therefore applies the Bluetooth protocol,
-//! and games see the Bluetooth report format. This project exists to give them
-//! the wired one instead.
+//! The runtime needs a hidraw channel carrying wired-format reports, but that
+//! channel must not itself look like a public controller.  Only the final VHCI
+//! composite may expose Sony's USB identity to Steam, games and tools.
 //!
-//! Until now it did that by publishing a *second* device of its own and hiding
-//! the first. That leaves two controllers in the system — visible in Steam and
-//! in the battery panel — and two independent writers to one radio.
-//!
-//! There is a much smaller place to intervene. BlueZ creates its HID device by
-//! writing a `UHID_CREATE2` event to `/dev/uhid`, and that event carries the
-//! bus and the report descriptor as plain fields of a kernel ABI. Rewriting
-//! them as they go past means BlueZ creates the device we wanted in the first
-//! place, and there is only ever one.
+//! BlueZ creates its HID device by writing a `UHID_CREATE2` event to
+//! `/dev/uhid`.  Rewriting that event gives the source a project-private
+//! `BUS_VIRTUAL` identity and a vendor-defined, raw-only descriptor.  Input,
+//! output and Feature reports still cross hidraw, while Linux creates no
+//! joystick, touchpad, battery, LED or second Sony DualSense for the source.
 //!
 //! ## Why a preload rather than a patch
 //!
@@ -38,14 +33,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use ds5bridge_core::protocol::output::{
-    self, AUDIO_RT_ID, AUDIO_RT_LEN, AUDIO_STATUS_ID, AUDIO_STATUS_LEN, SET_STATE_BLOCK_LEN,
-    SET_STATE_ID, SET_STATE_LEN,
+    AUDIO_RT_ID, AUDIO_RT_LEN, AUDIO_STATUS_ID, AUDIO_STATUS_LEN, SET_STATE_ID, SET_STATE_LEN,
 };
 use ds5bridge_core::protocol::{
     crc, mic_frame, microphone_socket_path, write_wired, BT_HIDP_INPUT_PREFIX, BT_INPUT_REPORT_ID,
-    INPUT_PAYLOAD_LEN, MIC_OPUS_FRAME_LEN, WIRED_INPUT_REPORT_LEN,
+    INPUT_PAYLOAD_LEN, INTERNAL_HID_BUS, INTERNAL_HID_NAME, INTERNAL_HID_PRODUCT,
+    INTERNAL_HID_REPORT_DESCRIPTOR, INTERNAL_HID_VENDOR, INTERNAL_HID_VERSION, MIC_OPUS_FRAME_LEN,
+    WIRED_INPUT_REPORT_LEN,
 };
-use ds5bridge_core::usb::WIRED_REPORT_DESCRIPTOR;
 
 /// Events used from `enum uhid_event_type`.
 const UHID_DESTROY: u32 = 1;
@@ -69,11 +64,6 @@ const UHID_STOP: u32 = 3;
 const OFF_OUTPUT_DATA: usize = 4;
 const UHID_DATA_MAX: usize = 4096;
 const OFF_OUTPUT_SIZE: usize = OFF_OUTPUT_DATA + UHID_DATA_MAX;
-
-/// The wired output report id the driver now sends, since it believes it is
-/// driving a USB controller.
-const WIRED_OUTPUT_ID: u8 = 0x02;
-const WIRED_OUTPUT_LEN: usize = 48;
 
 /// `struct uhid_input2_req` within the packed event: a `u16` length at 4 and
 /// the report itself from 6.
@@ -121,12 +111,9 @@ const OFF_RD_DATA: usize = 280;
 /// Enough of the event to hold every field above plus the descriptor.
 const MIN_CREATE2_LEN: usize = OFF_RD_DATA;
 
-const BUS_USB: u16 = 0x03;
 const SONY: u32 = 0x054C;
 const DUALSENSE: u32 = 0x0CE6;
-const NATIVE_HID_VERSION: u32 = 0x0111;
-const NATIVE_COUNTRY: u32 = 0;
-const NATIVE_NAME: &[u8] = b"Sony Interactive Entertainment DualSense Wireless Controller";
+const INTERNAL_COUNTRY: u32 = 0;
 
 type Writev = unsafe extern "C" fn(libc::c_int, *const libc::iovec, libc::c_int) -> libc::ssize_t;
 
@@ -342,18 +329,11 @@ fn translate_feature_reply(event: &mut [u8]) -> bool {
 
 /// Everything leaving for the controller passes through one hand.
 ///
-/// Two producers write output reports: `hid-playstation`, which now speaks the
-/// wired protocol and sends `0x02`, and this project's daemon, which writes
-/// Bluetooth reports (`0x31`, `0x32`, `0x39`) straight through `hidraw`. Both
-/// arrive here as `UHID_OUTPUT` events on their way to the radio.
-///
-/// They share a 4-bit sequence nibble, and two writers incrementing it
-/// independently is a silent fault: the controller reads a gap as a lost
-/// report. So this is the single authority — it stamps the sequence on every
-/// outgoing report and reseals the CRC, and neither producer has to know.
+/// The private source uses `hid-generic`, so it has no kernel controller driver
+/// independently producing output. The runtime sends Bluetooth reports
+/// (`0x31`, `0x32`, `0x39`) through hidraw, and this final boundary stamps the
+/// shared 4-bit sequence nibble and CRC immediately before BlueZ transmits.
 struct Outgoing {
-    /// The persistent set-state block, which is a level rather than a message.
-    state: [u8; SET_STATE_BLOCK_LEN],
     sequence: u8,
     microphone_path: Option<PathBuf>,
 }
@@ -361,7 +341,6 @@ struct Outgoing {
 impl Outgoing {
     fn new(microphone_path: Option<PathBuf>) -> Self {
         Self {
-            state: output::DEFAULT_SET_STATE,
             sequence: 0,
             microphone_path,
         }
@@ -371,16 +350,6 @@ impl Outgoing {
         report[1] = (self.sequence & 0x0F) << 4;
         self.sequence = self.sequence.wrapping_add(1);
         crc::seal(report);
-    }
-
-    fn adopt_set_state(&mut self, report: &[u8]) -> bool {
-        if report.len() != SET_STATE_LEN || report.get(2) != Some(&(output::Block::SetState as u8))
-        {
-            return false;
-        }
-        self.state
-            .copy_from_slice(&report[3..3 + SET_STATE_BLOCK_LEN]);
-        true
     }
 }
 
@@ -452,42 +421,13 @@ fn translate_output(event: &mut [u8], outgoing: &mut Outgoing) -> Option<usize> 
     let id = *data.first()?;
 
     match id {
-        // The driver's wired set-state. Merge it into the level we keep and
-        // send the Bluetooth form; the merge decides which fields the driver
-        // is actually allowed to set.
-        WIRED_OUTPUT_ID => {
-            if size != WIRED_OUTPUT_LEN {
-                return Some(DROPPED);
-            }
-            let changed = output::merge_wired_output(&mut outgoing.state, &data[1..]);
-            if !changed {
-                // Nothing moved, so there is nothing worth an airtime slot.
-                // Sending it anyway is how 53 identical reports a second ended
-                // up on the wire earlier in this project. Returning `None`
-                // here would be worse than useless: it means "leave the event
-                // alone", and the event is a raw `0x02` the controller does
-                // not understand. Measured, exactly that leaked onto the air.
-                return Some(DROPPED);
-            }
-            let mut report = [0u8; SET_STATE_LEN];
-            let state = outgoing.state;
-            output::build_set_state(&state, 0, &mut report);
-            outgoing.stamp(&mut report);
-            event[OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + SET_STATE_LEN].copy_from_slice(&report);
-            event[OFF_OUTPUT_SIZE..OFF_OUTPUT_SIZE + 2]
-                .copy_from_slice(&(SET_STATE_LEN as u16).to_ne_bytes());
-            count_output();
-            Some(SET_STATE_LEN)
-        }
-        // A complete set-state report from the daemon is the newest level for
-        // every field. Adopt it before stamping so a later partial report from
-        // hid-playstation merges onto this state rather than an old default.
         SET_STATE_ID => {
-            if !outgoing.adopt_set_state(data) {
+            if size != SET_STATE_LEN {
                 return Some(DROPPED);
             }
             let report = event.get_mut(OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + size)?;
             outgoing.stamp(report);
+            count_output();
             Some(size)
         }
         // Audio reports carry no persistent set-state block. Their exact
@@ -497,11 +437,13 @@ fn translate_output(event: &mut [u8], outgoing: &mut Outgoing) -> Option<usize> 
         AUDIO_STATUS_ID if size == AUDIO_STATUS_LEN => {
             let report = event.get_mut(OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + size)?;
             outgoing.stamp(report);
+            count_output();
             Some(size)
         }
         AUDIO_RT_ID if size == AUDIO_RT_LEN => {
             let report = event.get_mut(OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + size)?;
             outgoing.stamp(report);
+            count_output();
             Some(size)
         }
         AUDIO_STATUS_ID | AUDIO_RT_ID => Some(DROPPED),
@@ -520,15 +462,15 @@ fn count_output() {
     }
 }
 
-/// Rewrite the event in place: declare the native USB identity and descriptor.
+/// Rewrite the event in place as a private raw-only transport.
 ///
 /// Returns false if the buffer cannot hold the descriptor, in which case the
 /// caller passes the original through untouched.
 fn rewrite(buffer: &mut [u8]) -> bool {
-    let wanted = OFF_RD_DATA + WIRED_REPORT_DESCRIPTOR.len();
+    let wanted = OFF_RD_DATA + INTERNAL_HID_REPORT_DESCRIPTOR.len();
     if buffer.len() < wanted {
         note!(
-            "event is {} bytes, the wired descriptor needs {wanted}; passing through",
+            "event is {} bytes, the internal descriptor needs {wanted}; passing through",
             buffer.len()
         );
         return false;
@@ -537,18 +479,24 @@ fn rewrite(buffer: &mut [u8]) -> bool {
     let was_size = u16::from_ne_bytes(buffer[OFF_RD_SIZE..OFF_RD_SIZE + 2].try_into().unwrap());
 
     buffer[OFF_NAME..OFF_NAME + NAME_LEN].fill(0);
-    buffer[OFF_NAME..OFF_NAME + NATIVE_NAME.len()].copy_from_slice(NATIVE_NAME);
-    buffer[OFF_BUS..OFF_BUS + 2].copy_from_slice(&BUS_USB.to_ne_bytes());
-    buffer[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&NATIVE_HID_VERSION.to_ne_bytes());
-    buffer[OFF_COUNTRY..OFF_COUNTRY + 4].copy_from_slice(&NATIVE_COUNTRY.to_ne_bytes());
+    buffer[OFF_NAME..OFF_NAME + INTERNAL_HID_NAME.len()]
+        .copy_from_slice(INTERNAL_HID_NAME.as_bytes());
+    buffer[OFF_BUS..OFF_BUS + 2].copy_from_slice(&INTERNAL_HID_BUS.to_ne_bytes());
+    buffer[OFF_VENDOR..OFF_VENDOR + 4]
+        .copy_from_slice(&u32::from(INTERNAL_HID_VENDOR).to_ne_bytes());
+    buffer[OFF_PRODUCT..OFF_PRODUCT + 4]
+        .copy_from_slice(&u32::from(INTERNAL_HID_PRODUCT).to_ne_bytes());
+    buffer[OFF_VERSION..OFF_VERSION + 4]
+        .copy_from_slice(&u32::from(INTERNAL_HID_VERSION).to_ne_bytes());
+    buffer[OFF_COUNTRY..OFF_COUNTRY + 4].copy_from_slice(&INTERNAL_COUNTRY.to_ne_bytes());
     buffer[OFF_RD_SIZE..OFF_RD_SIZE + 2]
-        .copy_from_slice(&(WIRED_REPORT_DESCRIPTOR.len() as u16).to_ne_bytes());
-    buffer[OFF_RD_DATA..OFF_RD_DATA + WIRED_REPORT_DESCRIPTOR.len()]
-        .copy_from_slice(&WIRED_REPORT_DESCRIPTOR);
+        .copy_from_slice(&(INTERNAL_HID_REPORT_DESCRIPTOR.len() as u16).to_ne_bytes());
+    buffer[OFF_RD_DATA..OFF_RD_DATA + INTERNAL_HID_REPORT_DESCRIPTOR.len()]
+        .copy_from_slice(&INTERNAL_HID_REPORT_DESCRIPTOR);
 
     note!(
-        "DualSense: bus {was_bus} -> {BUS_USB}, descriptor {was_size} -> {} bytes",
-        WIRED_REPORT_DESCRIPTOR.len()
+        "DualSense: bus {was_bus} -> {INTERNAL_HID_BUS}, descriptor {was_size} -> {} bytes",
+        INTERNAL_HID_REPORT_DESCRIPTOR.len()
     );
     true
 }
@@ -805,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn create2_is_rewritten_to_the_native_usb_hid_identity() {
+    fn create2_is_rewritten_to_the_private_raw_transport_identity() {
         let mut event = vec![0u8; OFF_RD_DATA + 321];
         let bluetooth_name = b"DualSense Wireless Controller";
         event[0..4].copy_from_slice(&UHID_CREATE2.to_ne_bytes());
@@ -818,27 +766,38 @@ mod tests {
         event[OFF_COUNTRY..OFF_COUNTRY + 4].copy_from_slice(&33u32.to_ne_bytes());
 
         assert!(rewrite(&mut event));
-        assert_eq!(&event[OFF_NAME..OFF_NAME + NATIVE_NAME.len()], NATIVE_NAME);
-        assert_eq!(event[OFF_NAME + NATIVE_NAME.len()], 0);
+        assert_eq!(
+            &event[OFF_NAME..OFF_NAME + INTERNAL_HID_NAME.len()],
+            INTERNAL_HID_NAME.as_bytes()
+        );
+        assert_eq!(event[OFF_NAME + INTERNAL_HID_NAME.len()], 0);
         assert_eq!(
             u16::from_ne_bytes(event[OFF_BUS..OFF_BUS + 2].try_into().unwrap()),
-            BUS_USB
+            INTERNAL_HID_BUS
+        );
+        assert_eq!(
+            u32::from_ne_bytes(event[OFF_VENDOR..OFF_VENDOR + 4].try_into().unwrap()),
+            u32::from(INTERNAL_HID_VENDOR)
+        );
+        assert_eq!(
+            u32::from_ne_bytes(event[OFF_PRODUCT..OFF_PRODUCT + 4].try_into().unwrap()),
+            u32::from(INTERNAL_HID_PRODUCT)
         );
         assert_eq!(
             u32::from_ne_bytes(event[OFF_VERSION..OFF_VERSION + 4].try_into().unwrap()),
-            NATIVE_HID_VERSION
+            u32::from(INTERNAL_HID_VERSION)
         );
         assert_eq!(
             u32::from_ne_bytes(event[OFF_COUNTRY..OFF_COUNTRY + 4].try_into().unwrap()),
-            NATIVE_COUNTRY
+            INTERNAL_COUNTRY
         );
         assert_eq!(
             u16::from_ne_bytes(event[OFF_RD_SIZE..OFF_RD_SIZE + 2].try_into().unwrap()) as usize,
-            WIRED_REPORT_DESCRIPTOR.len()
+            INTERNAL_HID_REPORT_DESCRIPTOR.len()
         );
         assert_eq!(
-            &event[OFF_RD_DATA..OFF_RD_DATA + WIRED_REPORT_DESCRIPTOR.len()],
-            &WIRED_REPORT_DESCRIPTOR
+            &event[OFF_RD_DATA..OFF_RD_DATA + INTERNAL_HID_REPORT_DESCRIPTOR.len()],
+            &INTERNAL_HID_REPORT_DESCRIPTOR
         );
     }
 
@@ -1032,35 +991,23 @@ mod tests {
     }
 
     #[test]
-    fn daemon_set_state_becomes_the_base_for_later_driver_merges() {
+    fn private_transport_accepts_only_complete_bluetooth_set_state() {
         let mut outgoing = Outgoing::new(None);
-        let mut state = output::DEFAULT_SET_STATE;
-        // RGB occupies bytes 44..47 of the persistent set-state block.
-        state[44..47].copy_from_slice(&[0x5a, 0x6b, 0x7c]);
         let mut daemon = [0u8; SET_STATE_LEN];
-        output::build_set_state(&state, 0, &mut daemon);
+        daemon[0] = SET_STATE_ID;
         let mut event = output_event(&daemon);
 
         assert_eq!(
             translate_output(&mut event, &mut outgoing),
             Some(SET_STATE_LEN)
         );
-        assert_eq!(outgoing.state, state);
+        let translated = &event[OFF_OUTPUT_DATA..OFF_OUTPUT_DATA + SET_STATE_LEN];
+        assert_eq!(translated[0], SET_STATE_ID);
+        assert!(crc::verify(translated));
 
-        let mut wired = [0u8; WIRED_OUTPUT_LEN];
-        wired[0] = WIRED_OUTPUT_ID;
-        wired[1 + output::FLAGS0] =
-            output::ENABLE_RUMBLE_EMULATION | output::USE_RUMBLE_NOT_HAPTICS;
-        wired[1 + output::RUMBLE_RIGHT] = 0x22;
-        wired[1 + output::RUMBLE_LEFT] = 0x33;
+        let mut wired = [0u8; 48];
+        wired[0] = 0x02;
         let mut event = output_event(&wired);
-
-        assert_eq!(
-            translate_output(&mut event, &mut outgoing),
-            Some(SET_STATE_LEN)
-        );
-        assert_eq!(&outgoing.state[44..47], &[0x5a, 0x6b, 0x7c]);
-        assert_eq!(outgoing.state[output::RUMBLE_RIGHT], 0x22);
-        assert_eq!(outgoing.state[output::RUMBLE_LEFT], 0x33);
+        assert_eq!(translate_output(&mut event, &mut outgoing), Some(DROPPED));
     }
 }

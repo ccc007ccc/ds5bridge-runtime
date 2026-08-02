@@ -8,7 +8,8 @@ DS5Bridge Runtime 由一个特权 Linux 前台进程和一个独立的 BlueZ pre
 ```text
 bluetoothd
   +-- libds5bridge_bluez_hook.so
-        +-- 改写 DualSense UHID 身份与报告封装
+        +-- 创建私有、只保留 raw 通道的 UHID 传输
+        +-- 把蓝牙报告改写为 runtime 使用的有线封装
         +-- 把麦克风 Opus 帧发送到 <runtime-dir>/mic-*.sock
 
 ds5bridge-runtime
@@ -39,8 +40,8 @@ WirePlumber 策略、界面、更新和卸载。
 
 启动顺序保证半成品 USB 手柄不会被主机看到：
 
-1. 在 UHID sysfs 树下发现且只发现一个经过 hook 的蓝牙 DualSense。
-2. 建立按蓝牙地址限定的临时 claim，使游戏无法打开真实节点。
+1. 在 UHID sysfs 树下发现且只发现一个 DS5Bridge 私有传输。
+2. 建立按蓝牙地址限定的临时 claim，使只有 runtime 能打开 hidraw。
 3. 获取所有权锁，只恢复带有精确 runtime 标记的拓扑。
 4. 读取必需 Feature 报告并生成不冲突的虚拟 MAC。
 5. 创建 ConfigFS function、挂载 FunctionFS 并打开两个 HID 端点。
@@ -53,9 +54,11 @@ WirePlumber 策略、界面、更新和卸载。
 
 ## 数据通路
 
-输入是事件驱动的。Hook 把蓝牙报告转换成有线格式 UHID 报告；runtime 从
-hidraw 读取并通过 FunctionFS 发布。固定 250/500 Hz 模式可以重复最近状态，
-`realtime` 每个新状态只发送一次。
+输入是事件驱动的。Hook 在一个 vendor-defined `BUS_VIRTUAL` UHID 设备上把
+蓝牙报告转换成有线格式。该内部描述符只注册 hidraw，不注册手柄、触摸板、
+电池、LED 或 Sony 控制器。Runtime 从 hidraw 读取并通过 FunctionFS 发布；
+只有最终 VHCI 复合设备使用 Sony `054c:0ce6` 并绑定 `hid-playstation`。固定
+250/500 Hz 模式可以重复最近状态，`realtime` 每个新状态只发送一次。
 
 所有手柄输出由一个 writer 发送。普通震动、灯光、自适应扳机、扬声器包和触觉
 共享序列号与持久 set-state，不允许多个生产者独立写蓝牙节点。队列有界，陈旧

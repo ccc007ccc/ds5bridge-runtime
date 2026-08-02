@@ -8,6 +8,7 @@ interface, installer, package manager, kernel builder, or service manager.
 
 ```text
 BlueZ + ds5bridge-bluez-hook
+        +-- private raw-only UHID transport
         |
         v
 ds5bridge-runtime --runtime-dir R --state-dir S
@@ -25,8 +26,8 @@ separate repository and is not part of this one.
 ## What Is Included
 
 - `ds5bridge-core`: protocol, USB descriptors, CRC, telemetry and diagnostics.
-- `ds5bridge-linux-io`: hidraw, transport, FunctionFS and temporary controller
-  access claims.
+- `ds5bridge-linux-io`: private hidraw transport, FunctionFS and temporary
+  controller access claims.
 - `ds5bridge-audio`: ALSA, Opus and fixed-buffer audio/haptics processing.
 - `ds5bridge-runtime`: the supervisor, native session and control server.
 - `ds5bridge-bluez-hook`: the independent `cdylib` injected into BlueZ.

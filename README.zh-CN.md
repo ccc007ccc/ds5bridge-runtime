@@ -8,6 +8,7 @@ DualSense 暴露成一个原生 USB DualSense。本仓库不包含前端、安�
 
 ```text
 BlueZ + ds5bridge-bluez-hook
+        +-- 私有、只保留 raw 通道的 UHID 传输
         |
         v
 ds5bridge-runtime --runtime-dir R --state-dir S
@@ -24,7 +25,7 @@ Runtime 是下游产品使用的组件。例如 SteamOS 可以由独立仓库中
 ## 包含内容
 
 - `ds5bridge-core`：协议、USB 描述符、CRC、telemetry 和诊断。
-- `ds5bridge-linux-io`：hidraw、传输、FunctionFS 和临时手柄访问 claim。
+- `ds5bridge-linux-io`：私有 hidraw 传输、FunctionFS 和临时手柄访问 claim。
 - `ds5bridge-audio`：ALSA、Opus 以及固定缓冲音频/触觉处理。
 - `ds5bridge-runtime`：supervisor、原生会话和控制服务。
 - `ds5bridge-bluez-hook`：注入 BlueZ 的独立 `cdylib`。

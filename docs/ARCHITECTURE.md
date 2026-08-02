@@ -8,7 +8,8 @@ preload library. It is intentionally not a complete end-user application.
 ```text
 bluetoothd
   +-- libds5bridge_bluez_hook.so
-        +-- rewrites DualSense UHID identity and report framing
+        +-- creates a private raw-only UHID transport
+        +-- rewrites Bluetooth reports to the runtime's wired framing
         +-- sends microphone Opus frames to <runtime-dir>/mic-*.sock
 
 ds5bridge-runtime
@@ -41,8 +42,8 @@ updates and uninstall behavior.
 The ordered startup prevents a half-created USB controller from becoming
 visible:
 
-1. Discover exactly one hooked Bluetooth DualSense below the UHID sysfs tree.
-2. Create an address-scoped volatile claim so games cannot open the real nodes.
+1. Discover exactly one private DS5Bridge transport below the UHID sysfs tree.
+2. Create an address-scoped volatile claim so only the runtime can open hidraw.
 3. Acquire an ownership lock and recover only topology carrying the exact
    runtime marker.
 4. Read required Feature reports and derive the non-colliding virtual MAC.
@@ -59,8 +60,11 @@ explicit ownership-checked recovery succeeds.
 ## Data Paths
 
 Input is event-driven. The hook converts Bluetooth reports into wired-format
-UHID reports; the runtime reads hidraw and publishes fresh reports through
-FunctionFS. Fixed 250/500 Hz modes may repeat the newest state, while
+reports on a vendor-defined `BUS_VIRTUAL` UHID device. That descriptor is
+raw-only: it registers hidraw but no joystick, touchpad, battery, LED or Sony
+controller. The runtime reads hidraw and publishes fresh reports through
+FunctionFS. Only the final VHCI composite uses Sony `054c:0ce6` and binds
+`hid-playstation`. Fixed 250/500 Hz modes may repeat the newest state, while
 `realtime` forwards each new state once.
 
 All controller output uses one writer. Rumble, lights, adaptive triggers,

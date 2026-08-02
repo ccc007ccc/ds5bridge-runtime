@@ -90,13 +90,17 @@ battery、RGB 和五个 player LED。
 能力版本。蓝牙报告末四字节是 seed `0xa3` 的 CRC，USB 为四个零。hook 验证
 CRC 后保留实体字段，只转换尾部；未知 ID、错误长度或错误 CRC 不得伪造。
 
-## 桥接复现范围
+## 私有 hook 与原生后端的复现范围
 
-hook 可复现 Sony 名称、`BUS_USB`、VID/PID、HID 1.11、country 0、289 字节
-描述符、输入子设备、电池和灯光，并保留当前手柄自己的硬件/固件。
+早期资格构建曾临时让 hook 后的 UHID 源使用完整 Sony USB 身份，以便用
+`hid-playstation` 验证报告转换与 Feature 数据。生产路径不再公开该源：它改用
+项目私有的 `BUS_VIRTUAL` 身份和 207 字节 vendor-defined 描述符，只注册
+hidraw，不注册输入子设备、电池、灯光或第二个 Sony DualSense；当前手柄自己的
+硬件/固件数据仍原样保留。
 
 UHID 本身不能创建 USB 父设备、USB Audio 或 ISO 端点。当前 native candidate
-通过项目 HCD/UDC，把实测 UAC1 与 FunctionFS HID 放在同一 USB 父设备下。
+通过项目 HCD/UDC，把实测 UAC1 与 FunctionFS HID 放在同一 USB 父设备下；
+只有这个最终 VHCI 复合设备允许公开 Sony `054c:0ce6`。
 2026-07-28 的受控 Sony session 通过了描述符 hash、`iSerial=0`、
 `hid-playstation` Feature、四个输入子设备、battery/LED、主机 USB 声卡和
 Sony UCM。

@@ -1,15 +1,15 @@
-//! Take a Bluetooth DualSense away from unprivileged programs.
+//! Reserve the private Bluetooth transport for the bridge runtime.
 //!
-//! The bridge republishes the controller as a virtual wired device, so the real
-//! Bluetooth one has to become invisible to Steam and to games.  Everything
-//! here is reversible and nothing is written outside `/run`, which is a tmpfs,
-//! so an OS update has nothing to inherit.
+//! The BlueZ hook gives its UHID source a private virtual identity and a
+//! raw-only descriptor. This layer additionally removes desktop access to its
+//! hidraw node and revokes descriptors opened before the runtime started.
+//! Everything is reversible and nothing is written outside `/run`, which is a
+//! tmpfs, so an OS update has nothing to inherit.
 //!
 //! # How access is granted in the first place
 //!
-//! `60-steam-input.rules` and `70-uaccess.rules` tag PlayStation devices with
-//! `uaccess`.  `73-seat-late.rules` is what turns that tag into an ACL for the
-//! logged-in user:
+//! Distribution rules may tag HID devices with `uaccess`. `73-seat-late.rules`
+//! is what turns that tag into an ACL for the logged-in user:
 //!
 //! ```text
 //! TAG=="uaccess", ENV{MAJOR}!="", RUN{builtin}+="uaccess"
@@ -32,6 +32,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ds5bridge_core::protocol::{INTERNAL_HID_BUS, INTERNAL_HID_PRODUCT, INTERNAL_HID_VENDOR};
 use rustix::fs::{flock, linkat, openat, AtFlags, FlockOperation, Mode, OFlags, CWD};
 
 /// Sorts after the rules that add the `uaccess` tag and before 73-seat-late,
@@ -41,15 +42,10 @@ use rustix::fs::{flock, linkat, openat, AtFlags, FlockOperation, Mode, OFlags, C
 const RULE_PREFIX: &str = "72-ds5bridge-claim";
 const RULE_DIRS: [&str; 1] = ["/run/udev/rules.d"];
 
-const SONY_VENDOR: &str = "054c";
-const DUALSENSE_PRODUCT: &str = "0ce6";
-/// The hook changes the UHID identity to `BUS_USB`; requiring UHID ancestry is
-/// what distinguishes it from a cabled or native-gadget controller.
-const BUS_HOOKED_USB: &str = "0003";
-
 const UHID_ROOT: &str = "/sys/devices/virtual/misc/uhid";
-/// `hid-playstation`'s sysfs bind interface.
-const PLAYSTATION_DRIVER: &str = "/sys/bus/hid/drivers/playstation";
+/// The private source is intentionally handled by the generic HID driver, not
+/// `hid-playstation`; only the final VHCI device may bind the Sony driver.
+const INTERNAL_HID_DRIVER: &str = "/sys/bus/hid/drivers/hid-generic";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -101,36 +97,23 @@ fn is_root() -> bool {
     unsafe { libc::getuid() == 0 }
 }
 
-/// Directories under `/sys/devices/virtual/misc/uhid` for Bluetooth DualSense
-/// HID devices.  BlueZ publishes Bluetooth HID through uhid, so this is where
-/// they appear; a USB controller lives elsewhere and is never matched.
-/// The controller's address, read from sysfs.
+/// The controller address carried by the HID parent uevent.
 ///
-/// NOT from `<hid>/uniq`: on this kernel the uhid HID device exposes no such
-/// attribute at all, which a first version discovered the hard way — its
-/// per-address filter matched nothing, the live-node strip stripped nothing,
-/// and Steam saw two controllers whose duelling touchpads threw the desktop
-/// cursor around the screen. The input children do expose `uniq`, so it is
-/// read from the first of those.
+/// UHID does not expose a `<hid>/uniq` sysfs attribute. The old public gamepad
+/// descriptor happened to create input children from which it could be read;
+/// the raw-only internal descriptor correctly creates no such children, so the
+/// parent `HID_UNIQ` is the stable source of truth.
 fn read_uniq(hid_dir: &Path) -> Option<String> {
-    let inputs = fs::read_dir(hid_dir.join("input")).ok()?;
-    for input in inputs.flatten() {
-        if let Ok(uniq) = fs::read_to_string(input.path().join("uniq")) {
-            if let Ok(uniq) = normalize_address(uniq.trim()) {
-                return Some(uniq);
-            }
-        }
-    }
-    None
+    let uevent = fs::read_to_string(hid_dir.join("uevent")).ok()?;
+    let uniq = uevent
+        .lines()
+        .find_map(|line| line.strip_prefix("HID_UNIQ="))?;
+    normalize_address(uniq.trim()).ok()
 }
 
-fn hooked_dualsense_dirs() -> Vec<PathBuf> {
-    let prefix = format!(
-        "{}:{}:{}.",
-        BUS_HOOKED_USB,
-        SONY_VENDOR.to_ascii_uppercase(),
-        DUALSENSE_PRODUCT.to_ascii_uppercase()
-    );
+fn hooked_transport_dirs() -> Vec<PathBuf> {
+    let prefix =
+        format!("{INTERNAL_HID_BUS:04X}:{INTERNAL_HID_VENDOR:04X}:{INTERNAL_HID_PRODUCT:04X}.");
     let Ok(entries) = fs::read_dir(UHID_ROOT) else {
         return Vec::new();
     };
@@ -151,7 +134,7 @@ pub fn discover_hooked_for(uniq: &str) -> Vec<Node> {
     let Ok(wanted) = normalize_address(uniq) else {
         return Vec::new();
     };
-    let mut nodes: Vec<Node> = hooked_dualsense_dirs()
+    let mut nodes: Vec<Node> = hooked_transport_dirs()
         .iter()
         .filter(|dir| read_uniq(dir).as_deref() == Some(wanted.as_str()))
         .flat_map(|dir| collect_nodes(dir))
@@ -216,16 +199,19 @@ fn rules_dir() -> Option<PathBuf> {
 
 fn hooked_rule_text(uniq: &str) -> String {
     let input_scope = format!("ATTRS{{uniq}}==\"{}\", ", uniq.to_ascii_lowercase());
+    let hidraw_scope = format!(
+        "IMPORT{{parent}}=\"HID_UNIQ\", ENV{{HID_UNIQ}}==\"{}\", ",
+        uniq.to_ascii_lowercase()
+    );
     format!(
         concat!(
-            "# ds5bridge: hand one hooked Bluetooth DualSense to the native bridge.\n",
+            "# ds5bridge: reserve one private Bluetooth transport for the runtime.\n",
             "#\n",
-            "# BUS_USB is safe here only because DEVPATH requires BlueZ's UHID\n",
-            "# ancestry. A cabled controller and the native USB gadget live under\n",
-            "# physical/platform USB paths and cannot match either rule.\n",
+            "# The private BUS_VIRTUAL identity exists only below BlueZ's UHID\n",
+            "# ancestry. Physical USB and the public VHCI device cannot match.\n",
             "SUBSYSTEM==\"hidraw\", ",
             "DEVPATH==\"/devices/virtual/misc/uhid/{bus}:{vendor}:{product}.*/hidraw/hidraw*\", \\\n",
-            "TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\"\n",
+            "{hidraw_scope}TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\"\n",
             "SUBSYSTEM==\"input\", ",
             "KERNEL==\"event*|js*|mouse*\", ",
             "DEVPATH==\"/devices/virtual/misc/uhid/{bus}:{vendor}:{product}.*/input/input*/*\", \\\n",
@@ -237,11 +223,60 @@ fn hooked_rule_text(uniq: &str) -> String {
             "ENV{{ID_INPUT_ACCELEROMETER}}=\"\", ",
             "ENV{{LIBINPUT_IGNORE_DEVICE}}=\"1\"\n",
         ),
-        bus = BUS_HOOKED_USB,
-        vendor = SONY_VENDOR.to_ascii_uppercase(),
-        product = DUALSENSE_PRODUCT.to_ascii_uppercase(),
+        bus = format_args!("{INTERNAL_HID_BUS:04X}"),
+        vendor = format_args!("{INTERNAL_HID_VENDOR:04X}"),
+        product = format_args!("{INTERNAL_HID_PRODUCT:04X}"),
+        hidraw_scope = hidraw_scope,
         scope = input_scope,
     )
+}
+
+/// Exact volatile rule emitted by runtime 0.2.0-alpha.4 and earlier.
+///
+/// Keeping this one immutable spelling lets a new runtime safely replace or
+/// remove a claim left across an interrupted plugin update. Anything else at
+/// the same path remains foreign and is never touched.
+fn legacy_hooked_rule_text(uniq: &str) -> String {
+    let input_scope = format!("ATTRS{{uniq}}==\"{}\", ", uniq.to_ascii_lowercase());
+    format!(
+        concat!(
+            "# ds5bridge: hand one hooked Bluetooth DualSense to the native bridge.\n",
+            "#\n",
+            "# BUS_USB is safe here only because DEVPATH requires BlueZ's UHID\n",
+            "# ancestry. A cabled controller and the native USB gadget live under\n",
+            "# physical/platform USB paths and cannot match either rule.\n",
+            "SUBSYSTEM==\"hidraw\", ",
+            "DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/hidraw/hidraw*\", \\\n",
+            "TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\"\n",
+            "SUBSYSTEM==\"input\", ",
+            "KERNEL==\"event*|js*|mouse*\", ",
+            "DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/input/input*/*\", \\\n",
+            "{scope}TAG-=\"uaccess\", MODE=\"0600\", OWNER=\"root\", \\\n",
+            "ENV{{ID_INPUT}}=\"\", ENV{{ID_INPUT_JOYSTICK}}=\"\", \\\n",
+            "ENV{{ID_INPUT_TOUCHPAD}}=\"\", ",
+            "ENV{{ID_INPUT_POINTINGSTICK}}=\"\", \\\n",
+            "ENV{{ID_INPUT_MOUSE}}=\"\", ENV{{ID_INPUT_KEY}}=\"\", \\\n",
+            "ENV{{ID_INPUT_ACCELEROMETER}}=\"\", ",
+            "ENV{{LIBINPUT_IGNORE_DEVICE}}=\"1\"\n",
+        ),
+        scope = input_scope,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HookedRuleVersion {
+    Current,
+    Legacy,
+}
+
+fn classify_hooked_rule_text(actual: &str, address: &str) -> Option<HookedRuleVersion> {
+    if actual == hooked_rule_text(address) {
+        Some(HookedRuleVersion::Current)
+    } else if actual == legacy_hooked_rule_text(address) {
+        Some(HookedRuleVersion::Legacy)
+    } else {
+        None
+    }
 }
 
 fn hooked_rule_file_name(uniq: &str) -> String {
@@ -359,6 +394,24 @@ fn create_rule_atomically(path: &Path, text: &str) -> io::Result<()> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn replace_owned_rule(path: &Path, previous: &str, replacement: &str) -> Result<()> {
+    if !validate_rule_contents(path, previous)? {
+        return Err(Error::ForeignRule(path.to_owned()));
+    }
+    fs::remove_file(path)?;
+    if let Err(primary) = create_rule_atomically(path, replacement) {
+        let rollback = create_rule_atomically(path, previous).map_err(Error::Io);
+        return Err(match rollback {
+            Ok(()) => Error::Io(primary),
+            Err(rollback) => Error::Cleanup(format!(
+                "replace {}: {primary}; restore previous rule: {rollback}",
+                path.display()
+            )),
+        });
+    }
+    Ok(())
 }
 
 fn udevadm_best_effort<S: AsRef<std::ffi::OsStr>>(args: &[S]) {
@@ -598,10 +651,13 @@ fn strip_live_node(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_hooked_rule(path: &Path, address: &str) -> Result<bool> {
+fn read_owned_hooked_rule(
+    path: &Path,
+    address: &str,
+) -> Result<Option<(HookedRuleVersion, String)>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_file()
@@ -611,10 +667,10 @@ fn validate_hooked_rule(path: &Path, address: &str) -> Result<bool> {
     {
         return Err(Error::ForeignRule(path.to_owned()));
     }
-    if fs::read_to_string(path)? != hooked_rule_text(address) {
-        return Err(Error::ForeignRule(path.to_owned()));
-    }
-    Ok(true)
+    let text = fs::read_to_string(path)?;
+    let version = classify_hooked_rule_text(&text, address)
+        .ok_or_else(|| Error::ForeignRule(path.to_owned()))?;
+    Ok(Some((version, text)))
 }
 
 /// Remove only the stale native-hook claim for one controller.
@@ -630,13 +686,10 @@ pub fn clear_stale_hooked_for(uniq: &str) -> Result<bool> {
     let name = hooked_rule_file_name(&address);
     let path = rules_dir().ok_or(Error::NoRulesDir)?.join(&name);
     let _lock = acquire_claim_lock(&path, &address)?;
-    if !validate_hooked_rule(&path, &address)? {
+    let Some((_, text)) = read_owned_hooked_rule(&path, &address)? else {
         return Ok(false);
-    }
-    remove_rules_then_restore(
-        &[(path, hooked_rule_text(&address))],
-        restore_access_checked,
-    )?;
+    };
+    remove_rules_then_restore(&[(path, text)], restore_access_checked)?;
     Ok(true)
 }
 
@@ -669,8 +722,8 @@ pub fn clear_stale_hooked() -> Result<bool> {
         let address =
             hooked_address_from_rule_name(&name).ok_or_else(|| Error::ForeignRule(entry.path()))?;
         locks.push(acquire_claim_lock(&entry.path(), &address)?);
-        if validate_hooked_rule(&entry.path(), &address)? {
-            owned.push((entry.path(), hooked_rule_text(&address)));
+        if let Some((_, text)) = read_owned_hooked_rule(&entry.path(), &address)? {
+            owned.push((entry.path(), text));
         }
     }
     let removed = !owned.is_empty();
@@ -692,10 +745,16 @@ pub struct Claim {
 }
 
 impl Claim {
-    /// Claim a Bluetooth controller after the UHID hook has changed its bus to
-    /// USB. The generated rule is path-scoped to UHID so real USB devices are
-    /// never affected.
+    /// Claim the private UHID transport for one Bluetooth controller. The
+    /// generated rule is path-scoped to the project's virtual identity, so
+    /// physical USB and the public VHCI device are never affected.
     pub fn engage_hooked_for(uniq: &str) -> Result<Self> {
+        enum Setup {
+            Adopted,
+            Created,
+            Migrated(String),
+        }
+
         let address = normalize_address(uniq)?;
         if !is_root() {
             return Err(Error::NeedRoot("claiming the controller"));
@@ -704,25 +763,31 @@ impl Claim {
         let rule_path = dir.join(hooked_rule_file_name(&address));
         let text = hooked_rule_text(&address);
         let claim_lock = acquire_claim_lock(&rule_path, &address)?;
-        let adopted = validate_hooked_rule(&rule_path, &address)?;
-        if !adopted {
-            create_rule_atomically(&rule_path, &text)?;
-        }
-        if let Err(error) = reload_rules_checked() {
-            if !adopted {
-                if let Err(rollback) = fs::remove_file(&rule_path) {
-                    return Err(Error::Io(io::Error::other(format!(
-                        "{error}; remove failed claim rule {}: {rollback}",
-                        rule_path.display()
-                    ))));
-                }
-                if let Err(rollback) = reload_rules_checked() {
-                    return Err(Error::Io(io::Error::other(format!(
-                        "{error}; reload after removing failed claim rule: {rollback}"
-                    ))));
-                }
+        let setup = match read_owned_hooked_rule(&rule_path, &address)? {
+            None => {
+                create_rule_atomically(&rule_path, &text)?;
+                Setup::Created
             }
-            return Err(error);
+            Some((HookedRuleVersion::Current, _)) => Setup::Adopted,
+            Some((HookedRuleVersion::Legacy, legacy)) => {
+                replace_owned_rule(&rule_path, &legacy, &text)?;
+                Setup::Migrated(legacy)
+            }
+        };
+        if let Err(error) = reload_rules_checked() {
+            let rollback = match setup {
+                Setup::Adopted => Ok(()),
+                Setup::Created => validate_rule_contents(&rule_path, &text).and_then(|owned| {
+                    if !owned {
+                        return Err(Error::ForeignRule(rule_path.clone()));
+                    }
+                    fs::remove_file(&rule_path)?;
+                    reload_rules_checked()
+                }),
+                Setup::Migrated(legacy) => replace_owned_rule(&rule_path, &text, &legacy)
+                    .and_then(|()| reload_rules_checked()),
+            };
+            return Err(rule_restore_error(error, rollback));
         }
 
         let mut claim = Claim {
@@ -841,12 +906,12 @@ impl Drop for Claim {
 /// that program is usually Steam, which starts long before any of this and
 /// then shows the user two controllers for the rest of the session.
 ///
-/// Unbinding the HID driver destroys the hidraw and input nodes outright, and
-/// with them every descriptor onto them. Rebinding recreates them, and by
-/// then the claim's rule is installed, so they are born hidden.
+/// Unbinding the generic HID driver destroys the hidraw node outright, and
+/// with it every descriptor onto it. Rebinding recreates it, and by then the
+/// claim's rule is installed, so it is born private.
 ///
 /// This does **not** disconnect the controller. The Bluetooth link belongs to
-/// BlueZ, which owns the uhid device; `hid-playstation` merely binds to it.
+/// BlueZ, which owns the uhid device; `hid-generic` merely binds to it.
 /// Verified on hardware: `Connected: yes` throughout, no re-pairing, and the
 /// controller never powers down — which matters, because a DualSense that is
 /// actually disconnected goes dark and has to be woken by hand.
@@ -855,11 +920,11 @@ impl Drop for Claim {
 /// fails, the caller reports startup failure instead of falling back to a
 /// second device backend.
 pub fn recycle_hooked_nodes(uniq: &str) -> bool {
-    recycle_dirs(hooked_dualsense_dirs(), uniq)
+    recycle_dirs(hooked_transport_dirs(), uniq)
 }
 
 fn recycle_dirs(dirs: Vec<PathBuf>, uniq: &str) -> bool {
-    let driver = Path::new(PLAYSTATION_DRIVER);
+    let driver = Path::new(INTERNAL_HID_DRIVER);
     if !driver.is_dir() {
         return false;
     }
@@ -893,23 +958,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hooked_claim_is_scoped_to_uhid_and_not_generic_usb() {
+    fn hooked_claim_is_scoped_to_the_private_uhid_transport() {
         let rule = hooked_rule_text("00:11:22:33:44:55");
         assert!(rule
-            .contains("DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/hidraw/hidraw*\""));
+            .contains("DEVPATH==\"/devices/virtual/misc/uhid/0006:4453:3542.*/hidraw/hidraw*\""));
+        assert!(rule.contains("IMPORT{parent}=\"HID_UNIQ\""));
+        assert!(rule.contains("ENV{HID_UNIQ}==\"00:11:22:33:44:55\""));
         assert!(rule.contains("ATTRS{uniq}==\"00:11:22:33:44:55\""));
         assert!(rule.contains("KERNEL==\"event*|js*|mouse*\""));
         assert!(rule
-            .contains("DEVPATH==\"/devices/virtual/misc/uhid/0003:054C:0CE6.*/input/input*/*\""));
-        assert!(!rule.contains("ATTRS{id/bustype}==\"0003\""));
+            .contains("DEVPATH==\"/devices/virtual/misc/uhid/0006:4453:3542.*/input/input*/*\""));
+        assert!(!rule.contains("054C:0CE6"));
         assert!(!rule.contains("/sys/bus/usb"));
         assert!(rule.lines().all(|line| !line.trim_start().starts_with('+')));
-        assert!(rule
-            .lines()
-            .any(|line| line.trim_start().starts_with("TAG-=\"uaccess\"")));
+        assert!(rule.contains("TAG-=\"uaccess\""));
         assert!(rule
             .lines()
             .any(|line| line.trim_start().starts_with("ENV{ID_INPUT}=\"\"")));
+    }
+
+    #[test]
+    fn interrupted_updates_accept_only_the_exact_previous_claim_spelling() {
+        let address = "00:11:22:33:44:55";
+        assert_eq!(
+            classify_hooked_rule_text(&hooked_rule_text(address), address),
+            Some(HookedRuleVersion::Current)
+        );
+        let legacy = legacy_hooked_rule_text(address);
+        assert_eq!(
+            classify_hooked_rule_text(&legacy, address),
+            Some(HookedRuleVersion::Legacy)
+        );
+        assert!(legacy.contains("0003:054C:0CE6"));
+
+        let mut changed = legacy;
+        changed.push('#');
+        assert_eq!(classify_hooked_rule_text(&changed, address), None);
+    }
+
+    #[test]
+    fn controller_address_comes_from_the_raw_only_hid_parent() {
+        let temporary = tempfile::tempdir().unwrap();
+        fs::write(
+            temporary.path().join("uevent"),
+            "HID_NAME=DS5Bridge Internal Transport\nHID_UNIQ=00:11:22:33:44:55\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_uniq(temporary.path()).as_deref(),
+            Some("00:11:22:33:44:55")
+        );
     }
 
     #[test]
